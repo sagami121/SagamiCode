@@ -588,9 +588,9 @@ struct NoteApp {
     /// （キー: パス・タイトル・言語、版番号、行ごとの開始状態）
     highlight_cache: std::cell::RefCell<
         Option<(
-            (String, String, sagami_syntax::Language),
+            (String, String, sagaminote_syntax::Language),
             u64,
-            Vec<sagami_syntax::State>,
+            Vec<sagaminote_syntax::State>,
         )>,
     >,
 }
@@ -4552,11 +4552,11 @@ impl NoteApp {
         let Some(language) = tab
             .path
             .as_ref()
-            .and_then(|path| sagami_syntax::language_for_path(path))
+            .and_then(|path| sagaminote_syntax::language_for_path(path))
         else {
             return plain;
         };
-        if language == sagami_syntax::Language::PlainText {
+        if language == sagaminote_syntax::Language::PlainText {
             return plain;
         }
         let key = (
@@ -4587,7 +4587,7 @@ impl NoteApp {
                 break;
             }
             let state = if line_index == 0 {
-                sagami_syntax::State::normal()
+                sagaminote_syntax::State::normal()
             } else {
                 // entry.2[i] は i 行目の開始状態。次行の開始状態は
                 // 前行をトークナイズして得る（下でまとめて計算する）。
@@ -4596,7 +4596,7 @@ impl NoteApp {
             if line_index == 0 {
                 entry.2.push(state);
             } else {
-                let (_, next) = sagami_syntax::highlight_line(
+                let (_, next) = sagaminote_syntax::highlight_line(
                     language,
                     tab.buffer.line(line_index - 1),
                     &state,
@@ -4613,8 +4613,8 @@ impl NoteApp {
                     .2
                     .get(line_index)
                     .cloned()
-                    .unwrap_or_else(sagami_syntax::State::normal);
-                let (tokens, _) = sagami_syntax::highlight_line(language, text, &state);
+                    .unwrap_or_else(sagaminote_syntax::State::normal);
+                let (tokens, _) = sagaminote_syntax::highlight_line(language, text, &state);
                 // バイト位置→文字位置の対応表
                 let byte_to_char: std::collections::HashMap<usize, usize> = text
                     .char_indices()
@@ -5011,8 +5011,8 @@ fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
 }
 
 /// トークン種別ごとの色（ダーク／ライト）。
-fn token_color(kind: sagami_syntax::TokenKind, dark: bool, palette: Palette) -> u32 {
-    use sagami_syntax::TokenKind as K;
+fn token_color(kind: sagaminote_syntax::TokenKind, dark: bool, palette: Palette) -> u32 {
+    use sagaminote_syntax::TokenKind as K;
     if dark {
         match kind {
             K::Plain | K::Punctuation => palette.text,

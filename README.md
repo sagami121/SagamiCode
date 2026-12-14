@@ -23,7 +23,7 @@ git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメ
 - 最近開いたファイル履歴（最大10件、ファイルメニューから）
 - **Markdownプレビュー**：.mdファイルで編集／分割（左右）／プレビューの3モード（Ctrl+Shift+Vで順に切替、表示メニュー、メニューバー右端のアイコン）。見出し・太字／斜体／打ち消し・インラインコード・リンク（クリックでブラウザ／相対.mdを開く）・画像（ローカル相対パス表示）・リスト・チェックリスト・引用・コードブロック・表・水平線に対応。編集中の内容をリアルタイム反映
 - **ファイルエクスプローラー**（Ctrl+Shift+E）：現在のファイルのリポジトリルート（なければファイルのフォルダ）を起点にツリー表示。展開時に読み込む遅延方式で大きなフォルダでも固まらない。クリックで開く、現在のファイルをハイライト、.gitは除外、バイナリは薄表示。右クリックで新規ファイル／フォルダ、名前変更、削除（確認付き）、エクスプローラーで表示、ルート変更。表示状態とルートは次回起動時に復元
-- **シンタックスハイライト**（設定でON/OFF）：Rust / TOML / JSON / Markdown / Python / JavaScript・TypeScript / C・C++ / HTML / CSS / YAML / シェル / Lua を拡張子で判定し、キーワード・文字列・コメント・数値・型名／関数名・キー等を色分け（ダーク／ライト対応）。トークナイザは汎用クレート `sagami-syntax`
+- **シンタックスハイライト**（設定でON/OFF）：Rust / TOML / JSON / Markdown / Python / JavaScript・TypeScript / C・C++ / HTML / CSS / YAML / シェル / Lua を拡張子で判定し、キーワード・文字列・コメント・数値・型名／関数名・キー等を色分け（ダーク／ライト対応）。トークナイザは汎用クレート `sagaminote-syntax`
 - **外部変更の検知**：開いているファイルが他アプリや `git pull` で変更されたら、未編集タブは自動で再読込（カーソル・スクロール維持）、未保存変更のあるタブは「再読込／自分の変更を保持」を選ぶダイアログを表示。削除された場合も通知する（保存で再作成）
 - **コマンドパレット**（Ctrl+Shift+P）：全機能をあいまい検索して実行（最近使ったコマンドを上位表示）。**ファイル検索**（Ctrl+P）：エクスプローラーのルート配下を再帰走査（.gitignore対象は除外）してファイル名であいまい検索、Enterで開く
 - **行操作**：行複製（Ctrl+Shift+D）、行移動（Alt+↑/↓）、コメント切り替え（Ctrl+/、拡張子で記号判定）、行削除（Ctrl+Shift+K）、下／上に行を挿入（Ctrl+Enter / Ctrl+Shift+Enter）。すべてUndo 1回で戻る
@@ -79,7 +79,7 @@ gitコマンドを呼び出す方式（libgit2は使わない）。開いたフ�
 
 ```sh
 cargo run -p sagaminote-ui   # バイナリ名は sagami-note
-cargo test -p sagaminote-core -p sagaminote-md -p sagaminote-git -p sagami-syntax
+cargo test -p sagaminote-core -p sagaminote-md -p sagaminote-git -p sagaminote-syntax
 ```
 
 Cargoワークスペース構成：
@@ -88,7 +88,7 @@ Cargoワークスペース構成：
 - `crates/sagaminote-md` — Markdownパーサ（プレビュー用AST）
 - `crates/sagaminote-git` — git連携（gitコマンド呼び出し）
 - `crates/sagaminote-config` — 設定・履歴の永続化
-- `crates/sagami-syntax` — シンタックスハイライトのトークナイザ（汎用、他プロジェクトでも利用可）
+- `crates/sagaminote-syntax` — シンタックスハイライトのトークナイザ（汎用、他プロジェクトでも利用可）
 - `crates/sagaminote-ui` — GPUIアプリ本体（バイナリ `sagami-note`、アイコンアセット含む）
 
 gpui依存はuiクレートだけに閉じてあり、core/md/git/config/syntaxはgpuiなしで単体テストが回る。
