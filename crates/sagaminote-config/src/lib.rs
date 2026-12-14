@@ -1,0 +1,184 @@
+//! 設定の保存（key=value 形式、設定ディレクトリ配下）。
+//!
+//! Windows では `%APPDATA%/SagamiNote/config.txt`、
+//! 非 Windows では `~/.config/SagamiNote/config.txt` に保存する。
+
+use std::io::Write;
+use std::path::PathBuf;
+
+/// 最近開いたファイルの保持件数。
+const RECENT_MAX: usize = 10;
+
+/// 左パネル（エクスプローラー／ソース管理／履歴で共通）の既定幅（px）。
+pub const PANEL_WIDTH_DEFAULT: f32 = 280.0;
+/// 左パネル幅の最小値（px）。
+pub const PANEL_WIDTH_MIN: f32 = 160.0;
+/// 左パネル幅の最大値（px）。
+pub const PANEL_WIDTH_MAX: f32 = 600.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// ダークテーマか
+    pub dark: bool,
+    /// エディタのフォントサイズ（pt）
+    pub font_size: f32,
+    /// 行番号を表示するか
+    pub show_line_numbers: bool,
+    /// 行を折り返すか
+    pub word_wrap: bool,
+    /// 自動保存するか
+    pub autosave: bool,
+    /// 自動保存の間隔（秒）
+    pub autosave_secs: u64,
+    /// 保存時に Git へ自動コミットするか
+    pub git_auto_commit: bool,
+    /// 保存時の文字エンコーディング（例: "utf-8"）
+    pub save_encoding: String,
+    /// ソース管理パネルを表示するか
+    pub show_source_control: bool,
+    /// ファイルエクスプローラーパネルを表示するか
+    pub show_explorer: bool,
+    /// エクスプローラーのルートフォルダ（空なら現在のファイルから決める）
+    pub explorer_root: String,
+    /// 左パネル（エクスプローラー／ソース管理／履歴で共通）の幅（px）
+    pub panel_width: f32,
+    /// 起動時に前回開いていたタブを復元するか
+    pub restore_session: bool,
+    /// 最近開いたファイル（新しい順、最大10件）
+    pub recent: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            font_size: 14.0,
+            show_line_numbers: true,
+            word_wrap: true,
+            autosave: false,
+            autosave_secs: 60,
+            git_auto_commit: false,
+            save_encoding: "utf-8".to_string(),
+            show_source_control: false,
+            show_explorer: false,
+            explorer_root: String::new(),
+            panel_width: PANEL_WIDTH_DEFAULT,
+            restore_session: true,
+            recent: Vec::new(),
+        }
+    }
+}
+
+/// 設定ディレクトリ（復旧ファイルの置き場としても使う）。
+pub fn config_dir() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("SagamiNote")
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("config.txt")
+}
+
+pub fn load() -> Config {
+    let mut config = Config::default();
+    if let Ok(text) = std::fs::read_to_string(config_path()) {
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                match key.trim() {
+                    "dark" => config.dark = value == "true",
+                    "font_size" => {
+                        if let Ok(size) = value.parse::<f32>() {
+                            if size.is_finite() && size > 0.0 {
+                                config.font_size = size;
+                            }
+                        }
+                    }
+                    "show_line_numbers" => config.show_line_numbers = value == "true",
+                    "word_wrap" => config.word_wrap = value == "true",
+                    "autosave" => config.autosave = value == "true",
+                    "autosave_secs" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.autosave_secs = secs;
+                        }
+                    }
+                    "git_auto_commit" => config.git_auto_commit = value == "true",
+                    "show_source_control" => config.show_source_control = value == "true",
+                    "show_explorer" => config.show_explorer = value == "true",
+                    "explorer_root" => config.explorer_root = value.to_string(),
+                    "panel_width" => {
+                        if let Ok(width) = value.parse::<f32>() {
+                            if width.is_finite() {
+                                config.panel_width = width.clamp(PANEL_WIDTH_MIN, PANEL_WIDTH_MAX);
+                            }
+                        }
+                    }
+                    "restore_session" => config.restore_session = value == "true",
+                    "save_encoding" if !value.is_empty() => {
+                        config.save_encoding = value.to_string()
+                    }
+                    "recent" if !value.is_empty() && config.recent.len() < RECENT_MAX => {
+                        config.recent.push(value.to_string())
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    config
+}
+
+pub fn save(config: &Config) -> std::io::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = format!(
+        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\n",
+        config.dark,
+        config.font_size,
+        config.show_line_numbers,
+        config.word_wrap,
+        config.autosave,
+        config.autosave_secs,
+        config.git_auto_commit,
+        config.save_encoding,
+        config.show_source_control,
+        config.show_explorer,
+        config.explorer_root,
+        config.panel_width,
+        config.restore_session
+    );
+    for recent in config.recent.iter().take(RECENT_MAX) {
+        text.push_str(&format!("recent={recent}\n"));
+    }
+    // 途中で失敗しても既存の設定が壊れないよう、一時ファイルへ書いてから置き換える。
+    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+impl Config {
+    /// 最近開いたファイルの先頭に追加する（重複除去・最大10件）。
+    pub fn push_recent(&mut self, path: &str) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_string());
+        self.recent.truncate(RECENT_MAX);
+    }
+}

@@ -1,0 +1,6 @@
+[package]
+name = "sagaminote-md"
+description = "SagamiNoteのMarkdownパーサ（プレビュー用AST）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

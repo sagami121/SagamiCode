@@ -1,0 +1,4693 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! SagamiNote（仮名）— git連動のメモ帳。Rust + GPUI、自前UI。
+
+mod explorer;
+mod file_dialog;
+mod preview;
+mod scrollbar;
+mod titlebar;
+mod ui;
+
+use sagaminote_config as config;
+use sagaminote_core::width::{
+    adjusted_scroll_col, char_display_width, char_width_px, col_for_display_width, display_width,
+    display_width_up_to,
+};
+use sagaminote_core::{editor, textio};
+use sagaminote_git as git;
+use sagaminote_md as markdown;
+
+use config::Config;
+use editor::{Buffer, Pos};
+use git::DiffKind;
+#[cfg(not(windows))]
+use gpui::PathPromptOptions;
+use gpui::{
+    App, AppContext, Application, AssetSource, Bounds, Context, ElementInputHandler,
+    EntityInputHandler, ExternalPaths, FocusHandle, Font, FontFallbacks, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, ScrollDelta, ScrollWheelEvent, SharedString, Styled, TitlebarOptions, UTF16Selection,
+    Window, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, canvas, div,
+    prelude::*, px, rgb, size, svg,
+};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use textio::{Encoding, Newline};
+
+// ---------- アイコン（SVG） ----------
+//
+// GPUIの `svg()` 要素で描画する。表示サイズ × ウィンドウのDPIスケール
+// × 2倍（SMOOTH_SVG_SCALE_FACTOR）でラスタライズされるので、
+// 11pxの小さいアイコンでも、24pxを150%表示で拡大してもぼやけない。
+//
+// 以前は `img(Image::from_bytes(ImageFormat::Svg, ..))` 方式だったが、
+// これはSVGの固有サイズ（24x24）で1回だけラスタライズした画像を
+// 拡大縮小して貼るため、DPIスケーリングや非整数倍の表示サイズで
+// 輪郭が汚くなっていた（SagamiArchive / SagamiKyoshinViewも同じ方式）。
+//
+// `svg()` 要素はアルファマスクとして描かれ、色は text_color で決まる。
+// そのためSVG側の色指定（fill / stroke の白）は色としては使われず、
+// 形だけが使われる。fill注入（colorize）は不要になった。
+
+/// Material Symbols アイコン（assets/icons/*.svg、Apache-2.0）と
+/// 自作の線画アイコン（branch / check 等）。
+const ICONS: &[(&str, &[u8])] = &[
+    ("close", include_bytes!("../assets/icons/close.svg")),
+    ("remove", include_bytes!("../assets/icons/remove.svg")),
+    (
+        "crop_square",
+        include_bytes!("../assets/icons/crop_square.svg"),
+    ),
+    (
+        "filter_none",
+        include_bytes!("../assets/icons/filter_none.svg"),
+    ),
+    ("settings", include_bytes!("../assets/icons/settings.svg")),
+    ("search", include_bytes!("../assets/icons/search.svg")),
+    ("history", include_bytes!("../assets/icons/history.svg")),
+    (
+        "folder_open",
+        include_bytes!("../assets/icons/folder_open.svg"),
+    ),
+    (
+        "description",
+        include_bytes!("../assets/icons/description.svg"),
+    ),
+    ("tune", include_bytes!("../assets/icons/tune.svg")),
+    ("info", include_bytes!("../assets/icons/info.svg")),
+    (
+        "check_circle",
+        include_bytes!("../assets/icons/check_circle.svg"),
+    ),
+    ("add", include_bytes!("../assets/icons/add.svg")),
+    ("edit", include_bytes!("../assets/icons/edit.svg")),
+    ("delete", include_bytes!("../assets/icons/delete.svg")),
+    ("north", include_bytes!("../assets/icons/north.svg")),
+    ("south", include_bytes!("../assets/icons/south.svg")),
+    ("save", include_bytes!("../assets/icons/save.svg")),
+    ("note_add", include_bytes!("../assets/icons/note_add.svg")),
+    (
+        "find_replace",
+        include_bytes!("../assets/icons/find_replace.svg"),
+    ),
+    ("wrap_text", include_bytes!("../assets/icons/wrap_text.svg")),
+    ("dark_mode", include_bytes!("../assets/icons/dark_mode.svg")),
+    (
+        "text_fields",
+        include_bytes!("../assets/icons/text_fields.svg"),
+    ),
+    ("sync", include_bytes!("../assets/icons/sync.svg")),
+    ("branch", include_bytes!("../assets/icons/branch.svg")),
+    ("check", include_bytes!("../assets/icons/check.svg")),
+    (
+        "chevron_down",
+        include_bytes!("../assets/icons/chevron_down.svg"),
+    ),
+    ("refresh", include_bytes!("../assets/icons/refresh.svg")),
+    ("undo", include_bytes!("../assets/icons/undo.svg")),
+    ("diff", include_bytes!("../assets/icons/diff.svg")),
+    ("folder", include_bytes!("../assets/icons/folder.svg")),
+    (
+        "chevron_right",
+        include_bytes!("../assets/icons/chevron_right.svg"),
+    ),
+    (
+        "visibility",
+        include_bytes!("../assets/icons/visibility.svg"),
+    ),
+    (
+        "split_screen",
+        include_bytes!("../assets/icons/split_screen.svg"),
+    ),
+    // GitHubアラート（Markdownプレビュー）用
+    ("lightbulb", include_bytes!("../assets/icons/lightbulb.svg")),
+    ("warning", include_bytes!("../assets/icons/warning.svg")),
+    (
+        "chat_alert",
+        include_bytes!("../assets/icons/chat_alert.svg"),
+    ),
+    (
+        "octagon_alert",
+        include_bytes!("../assets/icons/octagon_alert.svg"),
+    ),
+];
+
+/// 埋め込みアイコンSVGを `icons/<名前>.svg` としてGPUIに渡す。
+struct IconAssets;
+
+impl AssetSource for IconAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        let name = path
+            .strip_prefix("icons/")
+            .and_then(|rest| rest.strip_suffix(".svg"));
+        Ok(name
+            .and_then(|name| ICONS.iter().find(|(key, _)| *key == name))
+            .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .map(|(name, _)| SharedString::from(format!("icons/{name}.svg")))
+            .collect())
+    }
+}
+
+/// パネル境界のドラッグハンドルの当たり判定幅（px）。
+const PANEL_HANDLE_WIDTH: f32 = 6.0;
+
+/// パネル境界ドラッグ中の状態。
+struct PanelDrag {
+    /// ドラッグ開始時のマウスX座標（px）
+    start_x: f32,
+    /// ドラッグ開始時のパネル幅（px）
+    start_width: f32,
+    /// 右側パネル（履歴）ではドラッグ方向と幅の増減が逆になる
+    invert: bool,
+}
+
+fn icon(name: &str, light: bool, size_px: f32) -> impl IntoElement {
+    icon_colored(name, if light { 0x1b1b1b } else { 0xffffff }, size_px)
+}
+
+/// 色を指定してアイコンを描く（.gitignore対象の灰色表示など）。
+fn icon_colored(name: &str, color: u32, size_px: f32) -> impl IntoElement {
+    svg()
+        .path(SharedString::from(format!("icons/{name}.svg")))
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color))
+}
+
+// ---------- エディタフォント ----------
+//
+// 英語（半角）はConsolas、日本語（全角）はメイリオ。どちらもWindows標準
+// フォントなので同梱しない。GPUIのフォールバックで、Consolasにない
+// グリフ（日本語等）はメイリオで描かれる。非Windowsでは等幅＋日本語
+// フォントの組み合わせに落とす。タブ・メニュー等のUIは対象外。
+
+/// エディタ本文（プレビュー・差分表示含む）のフォント。
+pub(crate) fn editor_font() -> Font {
+    #[cfg(target_os = "windows")]
+    let (family, fallbacks) = ("Consolas", vec!["Meiryo", "Courier New"]);
+    #[cfg(target_os = "macos")]
+    let (family, fallbacks) = ("Menlo", vec!["Hiragino Sans"]);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (family, fallbacks) = ("DejaVu Sans Mono", vec!["Noto Sans CJK JP", "monospace"]);
+    let mut font = gpui::font(family);
+    font.fallbacks = Some(FontFallbacks::from_fonts(
+        fallbacks.into_iter().map(str::to_string).collect(),
+    ));
+    font
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    /// タブバー（タイトルバー一体）の背景
+    tab_bar: u32,
+    /// 非アクティブタブの背景
+    tab_inactive: u32,
+    /// 編集領域（アクティブタブと同色でつながって見せる）
+    editor: u32,
+    /// メニューバー背景
+    menu_bar: u32,
+    /// ドロップダウンメニュー背景
+    menu: u32,
+    /// ソース管理パネル背景
+    panel: u32,
+    /// 入力欄背景
+    input: u32,
+    /// コミットボタン等のアクセントボタン背景
+    commit_button: u32,
+    surface: u32,
+    card: u32,
+    hover: u32,
+    text: u32,
+    muted: u32,
+    /// .gitignore対象のファイル／フォルダ（エクスプローラーで灰色表示）
+    ignored: u32,
+    accent: u32,
+    border: u32,
+    selection: u32,
+    gutter: u32,
+}
+
+impl Palette {
+    fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self {
+                bg: 0x202020,
+                tab_bar: 0x1a1a1a,
+                tab_inactive: 0x222222,
+                editor: 0x272727,
+                menu_bar: 0x272727,
+                menu: 0x2b2b2b,
+                panel: 0x232323,
+                input: 0x1e1e1e,
+                commit_button: 0x0e639c,
+                surface: 0x2b2b2b,
+                card: 0x2d2d2d,
+                hover: 0x3a3a3a,
+                text: 0xf0f0f0,
+                muted: 0x9d9d9d,
+                ignored: 0x6f6f6f,
+                accent: 0x4cc2ff,
+                border: 0x3d3d3d,
+                selection: 0x264f78,
+                gutter: 0x6e6e6e,
+            }
+        } else {
+            Self {
+                bg: 0xf3f3f3,
+                tab_bar: 0xe6e6e6,
+                tab_inactive: 0xefefef,
+                editor: 0xffffff,
+                menu_bar: 0xffffff,
+                menu: 0xffffff,
+                panel: 0xf3f3f3,
+                input: 0xffffff,
+                commit_button: 0x0078d4,
+                surface: 0xffffff,
+                card: 0xffffff,
+                hover: 0xe9e9e9,
+                text: 0x1b1b1b,
+                muted: 0x605e5c,
+                ignored: 0xa19f9d,
+                accent: 0x0067c0,
+                border: 0xe0e0e0,
+                selection: 0xcce8ff,
+                gutter: 0x9a9a9a,
+            }
+        }
+    }
+}
+
+/// git状態の表示用スナップショット。
+#[derive(Clone)]
+struct GitState {
+    branch: String,
+    dirty: bool,
+    untracked: bool,
+}
+
+/// Markdown表示モード。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum MdMode {
+    #[default]
+    Edit,
+    Preview,
+    Split,
+}
+
+/// タブ1枚分。
+struct Tab {
+    buffer: Buffer,
+    path: Option<PathBuf>,
+    title: String,
+    encoding: Encoding,
+    newline: Newline,
+    dirty: bool,
+    scroll_line: usize,
+    scroll_col: usize,
+    git: Option<GitState>,
+    diff: HashMap<usize, DiffKind>,
+    /// ファイルをバックグラウンドで読み込み中か（プレースホルダタブ）
+    loading: bool,
+    /// 非同期git取得の世代番号（古い結果を捨てるため）
+    git_seq: u64,
+    /// Markdown表示モード（.mdファイルのみ意味を持つ）
+    md_mode: MdMode,
+}
+
+/// ファイルを開くときの復元オプション（セッション復元用）。
+#[derive(Clone, Default)]
+struct OpenOpts {
+    cursor: Pos,
+    scroll_line: usize,
+    scroll_col: usize,
+    /// 未保存内容（あればファイル内容の代わりにこれを表示し dirty にする）
+    dirty_text: Option<String>,
+    encoding: Option<Encoding>,
+    newline: Option<Newline>,
+}
+
+impl Tab {
+    fn new_untitled(number: usize, encoding: Encoding) -> Self {
+        Self {
+            buffer: Buffer::new(),
+            path: None,
+            title: format!("無題 {number}"),
+            encoding,
+            newline: Newline::Lf,
+            dirty: false,
+            scroll_line: 0,
+            scroll_col: 0,
+            git: None,
+            diff: HashMap::new(),
+            loading: false,
+            git_seq: 0,
+            md_mode: MdMode::Edit,
+        }
+    }
+
+    /// Markdownファイルか（拡張子判定）。
+    fn is_markdown(&self) -> bool {
+        self.path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusTarget {
+    Editor,
+    Search,
+    Replace,
+    /// ソース管理パネルのコミットメッセージ欄
+    Commit,
+    /// エクスプローラーの名前入力欄（新規作成・名前変更）
+    ExplorerInput,
+}
+
+/// メニューバーのメニュー種別。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    File,
+    Edit,
+    View,
+}
+
+/// メニュー項目の動作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    NewTab,
+    Open,
+    Save,
+    SaveAs,
+    Recent,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+    Find,
+    Replace,
+    DuplicateLines,
+    MoveLineUp,
+    MoveLineDown,
+    ToggleComment,
+    DeleteLines,
+    InsertLineBelow,
+    InsertLineAbove,
+    ToggleLineNumbers,
+    ToggleWordWrap,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleDark,
+    ToggleSourceControl,
+    ToggleExplorer,
+    MdEdit,
+    MdPreview,
+    MdSplit,
+    FileHistory,
+    Settings,
+}
+
+/// ソース管理パネルの表示用スナップショット。
+#[derive(Clone)]
+struct ScmState {
+    status: git::RepoStatus,
+    log: Vec<git::LogEntry>,
+    log_error: Option<String>,
+}
+
+/// 差分プレビュー（読み取り専用）。
+struct DiffView {
+    title: String,
+    text: String,
+}
+
+/// コミット後の追加動作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterGitOp {
+    None,
+    ClearCommitMessage,
+    ReloadActive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    CloseTab(usize),
+    Quit,
+}
+
+/// コミット履歴パネル。
+struct HistoryPanel {
+    commits: Vec<git::Commit>,
+    selected: Option<usize>,
+}
+
+/// 過去版プレビュー（タイトル、本文、復元用ハッシュ）。
+struct CommitPreview {
+    title: String,
+    text: String,
+    hash: String,
+}
+
+struct NoteApp {
+    config: Config,
+    tabs: Vec<Tab>,
+    active: usize,
+    untitled_counter: usize,
+    focus: FocusHandle,
+    target: FocusTarget,
+    /// IME変換中の範囲（UTF-16オフセット、入力対象テキスト全体に対して）
+    marked_utf16: Option<Range<usize>>,
+    /// IME変換中の挿入でUndoを記録済みか（変換中は1回だけ記録する）
+    marked_undo_recorded: bool,
+    show_settings: bool,
+    settings_tab: usize,
+    show_recent: bool,
+    /// 開いているドロップダウンメニュー
+    open_menu: Option<MenuKind>,
+    /// ソース管理パネル（左サイドバー）を表示するか
+    show_scm: bool,
+    /// ファイルエクスプローラーパネルを表示するか（ソース管理とは排他）
+    show_explorer: bool,
+    /// エクスプローラーの状態（ルート・展開・キャッシュ等）
+    explorer: explorer::ExplorerState,
+    /// Markdownプレビューのスクロール位置
+    md_scroll: gpui::ScrollHandle,
+    /// ソース管理パネルのスクロール位置（スクロールバー表示用）
+    scm_scroll: gpui::ScrollHandle,
+    /// 履歴パネルのスクロール位置（スクロールバー表示用）
+    history_scroll: gpui::ScrollHandle,
+    /// 設定画面のスクロール位置（スクロールバー表示用）
+    settings_scroll: gpui::ScrollHandle,
+    /// 過去版プレビューのスクロール位置（スクロールバー表示用）
+    commit_preview_scroll: gpui::ScrollHandle,
+    /// 差分表示のスクロール位置（スクロールバー表示用）
+    diff_scroll: gpui::ScrollHandle,
+    /// スクロールバーのつまみをドラッグ中か
+    scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
+    /// エディタ横スクロールバー用の最大行長（文字数）キャッシュ
+    /// （タブindex・版番号・パス・タイトルで判定）
+    editor_max_cols_cache: std::cell::RefCell<Option<((usize, u64, String, String), usize)>>,
+    /// Markdownパース結果キャッシュ（版番号・パス・タイトルで判定）
+    md_cache:
+        std::cell::RefCell<Option<((u64, String, String), std::rc::Rc<Vec<markdown::Block>>)>>,
+    /// ソース管理パネルのスナップショット（None=リポジトリなし／未取得）
+    scm: Option<ScmState>,
+    scm_loading: bool,
+    /// パネル再取得が必要（タブ切替・保存などで立てる）
+    scm_stale: bool,
+    /// 古い非同期取得結果を捨てるための世代番号
+    scm_generation: u64,
+    commit_message: String,
+    /// コミットボタンの∨ドロップダウンを開いているか
+    commit_menu_open: bool,
+    /// 実行中のgit操作ラベル（ボタン無効化・表示用）
+    git_busy: Option<&'static str>,
+    /// 破棄確認中の変更ファイル（相対パス）
+    discard_confirm: Option<String>,
+    diff_view: Option<DiffView>,
+    /// グラフで詳細表示中のコミット（logのindex）
+    selected_commit: Option<usize>,
+    find_open: bool,
+    replace_open: bool,
+    search_query: String,
+    replace_query: String,
+    case_sensitive: bool,
+    status: String,
+    confirm: Option<Confirm>,
+    history: Option<HistoryPanel>,
+    preview: Option<CommitPreview>,
+    /// 起動時に復旧ファイルがあった（復元提案中）
+    recovery_offer: bool,
+    /// 最後に書き出したセッション内容（変化がなければ書き直さない）
+    last_session_sig: Option<String>,
+    /// 最後に書き出した復旧ファイルの署名（タブごとの版番号等）
+    last_recovery_sig: Option<String>,
+    /// ソース管理パネル取得中の対象パス（重複取得の抑止）
+    scm_loading_path: Option<PathBuf>,
+    /// 過去版プレビュー取得の世代番号
+    preview_generation: u64,
+    last_autosave: Instant,
+    /// カーソル点滅の表示フェーズ（true=表示）
+    caret_blink_on: bool,
+    /// 最後の入力・カーソル移動時刻（点滅はここから表示状態で始まる）
+    caret_activity: Instant,
+    mouse_selecting: bool,
+    /// パネル境界をドラッグ中か（幅変更中）
+    panel_drag: Option<PanelDrag>,
+    /// エディタ領域のbounds（マウス→カーソル位置変換用、canvasで更新）
+    editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// 直近のウィンドウ高さ（表示行数の見積もり用）
+    viewport_height: f32,
+}
+
+impl NoteApp {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let config = config::load();
+        let show_scm = config.show_source_control && !config.show_explorer;
+        let show_explorer = config.show_explorer;
+        let encoding = Encoding::from_name(&config.save_encoding).unwrap_or(Encoding::Utf8);
+        let mut app = Self {
+            config,
+            tabs: vec![Tab::new_untitled(1, encoding)],
+            active: 0,
+            untitled_counter: 1,
+            focus: cx.focus_handle(),
+            target: FocusTarget::Editor,
+            marked_utf16: None,
+            marked_undo_recorded: false,
+            show_settings: false,
+            settings_tab: 0,
+            show_recent: false,
+            open_menu: None,
+            show_scm,
+            show_explorer,
+            explorer: explorer::ExplorerState::default(),
+            md_scroll: gpui::ScrollHandle::new(),
+            scm_scroll: gpui::ScrollHandle::new(),
+            history_scroll: gpui::ScrollHandle::new(),
+            settings_scroll: gpui::ScrollHandle::new(),
+            commit_preview_scroll: gpui::ScrollHandle::new(),
+            diff_scroll: gpui::ScrollHandle::new(),
+            scrollbar_drag: None,
+            editor_max_cols_cache: std::cell::RefCell::new(None),
+            md_cache: std::cell::RefCell::new(None),
+            scm: None,
+            scm_loading: false,
+            scm_stale: true,
+            scm_generation: 0,
+            commit_message: String::new(),
+            commit_menu_open: false,
+            git_busy: None,
+            discard_confirm: None,
+            diff_view: None,
+            selected_commit: None,
+            find_open: false,
+            replace_open: false,
+            search_query: String::new(),
+            replace_query: String::new(),
+            case_sensitive: false,
+            status: "SagamiNote".to_string(),
+            confirm: None,
+            history: None,
+            preview: None,
+            recovery_offer: false,
+            last_session_sig: None,
+            last_recovery_sig: None,
+            scm_loading_path: None,
+            preview_generation: 0,
+            last_autosave: Instant::now(),
+            caret_blink_on: true,
+            caret_activity: Instant::now(),
+            mouse_selecting: false,
+            panel_drag: None,
+            editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            viewport_height: 700.0,
+        };
+        // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
+        // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.is_empty() && app.config.restore_session {
+            app.restore_session(cx);
+        }
+        // セッション復元がなければ、旧形式のクラッシュ復旧ファイルを提案する
+        if app.tabs.len() == 1 && app.tabs[0].path.is_none() && !app.tabs[0].dirty {
+            app.recovery_offer = recovery_path().exists();
+        }
+        for arg in args {
+            app.open_path(PathBuf::from(arg), cx);
+        }
+        app.start_background_loop(cx);
+        if app.show_scm {
+            app.refresh_scm(cx);
+        }
+        if app.show_explorer {
+            app.ensure_explorer_root();
+        }
+        app
+    }
+
+    fn palette(&self) -> Palette {
+        Palette::for_dark(self.config.dark)
+    }
+
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active.min(self.tabs.len() - 1)]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        let index = self.active.min(self.tabs.len() - 1);
+        &mut self.tabs[index]
+    }
+
+    fn line_height(&self) -> f32 {
+        (self.config.font_size * 1.5).max(16.0)
+    }
+
+    /// 画面に見える行数の見積もり。
+    fn visible_lines(&self) -> usize {
+        // タブバー40 + メニューバー32 + ステータスバー28（検索バー分は概算）
+        let chrome = 40.0 + 32.0 + 28.0 + if self.find_open { 76.0 } else { 0.0 };
+        (((self.viewport_height - chrome) / self.line_height()) as usize).max(5)
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = config::save(&self.config) {
+            self.status = format!("設定を保存できませんでした: {e}");
+        }
+    }
+
+    /// パネル（エクスプローラー／ソース管理／履歴で共通）の現在の幅（px）。
+    fn panel_width(&self) -> f32 {
+        self.config
+            .panel_width
+            .clamp(config::PANEL_WIDTH_MIN, config::PANEL_WIDTH_MAX)
+    }
+
+    /// パネル境界のドラッグ開始。ダブルクリックで既定幅に戻す。
+    /// `invert` は右側パネル（履歴）用で、左へドラッグすると広がる。
+    fn on_panel_handle_down(
+        &mut self,
+        event: &MouseDownEvent,
+        invert: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count >= 2 {
+            self.panel_drag = None;
+            self.config.panel_width = config::PANEL_WIDTH_DEFAULT;
+            self.save_config();
+            cx.notify();
+            return;
+        }
+        self.panel_drag = Some(PanelDrag {
+            start_x: f32::from(event.position.x),
+            start_width: self.panel_width(),
+            invert,
+        });
+        cx.notify();
+    }
+
+    /// パネル境界ドラッグ中のマウス移動（ルートで受けるので、
+    /// ポインタがパネルやエディタの上へ出ても追従する）。
+    fn on_panel_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = &self.panel_drag else {
+            return;
+        };
+        // ウィンドウ外でボタンを離した場合も、次にポインタが戻った時点で確定する
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.on_panel_drag_end(cx);
+            return;
+        }
+        let delta = f32::from(event.position.x) - drag.start_x;
+        let delta = if drag.invert { -delta } else { delta };
+        self.config.panel_width =
+            (drag.start_width + delta).clamp(config::PANEL_WIDTH_MIN, config::PANEL_WIDTH_MAX);
+        cx.notify();
+    }
+
+    /// パネル境界ドラッグの確定（幅を設定に保存する）。
+    fn on_panel_drag_end(&mut self, cx: &mut Context<Self>) {
+        if self.panel_drag.take().is_some() {
+            self.save_config();
+            cx.notify();
+        }
+    }
+
+    /// パネル境界のドラッグハンドル（数pxの当たり判定、ホバーでハイライト）。
+    fn render_panel_handle(
+        &self,
+        invert: bool,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dragging = self
+            .panel_drag
+            .as_ref()
+            .is_some_and(|drag| drag.invert == invert);
+        div()
+            .id(if invert {
+                "panel-resize-right"
+            } else {
+                "panel-resize-left"
+            })
+            .w(px(PANEL_HANDLE_WIDTH))
+            .flex_shrink_0()
+            .bg(rgb(palette.bg))
+            .cursor_ew_resize()
+            .when(dragging, |el| el.bg(rgb(palette.accent)))
+            .hover(|style| style.bg(rgb(palette.accent)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.on_panel_handle_down(event, invert, cx);
+                }),
+            )
+    }
+
+    /// ズーム（フォントサイズ連動、14pt=100%）。
+    fn zoom_percent(&self) -> i32 {
+        (self.config.font_size / 14.0 * 100.0).round() as i32
+    }
+
+    fn set_zoom(&mut self, font_size: f32) {
+        self.config.font_size = font_size.clamp(8.0, 32.0);
+        self.save_config();
+        self.ensure_cursor_visible();
+    }
+
+    /// ソース管理パネルの開閉（設定に保存）。エクスプローラーとは排他。
+    fn toggle_scm(&mut self, cx: &mut Context<Self>) {
+        self.show_scm = !self.show_scm;
+        if self.show_scm {
+            self.show_explorer = false;
+            self.config.show_explorer = false;
+        }
+        self.config.show_source_control = self.show_scm;
+        self.save_config();
+        if self.show_scm {
+            self.refresh_scm(cx);
+        } else if self.target == FocusTarget::Commit {
+            self.target = FocusTarget::Editor;
+        }
+    }
+
+    /// エクスプローラーパネルの開閉（設定に保存）。ソース管理とは排他。
+    fn toggle_explorer(&mut self) {
+        self.show_explorer = !self.show_explorer;
+        if self.show_explorer {
+            self.show_scm = false;
+            self.config.show_source_control = false;
+            if self.target == FocusTarget::Commit {
+                self.target = FocusTarget::Editor;
+            }
+            self.ensure_explorer_root();
+        }
+        self.config.show_explorer = self.show_explorer;
+        self.save_config();
+    }
+
+    /// エクスプローラーのルートが未設定なら、設定値→現在のファイルの
+    /// gitリポジトリルート→ファイルのあるフォルダ、の順で決める。
+    fn ensure_explorer_root(&mut self) {
+        if self.explorer.root.is_some() {
+            return;
+        }
+        let saved = PathBuf::from(&self.config.explorer_root);
+        let root = if !self.config.explorer_root.is_empty() && saved.is_dir() {
+            Some(saved)
+        } else {
+            self.tab().path.as_ref().and_then(|path| {
+                git::repo_root_for(path).or_else(|| path.parent().map(|p| p.to_path_buf()))
+            })
+        };
+        if let Some(root) = root {
+            self.explorer.set_root(root);
+        }
+    }
+
+    /// Markdown表示モードを切り替える（.mdファイルのみ）。
+    fn set_md_mode(&mut self, mode: MdMode) {
+        if self.tab().is_markdown() {
+            self.tab_mut().md_mode = mode;
+            self.target = FocusTarget::Editor;
+        } else {
+            self.status = "Markdownプレビューは .md ファイルで使えます".to_string();
+        }
+    }
+
+    /// Ctrl+Shift+V: 編集→分割→プレビュー→編集 の順に切り替える。
+    fn cycle_md_mode(&mut self) {
+        let next = match self.tab().md_mode {
+            MdMode::Edit => MdMode::Split,
+            MdMode::Split => MdMode::Preview,
+            MdMode::Preview => MdMode::Edit,
+        };
+        self.set_md_mode(next);
+    }
+
+    /// 行操作（複製・移動・コメント・削除・挿入）を実行する。
+    fn line_op(&mut self, action: MenuAction) {
+        if self.tab().loading {
+            return;
+        }
+        self.target = FocusTarget::Editor;
+        let tab = self.tab_mut();
+        match action {
+            MenuAction::DuplicateLines => tab.buffer.duplicate_lines(),
+            MenuAction::MoveLineUp => tab.buffer.move_lines(-1),
+            MenuAction::MoveLineDown => tab.buffer.move_lines(1),
+            MenuAction::DeleteLines => tab.buffer.delete_lines(),
+            MenuAction::InsertLineBelow => tab.buffer.insert_line_below(),
+            MenuAction::InsertLineAbove => tab.buffer.insert_line_above(),
+            MenuAction::ToggleComment => {
+                let ext = tab
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                match editor::comment_style_for_extension(&ext) {
+                    Some(style) => tab.buffer.toggle_comment(style),
+                    None => {
+                        self.status = "この拡張子ではコメント記号が分かりません".to_string();
+                        return;
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.mark_dirty();
+    }
+
+    /// 入力・カーソル移動時に点滅を表示状態から再開する。
+    fn reset_caret_blink(&mut self) {
+        self.caret_blink_on = true;
+        self.caret_activity = Instant::now();
+    }
+
+    /// カーソルを表示するか（IME変換中は常時表示）。
+    fn caret_visible(&self) -> bool {
+        self.caret_blink_on || self.marked_utf16.is_some()
+    }
+
+    /// 自動保存と復旧ファイル書き出しの定期処理。
+    fn start_background_loop(&self, cx: &mut Context<Self>) {
+        // カーソル点滅（約500ms周期）。フェーズが変わったときだけ再描画する。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let phase = (this.caret_activity.elapsed().as_millis() / 500) % 2 == 0;
+                    if phase != this.caret_blink_on {
+                        this.caret_blink_on = phase;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.periodic(cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn periodic(&mut self, cx: &mut Context<Self>) {
+        // セッション（開いているタブ）とクラッシュ復旧用未保存タブを退避する。
+        // どちらも変化があったときだけバックグラウンドで書き出す。
+        self.write_session(cx, false);
+        self.write_recovery(cx);
+        // タブ切替・保存などで古くなったソース管理パネルを追いつかせる
+        if self.show_scm && self.scm_stale && !self.scm_loading {
+            self.refresh_scm(cx);
+        }
+        if self.config.autosave
+            && self.last_autosave.elapsed() >= Duration::from_secs(self.config.autosave_secs.max(5))
+        {
+            self.last_autosave = Instant::now();
+            let mut saved = 0;
+            for index in 0..self.tabs.len() {
+                if self.tabs[index].dirty && self.tabs[index].path.is_some() {
+                    if self.save_tab(index, false, cx) {
+                        saved += 1;
+                    }
+                }
+            }
+            if saved > 0 {
+                self.status = format!("自動保存しました（{saved}件）");
+                if self.show_scm {
+                    self.refresh_scm(cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    // ---------- タブ操作 ----------
+
+    fn new_tab(&mut self) {
+        self.untitled_counter += 1;
+        let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
+        self.tabs
+            .push(Tab::new_untitled(self.untitled_counter, encoding));
+        self.active = self.tabs.len() - 1;
+        self.target = FocusTarget::Editor;
+        self.scm_stale = true;
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        if self.tabs.get(index).is_some_and(|t| t.dirty) {
+            self.confirm = Some(Confirm::CloseTab(index));
+        } else {
+            self.do_close_tab(index);
+        }
+    }
+
+    fn do_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.untitled_counter += 1;
+            let encoding =
+                Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
+            self.tabs
+                .push(Tab::new_untitled(self.untitled_counter, encoding));
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        self.history = None;
+        self.preview = None;
+        self.scm_stale = true;
+    }
+
+    fn request_quit(&mut self, window: &mut Window) {
+        if self.tabs.iter().any(|t| t.dirty) {
+            self.confirm = Some(Confirm::Quit);
+        } else {
+            self.write_session_sync(false);
+            self.cleanup_recovery();
+            window.remove_window();
+        }
+    }
+
+    // ---------- 開く・保存 ----------
+
+    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        self.open_path_opts(path, OpenOpts::default(), cx)
+    }
+
+    /// ファイルを非同期で開く。タブは即座に作り（読み込み中表示）、
+    /// 読み込み・デコード・バッファ構築とgit取得はバックグラウンドで行う。
+    /// 大きなファイルやgitリポジトリ内でもUIを塞がない。
+    fn open_path_opts(&mut self, path: PathBuf, opts: OpenOpts, cx: &mut Context<Self>) -> bool {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref() == Some(&path))
+        {
+            self.active = index;
+            return true;
+        }
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let encoding = opts.encoding.unwrap_or_else(|| {
+            Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8)
+        });
+        let mut tab = Tab {
+            buffer: Buffer::new(),
+            path: Some(path.clone()),
+            title,
+            encoding,
+            newline: opts.newline.unwrap_or(Newline::Lf),
+            dirty: false,
+            scroll_line: opts.scroll_line,
+            scroll_col: opts.scroll_col,
+            git: None,
+            diff: HashMap::new(),
+            loading: opts.dirty_text.is_none(),
+            git_seq: 0,
+            md_mode: MdMode::Edit,
+        };
+        if let Some(text) = &opts.dirty_text {
+            // セッション復元の未保存内容（ファイルは読まない）
+            tab.buffer = Buffer::from_text(text);
+            tab.buffer.set_cursor(opts.cursor, false);
+            tab.dirty = true;
+        }
+        // 空の無題タブ1枚だけなら置き換える
+        let index = if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
+            self.tabs[0] = tab;
+            self.active = 0;
+            0
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.tabs.len() - 1
+        };
+        self.config.push_recent(&path.to_string_lossy());
+        self.save_config();
+        self.target = FocusTarget::Editor;
+        self.scm_stale = true;
+        if opts.dirty_text.is_some() {
+            self.status = format!("開きました: {}", path.display());
+            self.refresh_tab_git(index, cx);
+            return true;
+        }
+        self.status = format!("読み込み中…: {}", path.display());
+        let load_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&load_path)
+                        .map_err(|e| format!("開けませんでした: {} ({e})", load_path.display()))?;
+                    let decoded = textio::decode(&bytes);
+                    let buffer = Buffer::from_text(&decoded.text);
+                    Ok::<_, String>((buffer, decoded.encoding, decoded.newline))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(index) = this
+                    .tabs
+                    .iter()
+                    .position(|t| t.path.as_ref() == Some(&path) && t.loading)
+                else {
+                    return;
+                };
+                match result {
+                    Ok((mut buffer, encoding, newline)) => {
+                        buffer.set_cursor(opts.cursor, false);
+                        let tab = &mut this.tabs[index];
+                        tab.buffer = buffer;
+                        tab.encoding = encoding;
+                        tab.newline = newline;
+                        tab.loading = false;
+                        this.status = format!("開きました: {}", path.display());
+                        this.refresh_tab_git(index, cx);
+                        if this.show_scm {
+                            this.refresh_scm(cx);
+                        }
+                    }
+                    Err(message) => {
+                        // 読み込めなかったプレースホルダタブを取り除く
+                        this.do_close_tab(index);
+                        this.status = message;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// タブのgit状態・差分ガターをバックグラウンドで取得する。
+    /// 巨大ファイルでは差分ガター計算を省略する。
+    fn refresh_tab_git(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(path) = tab.path.clone() else {
+            tab.git = None;
+            tab.diff.clear();
+            return;
+        };
+        tab.git_seq += 1;
+        let seq = tab.git_seq;
+        let line_count = tab.buffer.line_count();
+        let want_diff = line_count <= 50_000;
+        let git_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::tab_git(&git_path, Some(line_count), want_diff) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.path.as_ref() == Some(&path) && t.git_seq == seq)
+                {
+                    match result {
+                        Some((info, diff)) => {
+                            tab.git = Some(GitState {
+                                branch: info.branch,
+                                dirty: info.dirty,
+                                untracked: info.untracked,
+                            });
+                            tab.diff = diff;
+                        }
+                        None => {
+                            tab.git = None;
+                            tab.diff.clear();
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick_open(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            cx.spawn(async move |this, cx| {
+                let picked = cx
+                    .background_executor()
+                    .spawn(async move { file_dialog::pick_text_blocking().flatten() })
+                    .await;
+                if let Some(path) = picked {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_path(path, cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        {
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("ファイルを開く".into()),
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await {
+                    let _ = this.update(cx, |this, cx| {
+                        for path in paths {
+                            this.open_path(path, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// タブを保存する。manual=true の手動保存ではgit自動コミットも行う
+    /// （自動コミットとgit状態更新はバックグラウンド）。
+    fn save_tab(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) -> bool {
+        if self.tabs[index].loading {
+            self.status = "読み込み中です。完了してから保存してください".to_string();
+            return false;
+        }
+        let Some(path) = self.tabs[index].path.clone() else {
+            return false;
+        };
+        let bytes = textio::encode(
+            &self.tabs[index].buffer.text(),
+            self.tabs[index].encoding,
+            self.tabs[index].newline,
+        );
+        if let Err(e) = std::fs::write(&path, bytes) {
+            self.status = format!("保存できませんでした: {e}");
+            return false;
+        }
+        self.tabs[index].dirty = false;
+        self.status = format!("保存しました: {}", path.display());
+        self.scm_stale = true;
+        // .gitignore の変更や自動コミットで追跡状態が変わると
+        // エクスプローラーの灰色表示も変わるため、再判定させる。
+        if manual || path.file_name().is_some_and(|name| name == ".gitignore") {
+            self.explorer.ignore_dirty = true;
+        }
+        if manual && self.config.git_auto_commit {
+            let name = self.tabs[index].title.clone();
+            let commit_path = path.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        git::auto_commit(&commit_path, &git::default_commit_message(&name))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(message) => {
+                            this.status = format!("保存しました: {} / {message}", path.display());
+                        }
+                        Err(e) => {
+                            this.status = format!("保存しました（gitコミット失敗: {e}）");
+                        }
+                    }
+                    if let Some(index) = this
+                        .tabs
+                        .iter()
+                        .position(|t| t.path.as_ref() == Some(&path))
+                    {
+                        this.refresh_tab_git(index, cx);
+                    }
+                    if this.show_scm {
+                        this.refresh_scm(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.refresh_tab_git(index, cx);
+        }
+        true
+    }
+
+    fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.tab().path.is_some() {
+            let index = self.active;
+            self.save_tab(index, true, cx);
+            if self.show_scm {
+                self.refresh_scm(cx);
+            }
+        } else {
+            self.save_active_as(cx);
+        }
+    }
+
+    fn save_active_as(&mut self, cx: &mut Context<Self>) {
+        let index = self.active;
+        let default_name = {
+            let title = &self.tabs[index].title;
+            if title.contains('.') {
+                title.clone()
+            } else {
+                format!("{title}.txt")
+            }
+        };
+        let directory = self.tabs[index]
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(windows)]
+        {
+            cx.spawn(async move |this, cx| {
+                let picked = cx
+                    .background_executor()
+                    .spawn(async move {
+                        file_dialog::save_text_blocking(directory, default_name).flatten()
+                    })
+                    .await;
+                if let Some(path) = picked {
+                    let _ = this.update(cx, |this, cx| {
+                        this.assign_path_and_save(index, path, cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        {
+            let receiver = cx.prompt_for_new_path(&directory, Some(&default_name));
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(path))) = receiver.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.assign_path_and_save(index, path, cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn assign_path_and_save(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs[index].title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.tabs[index].path = Some(path.clone());
+        self.config.push_recent(&path.to_string_lossy());
+        self.save_config();
+        self.save_tab(index, true, cx);
+    }
+
+    fn on_drop_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if path.is_file() {
+                self.open_path(path, cx);
+            }
+        }
+    }
+
+    // ---------- 編集 ----------
+
+    fn mark_dirty(&mut self) {
+        self.tab_mut().dirty = true;
+        self.ensure_cursor_visible();
+    }
+
+    fn ensure_cursor_visible(&mut self) {
+        let visible = self.visible_lines();
+        let cursor = self.tab().buffer.cursor();
+        let tab = self.tab_mut();
+        if cursor.line < tab.scroll_line {
+            tab.scroll_line = cursor.line;
+        } else if cursor.line >= tab.scroll_line + visible {
+            tab.scroll_line = cursor.line + 1 - visible;
+        }
+        // 描画セグメントは whitespace_nowrap のため、折り返し設定がONでも
+        // 実際には折り返されず長い行は右へ溢れる。そのままでは入力中の
+        // カーソルが画面外に出て見えなくなるので、本格的な折り返しを
+        // 実装するまでは設定によらず横スクロールでカーソルを可視化する。
+        // scroll_col は描画側 col_offset と同じ「列」のまま、
+        // 見えているかの判定だけ表示幅（全角=2）で行う
+        let line_text = tab.buffer.line(cursor.line).to_string();
+        tab.scroll_col = adjusted_scroll_col(&line_text, tab.scroll_col, cursor.col);
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.tab().buffer.selected_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.tab().buffer.selected_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.tab_mut().buffer.insert_text("");
+            self.mark_dirty();
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(text) = item.text() {
+                let text = text.to_string();
+                self.tab_mut().buffer.insert_text(&text);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    // ---------- 検索・置換 ----------
+
+    fn find_next(&mut self, forward: bool) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        let query = self.search_query.clone();
+        let case = self.case_sensitive;
+        let tab = self.tab_mut();
+        let cursor = tab.buffer.cursor();
+        let found = if forward {
+            // 現在の選択の直後から探す
+            let from = tab
+                .buffer
+                .selection_range()
+                .map(|(_, end)| end)
+                .unwrap_or(cursor);
+            tab.buffer.find_next(&query, case, from)
+        } else {
+            let from = tab
+                .buffer
+                .selection_range()
+                .map(|(start, _)| start)
+                .unwrap_or(cursor);
+            tab.buffer.find_prev(&query, case, from)
+        };
+        match found {
+            Some((start, end)) => {
+                tab.buffer.set_cursor(start, false);
+                tab.buffer.set_cursor(end, true);
+                self.status = format!("見つかりました: {}行目", start.line + 1);
+                self.ensure_cursor_visible();
+            }
+            None => {
+                self.status = format!("見つかりません: {query}");
+            }
+        }
+    }
+
+    fn replace_one(&mut self) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        // 現在の選択が検索語と一致していれば置換してから次へ
+        let query = self.search_query.clone();
+        let replacement = self.replace_query.clone();
+        let case = self.case_sensitive;
+        let selected = self.tab().buffer.selected_text();
+        let matches = selected.is_some_and(|text| {
+            if case {
+                text == query
+            } else {
+                text.to_lowercase() == query.to_lowercase()
+            }
+        });
+        if matches {
+            self.tab_mut().buffer.insert_text(&replacement);
+            self.mark_dirty();
+        }
+        self.find_next(true);
+    }
+
+    fn replace_all(&mut self) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        let query = self.search_query.clone();
+        let replacement = self.replace_query.clone();
+        let case = self.case_sensitive;
+        let count = self
+            .tab_mut()
+            .buffer
+            .replace_all(&query, &replacement, case);
+        if count > 0 {
+            self.mark_dirty();
+        }
+        self.status = format!("{count}件置換しました");
+    }
+
+    // ---------- git ----------
+
+    fn open_history(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.tab().path.clone() else {
+            self.status = "ファイルを開いてから履歴を見てください".to_string();
+            return;
+        };
+        self.status = "履歴を取得中…".to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::history(&path, 50) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(commits) => {
+                        if commits.is_empty() {
+                            this.status = "コミット履歴がありません".to_string();
+                        } else {
+                            this.history = Some(HistoryPanel {
+                                commits,
+                                selected: None,
+                            });
+                            this.status = "SagamiNote".to_string();
+                        }
+                    }
+                    Err(e) => {
+                        this.status = format!("履歴を取得できませんでした: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(panel) = &self.history else { return };
+        let Some(commit) = panel.commits.get(index) else {
+            return;
+        };
+        let hash = commit.hash.clone();
+        // ハッシュは短縮表示（フルだとダイアログからはみ出す）
+        let short = &hash[..hash.len().min(7)];
+        let title = format!("{short} {} {}", commit.date, commit.subject);
+        if let Some(panel) = &mut self.history {
+            panel.selected = Some(index);
+        }
+        self.preview_at(&hash, title, cx);
+    }
+
+    /// 現在のファイルを指定コミット時点の内容でプレビューする（復元付き、非同期）。
+    fn preview_at(&mut self, hash: &str, title: String, cx: &mut Context<Self>) {
+        let Some(path) = self.tab().path.clone() else {
+            self.status = "ファイルを開いてからプレビューしてください".to_string();
+            return;
+        };
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        let hash = hash.to_string();
+        self.status = "過去版を取得中…".to_string();
+        cx.spawn(async move |this, cx| {
+            let show_path = path.clone();
+            let show_hash = hash.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::show_at(&show_path, &show_hash) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(text) => {
+                        this.preview = Some(CommitPreview { title, text, hash });
+                        this.status = "SagamiNote".to_string();
+                    }
+                    Err(e) => {
+                        this.status = format!("過去版を取得できませんでした: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_preview(&mut self) {
+        let Some(preview) = self.preview.take() else {
+            return;
+        };
+        let text = preview.text.clone();
+        let tab = self.tab_mut();
+        tab.buffer.select_all();
+        tab.buffer.insert_text(&text);
+        self.mark_dirty();
+        self.status = format!(
+            "{} の版に戻しました（未保存）",
+            &preview.hash[..preview.hash.len().min(7)]
+        );
+        self.history = None;
+    }
+
+    /// ソース管理パネルを現在のタブのリポジトリで再取得する（非同期）。
+    /// 同じ対象の取得が進行中なら重複実行しない。statusが前回と同じなら
+    /// コミットログの再取得を省略する（gitプロセス削減）。
+    fn refresh_scm(&mut self, cx: &mut Context<Self>) {
+        self.scm_stale = false;
+        let Some(path) = self.tab().path.clone() else {
+            self.scm = None;
+            self.scm_loading = false;
+            self.scm_loading_path = None;
+            self.selected_commit = None;
+            return;
+        };
+        if self.scm_loading && self.scm_loading_path.as_ref() == Some(&path) {
+            return;
+        }
+        self.scm_generation += 1;
+        let generation = self.scm_generation;
+        self.scm_loading = true;
+        self.scm_loading_path = Some(path.clone());
+        let cached = self.scm.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = git::repo_status(&path)?;
+                    // statusが変わっていなければログはキャッシュを再利用
+                    if let Some(cached) = cached
+                        && cached.status == status
+                    {
+                        return Some(cached);
+                    }
+                    let (log, log_error) = match git::repo_log(&path, 30) {
+                        Ok(log) => (log, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    };
+                    Some(ScmState {
+                        status,
+                        log,
+                        log_error,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // 取得中にタブが切り替わっていたら古い結果を捨てる
+                if this.scm_generation == generation {
+                    // リポジトリが変わったらグラフ選択を外す
+                    let root_changed = match (&this.scm, &result) {
+                        (Some(old), Some(new)) => old.status.root != new.status.root,
+                        (None, Some(_)) => false,
+                        _ => true,
+                    };
+                    if root_changed {
+                        this.selected_commit = None;
+                    }
+                    this.scm = result;
+                    this.scm_loading = false;
+                    this.scm_loading_path = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// git操作をバックグラウンドで実行し、完了後にパネルとタブ状態を更新する。
+    fn run_git_op(
+        &mut self,
+        label: &'static str,
+        after: AfterGitOp,
+        cx: &mut Context<Self>,
+        op: impl FnOnce(&std::path::Path) -> Result<String, String> + Send + 'static,
+    ) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let Some(path) = self.tab().path.clone() else {
+            self.status = "ファイルを開いてから実行してください".to_string();
+            return;
+        };
+        self.git_busy = Some(label);
+        self.status = format!("{label}実行中…");
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { op(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = None;
+                match result {
+                    Ok(message) => {
+                        let first = message.lines().next().unwrap_or("完了");
+                        this.status = if first.is_empty() {
+                            format!("{label}完了")
+                        } else {
+                            format!("{label}: {first}")
+                        };
+                        match after {
+                            AfterGitOp::ClearCommitMessage => this.commit_message.clear(),
+                            // pull/sync後はファイル内容が変わっている可能性がある
+                            AfterGitOp::ReloadActive => this.reload_active(cx),
+                            AfterGitOp::None => {}
+                        }
+                    }
+                    Err(e) => {
+                        this.status = format!(
+                            "{label}失敗: {}",
+                            e.lines().next().unwrap_or("不明なエラー")
+                        );
+                    }
+                }
+                let index = this.active;
+                this.refresh_tab_git(index, cx);
+                // ステージ／コミット等で追跡状態が変わりうる
+                this.explorer.ignore_dirty = true;
+                if this.show_scm {
+                    this.refresh_scm(cx);
+                } else {
+                    this.scm_stale = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn git_push_pull(&mut self, push: bool, cx: &mut Context<Self>) {
+        if push {
+            self.run_git_op("git push", AfterGitOp::None, cx, |path| git::push(path));
+        } else {
+            self.run_git_op("git pull", AfterGitOp::ReloadActive, cx, |path| {
+                git::pull(path)
+            });
+        }
+    }
+
+    fn git_sync(&mut self, cx: &mut Context<Self>) {
+        self.run_git_op("同期", AfterGitOp::ReloadActive, cx, |path| {
+            git::sync(path)
+        });
+    }
+
+    /// コミット（mode: 0=コミットのみ、1=コミットしてプッシュ、2=コミットして同期）。
+    fn git_commit(&mut self, mode: u8, cx: &mut Context<Self>) {
+        self.commit_menu_open = false;
+        let message = self.commit_message.trim().to_string();
+        if message.is_empty() {
+            self.status = "コミットメッセージを入力してください".to_string();
+            self.target = FocusTarget::Commit;
+            return;
+        }
+        // ステージ済みがなければ全変更をステージしてコミットする
+        // （commit_changes のVSCode式既定挙動に任せる）
+        if let Some(scm) = &self.scm {
+            if scm.status.changes.is_empty() {
+                self.status = "コミットする変更がありません".to_string();
+                return;
+            }
+        }
+        self.run_git_op(
+            "コミット",
+            AfterGitOp::ClearCommitMessage,
+            cx,
+            move |path| {
+                let committed = git::commit_changes(path, &message)?;
+                match mode {
+                    1 => match git::push(path) {
+                        Ok(pushed) => Ok(format!("{committed} / push: {pushed}")),
+                        Err(e) => Ok(format!("{committed}（push失敗: {e}）")),
+                    },
+                    2 => match git::sync(path) {
+                        Ok(synced) => Ok(format!("{committed} / 同期: {synced}")),
+                        Err(e) => Ok(format!("{committed}（同期失敗: {e}）")),
+                    },
+                    _ => Ok(committed),
+                }
+            },
+        );
+    }
+
+    fn git_stage(&mut self, rel_path: String, stage: bool, cx: &mut Context<Self>) {
+        if stage {
+            self.run_git_op("ステージ", AfterGitOp::None, cx, move |path| {
+                git::stage_file(path, &rel_path)
+            });
+        } else {
+            self.run_git_op("ステージ解除", AfterGitOp::None, cx, move |path| {
+                git::unstage_file(path, &rel_path)
+            });
+        }
+    }
+
+    fn git_discard(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        self.discard_confirm = None;
+        self.run_git_op(
+            "変更の破棄",
+            AfterGitOp::ReloadActive,
+            cx,
+            move |path| git::discard_file(path, &rel_path),
+        );
+    }
+
+    /// 変更ファイルの差分プレビューを開く（非同期取得）。
+    fn open_diff(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(scm) = &self.scm else { return };
+        let path = scm.status.root.join(&rel_path);
+        self.status = "差分を取得中…".to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::diff_text(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(text) => {
+                        this.diff_view = Some(DiffView {
+                            title: format!("差分: {rel_path}"),
+                            text: if text.trim().is_empty() {
+                                "（差分はありません）".to_string()
+                            } else {
+                                text
+                            },
+                        });
+                    }
+                    Err(e) => {
+                        this.status = format!("差分を取得できませんでした: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 変更ファイルをタブで開く。
+    fn open_change_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(scm) = &self.scm else { return };
+        let path = scm.status.root.join(rel_path);
+        if path.is_file() {
+            self.open_path(path, cx);
+        } else {
+            self.status = format!("ファイルがありません（削除済み）: {rel_path}");
+        }
+    }
+
+    /// pull/sync後にアクティブタブを読み直す（非同期、未保存変更があれば何もしない）。
+    fn reload_active(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.tab().path.clone() else {
+            return;
+        };
+        if self.tab().dirty || self.tab().loading {
+            return;
+        }
+        let cursor = self.tab().buffer.cursor();
+        cx.spawn(async move |this, cx| {
+            let load_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&load_path).ok()?;
+                    let decoded = textio::decode(&bytes);
+                    Some((
+                        Buffer::from_text(&decoded.text),
+                        decoded.encoding,
+                        decoded.newline,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((mut buffer, encoding, newline)) = result
+                    && let Some(tab) = this
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.path.as_ref() == Some(&path) && !t.dirty && !t.loading)
+                {
+                    buffer.set_cursor(cursor, false);
+                    tab.buffer = buffer;
+                    tab.encoding = encoding;
+                    tab.newline = newline;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---------- セッション復元 ----------
+
+    /// 開いているタブをセッションファイルへ書き出す（変化時のみ、非同期）。
+    /// `discard_dirty=true` は「保存しないで終了」時用で、未保存内容は含めない。
+    fn write_session(&mut self, cx: &mut Context<Self>, discard_dirty: bool) {
+        if !self.config.restore_session {
+            return;
+        }
+        // 署名（タブ構成・カーソル・版番号）が同じなら本文結合も書き出しも省略
+        let sig = self.session_sig(discard_dirty);
+        if self.last_session_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        self.last_session_sig = Some(sig);
+        let text = self.session_text(discard_dirty);
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    write_file_atomic(&session_path(), &text);
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    /// 終了直前用の同期版（ウィンドウを閉じる前に確実に書く）。
+    fn write_session_sync(&mut self, discard_dirty: bool) {
+        if !self.config.restore_session {
+            return;
+        }
+        let text = self.session_text(discard_dirty);
+        self.last_session_sig = Some(self.session_sig(discard_dirty));
+        write_file_atomic(&session_path(), &text);
+    }
+
+    fn session_sig(&self, discard_dirty: bool) -> String {
+        let mut sig = format!("{}|{}|", self.active, discard_dirty);
+        for tab in &self.tabs {
+            let cursor = tab.buffer.cursor();
+            sig.push_str(&format!(
+                "{}|{}|{}:{}|{}:{}|{}|{};",
+                tab.path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                tab.title,
+                cursor.line,
+                cursor.col,
+                tab.scroll_line,
+                tab.scroll_col,
+                tab.dirty,
+                tab.buffer.version()
+            ));
+        }
+        sig
+    }
+
+    fn session_text(&self, discard_dirty: bool) -> String {
+        let mut tabs = Vec::new();
+        let mut active = 0usize;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            // 空の無題タブは保存しない
+            if tab.path.is_none() && !tab.dirty {
+                continue;
+            }
+            if discard_dirty && tab.path.is_none() {
+                continue;
+            }
+            if index == self.active {
+                active = tabs.len();
+            }
+            tabs.push(SessionTab {
+                path: tab.path.clone(),
+                title: tab.title.clone(),
+                cursor: tab.buffer.cursor(),
+                scroll_line: tab.scroll_line,
+                scroll_col: tab.scroll_col,
+                encoding: tab.encoding,
+                newline: tab.newline,
+                dirty_text: if tab.dirty && !discard_dirty {
+                    Some(tab.buffer.text())
+                } else {
+                    None
+                },
+            });
+        }
+        if active >= tabs.len() {
+            active = tabs.len().saturating_sub(1);
+        }
+        serialize_session(active, &tabs)
+    }
+
+    /// セッションファイルから前回のタブを復元する。
+    fn restore_session(&mut self, cx: &mut Context<Self>) {
+        let Ok(data) = std::fs::read_to_string(session_path()) else {
+            return;
+        };
+        let Some((active, tabs)) = parse_session(&data) else {
+            return;
+        };
+        if tabs.is_empty() {
+            return;
+        }
+        for tab in tabs {
+            match tab.path {
+                Some(path) => {
+                    self.open_path_opts(
+                        path,
+                        OpenOpts {
+                            cursor: tab.cursor,
+                            scroll_line: tab.scroll_line,
+                            scroll_col: tab.scroll_col,
+                            dirty_text: tab.dirty_text,
+                            encoding: Some(tab.encoding),
+                            newline: Some(tab.newline),
+                        },
+                        cx,
+                    );
+                }
+                None => {
+                    // 未保存の無題タブ
+                    let mut buffer = Buffer::from_text(tab.dirty_text.as_deref().unwrap_or(""));
+                    buffer.set_cursor(tab.cursor, false);
+                    let new_tab = Tab {
+                        buffer,
+                        path: None,
+                        title: tab.title,
+                        encoding: tab.encoding,
+                        newline: tab.newline,
+                        dirty: true,
+                        scroll_line: tab.scroll_line,
+                        scroll_col: tab.scroll_col,
+                        git: None,
+                        diff: HashMap::new(),
+                        loading: false,
+                        git_seq: 0,
+                        md_mode: MdMode::Edit,
+                    };
+                    if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
+                        self.tabs[0] = new_tab;
+                    } else {
+                        self.tabs.push(new_tab);
+                    }
+                    self.untitled_counter += 1;
+                }
+            }
+        }
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+        self.status = "前回のタブを復元しました".to_string();
+    }
+
+    // ---------- クラッシュ復旧 ----------
+
+    /// 未保存タブを復旧ファイルへ退避する（変化時のみ、非同期）。
+    /// セッション復元が有効な場合はそちらに未保存内容も含まれるため書かない。
+    fn write_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.config.restore_session {
+            return;
+        }
+        // 署名（パス＋版番号）が前回と同じなら全文の結合・書き出しを省略する
+        let sig: String = self
+            .tabs
+            .iter()
+            .filter(|t| t.dirty)
+            .map(|t| {
+                format!(
+                    "{}:{};",
+                    t.path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    t.buffer.version()
+                )
+            })
+            .collect();
+        if self.last_recovery_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        self.last_recovery_sig = Some(sig);
+        if self.tabs.iter().all(|t| !t.dirty) {
+            self.cleanup_recovery();
+            return;
+        }
+        // 形式: タブごとに「path\tencoding\tnewline\tbyte_len\n本文」
+        let mut out = String::new();
+        for tab in self.tabs.iter().filter(|t| t.dirty) {
+            let text = tab.buffer.text();
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\n{}",
+                tab.path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                tab.encoding.name(),
+                tab.newline.name(),
+                text.len(),
+                text
+            ));
+        }
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    write_file_atomic(&recovery_path(), &out);
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn cleanup_recovery(&self) {
+        let _ = std::fs::remove_file(recovery_path());
+    }
+
+    fn restore_recovery(&mut self, cx: &mut Context<Self>) {
+        self.recovery_offer = false;
+        let Ok(data) = std::fs::read_to_string(recovery_path()) else {
+            return;
+        };
+        let mut rest = data.as_str();
+        let mut restored = 0;
+        while !rest.is_empty() {
+            let Some(newline_at) = rest.find('\n') else {
+                break;
+            };
+            let header = &rest[..newline_at];
+            let parts: Vec<&str> = header.split('\t').collect();
+            if parts.len() != 4 {
+                break;
+            }
+            let len: usize = parts[3].parse().unwrap_or(0);
+            let body_start = newline_at + 1;
+            if body_start + len > rest.len() {
+                break;
+            }
+            let text = &rest[body_start..body_start + len];
+            let path = if parts[0].is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(parts[0]))
+            };
+            let title = path
+                .as_ref()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "復旧したメモ".to_string());
+            self.tabs.push(Tab {
+                buffer: Buffer::from_text(text),
+                path,
+                title,
+                encoding: Encoding::from_name(parts[1]).unwrap_or(Encoding::Utf8),
+                newline: if parts[2] == "CRLF" {
+                    Newline::CrLf
+                } else {
+                    Newline::Lf
+                },
+                dirty: true,
+                scroll_line: 0,
+                scroll_col: 0,
+                git: None,
+                diff: HashMap::new(),
+                loading: false,
+                git_seq: 0,
+                md_mode: MdMode::Edit,
+            });
+            restored += 1;
+            rest = &rest[body_start + len..];
+        }
+        if restored > 0 {
+            // 空の無題タブが残っていたら消す
+            if self.tabs.len() > restored
+                && self.tabs[0].path.is_none()
+                && !self.tabs[0].dirty
+                && self.tabs[0].buffer.text().is_empty()
+            {
+                self.tabs.remove(0);
+            }
+            self.active = self.tabs.len() - 1;
+            for index in 0..self.tabs.len() {
+                self.refresh_tab_git(index, cx);
+            }
+            self.status = format!("{restored}件の未保存メモを復旧しました");
+        }
+        self.cleanup_recovery();
+    }
+}
+
+fn recovery_path() -> PathBuf {
+    config::config_dir().join("recovery.txt")
+}
+
+fn session_path() -> PathBuf {
+    config::config_dir().join("session.txt")
+}
+
+/// 一時ファイルへ書いてから置き換える（途中で落ちても壊れない）。
+fn write_file_atomic(path: &std::path::Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&temp, text).is_ok() {
+        if std::fs::rename(&temp, path).is_err() {
+            // Windowsで既存ファイルへのrenameが失敗する場合は直接書く
+            let _ = std::fs::write(path, text);
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+}
+
+/// セッションに保存するタブ1枚分。
+struct SessionTab {
+    path: Option<PathBuf>,
+    title: String,
+    cursor: Pos,
+    scroll_line: usize,
+    scroll_col: usize,
+    encoding: Encoding,
+    newline: Newline,
+    dirty_text: Option<String>,
+}
+
+fn escape_field(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+
+fn unescape_field(text: &str) -> String {
+    text.replace("%09", "\t")
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%25", "%")
+}
+
+/// セッション形式:
+/// 1行目 `active=<index>`、以降タブごとに
+/// `path\ttitle\tcursor_line\tcursor_col\tscroll_line\tscroll_col\tencoding\tnewline\tdirty_byte_len\n本文`
+/// （dirtyでなければ本文なし・長さ0。path空は無題タブ）
+fn serialize_session(active: usize, tabs: &[SessionTab]) -> String {
+    let mut out = format!("active={active}\n");
+    for tab in tabs {
+        let body = tab.dirty_text.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n{}",
+            escape_field(
+                &tab.path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            escape_field(&tab.title),
+            tab.cursor.line,
+            tab.cursor.col,
+            tab.scroll_line,
+            tab.scroll_col,
+            tab.encoding.name(),
+            tab.newline.name(),
+            body.len(),
+            body
+        ));
+    }
+    out
+}
+
+fn parse_session(data: &str) -> Option<(usize, Vec<SessionTab>)> {
+    let (first, mut rest) = data.split_once('\n')?;
+    let active: usize = first.strip_prefix("active=")?.trim().parse().ok()?;
+    let mut tabs = Vec::new();
+    while !rest.is_empty() {
+        let newline_at = rest.find('\n')?;
+        let parts: Vec<&str> = rest[..newline_at].split('\t').collect();
+        if parts.len() != 9 {
+            break;
+        }
+        let len: usize = parts[8].parse().ok()?;
+        let body_start = newline_at + 1;
+        if body_start + len > rest.len() {
+            break;
+        }
+        let body = &rest[body_start..body_start + len];
+        let path = unescape_field(parts[0]);
+        tabs.push(SessionTab {
+            path: if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            },
+            title: unescape_field(parts[1]),
+            cursor: Pos::new(parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0)),
+            scroll_line: parts[4].parse().unwrap_or(0),
+            scroll_col: parts[5].parse().unwrap_or(0),
+            encoding: Encoding::from_name(parts[6]).unwrap_or(Encoding::Utf8),
+            newline: Newline::from_name(parts[7]).unwrap_or(Newline::Lf),
+            dirty_text: if len > 0 || parts[0].is_empty() {
+                Some(body.to_string())
+            } else {
+                None
+            },
+        });
+        rest = &rest[body_start + len..];
+    }
+    Some((active, tabs))
+}
+
+// ---------- UTF-16変換（IME用） ----------
+
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(|c| c.len_utf16()).sum()
+}
+
+fn utf16_to_byte(s: &str, utf16_index: usize) -> usize {
+    let mut count = 0;
+    for (byte, ch) in s.char_indices() {
+        if count >= utf16_index {
+            return byte;
+        }
+        count += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// バッファ全体テキスト中のUTF-16オフセットをPosに変換する。
+fn utf16_offset_to_pos(buffer: &Buffer, utf16_index: usize) -> Pos {
+    let text = buffer.text();
+    let byte = utf16_to_byte(&text, utf16_index);
+    let char_offset = text[..byte].chars().count();
+    buffer.offset_to_pos(char_offset)
+}
+
+/// Posをバッファ全体テキスト中のUTF-16オフセットに変換する。
+fn pos_to_utf16_offset(buffer: &Buffer, pos: Pos) -> usize {
+    let char_offset = buffer.pos_to_offset(pos);
+    buffer
+        .text()
+        .chars()
+        .take(char_offset)
+        .map(|c| c.len_utf16())
+        .sum()
+}
+
+impl NoteApp {
+    // ---------- メニュー ----------
+
+    fn handle_menu_action(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        match action {
+            MenuAction::NewTab => self.new_tab(),
+            MenuAction::Open => self.pick_open(cx),
+            MenuAction::Save => self.save_active(cx),
+            MenuAction::SaveAs => self.save_active_as(cx),
+            MenuAction::Recent => self.show_recent = true,
+            MenuAction::Quit => self.request_quit(window),
+            MenuAction::Undo => {
+                self.target = FocusTarget::Editor;
+                if self.tab_mut().buffer.undo() {
+                    self.mark_dirty();
+                }
+            }
+            MenuAction::Redo => {
+                self.target = FocusTarget::Editor;
+                if self.tab_mut().buffer.redo() {
+                    self.mark_dirty();
+                }
+            }
+            MenuAction::Cut => {
+                self.target = FocusTarget::Editor;
+                self.cut_selection(cx);
+            }
+            MenuAction::Copy => self.copy_selection(cx),
+            MenuAction::Paste => {
+                self.target = FocusTarget::Editor;
+                self.paste(cx);
+            }
+            MenuAction::Delete => {
+                self.target = FocusTarget::Editor;
+                if self.tab().buffer.selected_text().is_some() {
+                    self.tab_mut().buffer.insert_text("");
+                } else {
+                    self.tab_mut().buffer.delete_forward();
+                }
+                self.mark_dirty();
+            }
+            MenuAction::SelectAll => {
+                self.target = FocusTarget::Editor;
+                self.tab_mut().buffer.select_all();
+            }
+            MenuAction::Find => {
+                self.find_open = true;
+                self.target = FocusTarget::Search;
+                if let Some(text) = self.tab().buffer.selected_text() {
+                    if !text.contains('\n') {
+                        self.search_query = text;
+                    }
+                }
+            }
+            MenuAction::Replace => {
+                self.find_open = true;
+                self.replace_open = true;
+                self.target = FocusTarget::Search;
+            }
+            MenuAction::ToggleLineNumbers => {
+                self.config.show_line_numbers = !self.config.show_line_numbers;
+                self.save_config();
+            }
+            MenuAction::ToggleWordWrap => {
+                self.config.word_wrap = !self.config.word_wrap;
+                self.save_config();
+            }
+            MenuAction::ZoomIn => self.set_zoom(self.config.font_size + 1.0),
+            MenuAction::ZoomOut => self.set_zoom(self.config.font_size - 1.0),
+            MenuAction::ZoomReset => self.set_zoom(14.0),
+            MenuAction::ToggleDark => {
+                self.config.dark = !self.config.dark;
+                self.save_config();
+            }
+            MenuAction::ToggleSourceControl => self.toggle_scm(cx),
+            MenuAction::ToggleExplorer => self.toggle_explorer(),
+            MenuAction::MdEdit => self.set_md_mode(MdMode::Edit),
+            MenuAction::MdPreview => self.set_md_mode(MdMode::Preview),
+            MenuAction::MdSplit => self.set_md_mode(MdMode::Split),
+            MenuAction::DuplicateLines
+            | MenuAction::MoveLineUp
+            | MenuAction::MoveLineDown
+            | MenuAction::ToggleComment
+            | MenuAction::DeleteLines
+            | MenuAction::InsertLineBelow
+            | MenuAction::InsertLineAbove => self.line_op(action),
+            MenuAction::FileHistory => {
+                if self.history.is_some() {
+                    self.history = None;
+                } else {
+                    self.open_history(cx);
+                }
+            }
+            MenuAction::Settings => self.show_settings = true,
+        }
+        cx.notify();
+    }
+
+    // ---------- キーボード ----------
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_caret_blink();
+        // IME変換中はEnter（確定）やBackspace等をIME側に任せる
+        if self.marked_utf16.is_some() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        // ダイアログ表示中はEscだけ受ける
+        if self.show_settings
+            || self.confirm.is_some()
+            || self.preview.is_some()
+            || self.diff_view.is_some()
+            || self.discard_confirm.is_some()
+            || self.explorer.delete_confirm.is_some()
+        {
+            if key == "escape" {
+                self.show_settings = false;
+                self.confirm = None;
+                self.preview = None;
+                self.diff_view = None;
+                self.discard_confirm = None;
+                self.explorer.delete_confirm = None;
+                cx.notify();
+            }
+            return;
+        }
+        // メニューが開いているときはEscで閉じる、Alt+文字で切替
+        if key == "escape" && (self.open_menu.is_some() || self.show_recent) {
+            self.open_menu = None;
+            self.show_recent = false;
+            cx.notify();
+            return;
+        }
+        if self.recovery_offer {
+            return;
+        }
+        // 読み込み中のタブへの文字入力・編集は受け付けない
+        if self.target == FocusTarget::Editor
+            && self.tab().loading
+            && !(ctrl && matches!(key, "n" | "o" | "t" | "w" | "tab" | "g" | "e"))
+        {
+            return;
+        }
+
+        if ctrl {
+            match key {
+                "n" => self.new_tab(),
+                "o" => self.pick_open(cx),
+                "s" if shift => self.save_active_as(cx),
+                "s" => self.save_active(cx),
+                "t" => self.new_tab(),
+                "w" => {
+                    let index = self.active;
+                    self.request_close_tab(index);
+                }
+                "f" => {
+                    self.find_open = true;
+                    self.target = FocusTarget::Search;
+                    if let Some(text) = self.tab().buffer.selected_text() {
+                        if !text.contains('\n') {
+                            self.search_query = text;
+                        }
+                    }
+                }
+                "h" => {
+                    self.find_open = true;
+                    self.replace_open = true;
+                    self.target = FocusTarget::Search;
+                }
+                "a" if self.target == FocusTarget::Editor => {
+                    self.tab_mut().buffer.select_all();
+                }
+                "v" if shift => self.cycle_md_mode(),
+                "d" if shift && self.target == FocusTarget::Editor => {
+                    self.line_op(MenuAction::DuplicateLines)
+                }
+                "k" if shift && self.target == FocusTarget::Editor => {
+                    self.line_op(MenuAction::DeleteLines)
+                }
+                "/" if self.target == FocusTarget::Editor => {
+                    self.line_op(MenuAction::ToggleComment)
+                }
+                "c" if self.target == FocusTarget::Editor => self.copy_selection(cx),
+                "x" if self.target == FocusTarget::Editor => self.cut_selection(cx),
+                "v" if self.target == FocusTarget::Editor => self.paste(cx),
+                "z" if self.target == FocusTarget::Editor => {
+                    if self.tab_mut().buffer.undo() {
+                        self.mark_dirty();
+                    }
+                }
+                "y" if self.target == FocusTarget::Editor => {
+                    if self.tab_mut().buffer.redo() {
+                        self.mark_dirty();
+                    }
+                }
+                "tab" => {
+                    if !self.tabs.is_empty() {
+                        self.active = (self.active + 1) % self.tabs.len();
+                        self.scm_stale = true;
+                        if self.show_scm {
+                            self.refresh_scm(cx);
+                        }
+                    }
+                }
+                "enter" if self.target == FocusTarget::Commit => self.git_commit(0, cx),
+                "enter" if shift && self.target == FocusTarget::Editor => {
+                    self.line_op(MenuAction::InsertLineAbove)
+                }
+                "enter" if self.target == FocusTarget::Editor => {
+                    self.line_op(MenuAction::InsertLineBelow)
+                }
+                "g" if shift => self.toggle_scm(cx),
+                "e" if shift => self.toggle_explorer(),
+                "=" | "+" => self.set_zoom(self.config.font_size + 1.0),
+                "-" => self.set_zoom(self.config.font_size - 1.0),
+                "0" => self.set_zoom(14.0),
+                "v" if self.target == FocusTarget::Commit => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            let text = text.replace(['\n', '\r'], " ");
+                            self.commit_message.push_str(&text);
+                        }
+                    }
+                }
+                "v" if self.target == FocusTarget::ExplorerInput => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            let text = text.replace(['\n', '\r', '/', '\\'], "");
+                            self.explorer.input.push_str(&text);
+                        }
+                    }
+                }
+                "v" if matches!(self.target, FocusTarget::Search | FocusTarget::Replace) => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            let text = text.replace(['\n', '\r'], " ");
+                            if self.target == FocusTarget::Search {
+                                self.search_query.push_str(&text);
+                            } else {
+                                self.replace_query.push_str(&text);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if alt {
+            // Alt+↑/↓ で行移動
+            if self.target == FocusTarget::Editor && matches!(key, "up" | "down") {
+                self.line_op(if key == "up" {
+                    MenuAction::MoveLineUp
+                } else {
+                    MenuAction::MoveLineDown
+                });
+                cx.notify();
+                return;
+            }
+            // Alt+F / E / V でメニューを開閉（Windowsのメモ帳風）
+            let menu = match key {
+                "f" => Some(MenuKind::File),
+                "e" => Some(MenuKind::Edit),
+                "v" => Some(MenuKind::View),
+                _ => None,
+            };
+            if let Some(menu) = menu {
+                self.open_menu = if self.open_menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
+                cx.notify();
+            }
+            return;
+        }
+
+        // エクスプローラーの名前入力欄（Enterで確定、Escで取消、文字はIME経由）
+        if self.target == FocusTarget::ExplorerInput {
+            match key {
+                "backspace" => {
+                    self.explorer.input.pop();
+                }
+                "enter" => self.explorer_confirm_input(cx),
+                "escape" => {
+                    self.explorer.cancel_input();
+                    self.target = FocusTarget::Editor;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // コミットメッセージ欄の編集（Ctrl+Enterでコミット、文字はIME経由）
+        if self.target == FocusTarget::Commit {
+            match key {
+                "backspace" => {
+                    self.commit_message.pop();
+                }
+                "escape" => {
+                    self.target = FocusTarget::Editor;
+                    self.commit_menu_open = false;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 検索・置換欄の編集
+        if self.target != FocusTarget::Editor {
+            let field = if self.target == FocusTarget::Search {
+                &mut self.search_query
+            } else {
+                &mut self.replace_query
+            };
+            match key {
+                "backspace" => {
+                    field.pop();
+                }
+                "escape" => {
+                    self.find_open = false;
+                    self.replace_open = false;
+                    self.target = FocusTarget::Editor;
+                }
+                "enter" => {
+                    if self.target == FocusTarget::Search {
+                        self.find_next(!shift);
+                    } else {
+                        self.replace_one();
+                    }
+                }
+                "tab" => {
+                    self.target = if self.target == FocusTarget::Search {
+                        FocusTarget::Replace
+                    } else {
+                        FocusTarget::Search
+                    };
+                    if self.target == FocusTarget::Replace {
+                        self.replace_open = true;
+                    }
+                }
+                // 文字入力はIME経由で受け取る
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // エディタ編集
+        let page = self.visible_lines() as isize;
+        let tab = self.tab_mut();
+        match key {
+            "backspace" => {
+                tab.buffer.backspace();
+                self.mark_dirty();
+            }
+            "delete" => {
+                tab.buffer.delete_forward();
+                self.mark_dirty();
+            }
+            "enter" => {
+                tab.buffer.insert_text("\n");
+                self.mark_dirty();
+            }
+            "tab" => {
+                tab.buffer.insert_text("    ");
+                self.mark_dirty();
+            }
+            "left" => {
+                tab.buffer.move_left(shift);
+                self.ensure_cursor_visible();
+            }
+            "right" => {
+                tab.buffer.move_right(shift);
+                self.ensure_cursor_visible();
+            }
+            "up" => {
+                tab.buffer.move_up(shift);
+                self.ensure_cursor_visible();
+            }
+            "down" => {
+                tab.buffer.move_down(shift);
+                self.ensure_cursor_visible();
+            }
+            "home" => {
+                tab.buffer.move_home(shift);
+                self.ensure_cursor_visible();
+            }
+            "end" => {
+                tab.buffer.move_end(shift);
+                self.ensure_cursor_visible();
+            }
+            "pageup" => {
+                tab.buffer.move_page(shift, -page);
+                self.ensure_cursor_visible();
+            }
+            "pagedown" => {
+                tab.buffer.move_page(shift, page);
+                self.ensure_cursor_visible();
+            }
+            "escape" => {
+                self.find_open = false;
+                self.replace_open = false;
+                self.show_recent = false;
+                self.history = None;
+                self.open_menu = None;
+                self.commit_menu_open = false;
+            }
+            // 文字入力はIME経由（EntityInputHandler）で受け取る
+            _ => {}
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    // ---------- マウス ----------
+
+    /// エディタ上のクリック位置をPosに変換する。
+    /// 横位置は行テキストを走査し、表示幅（半角=1、全角=2）から列を求める。
+    fn pos_for_point(&self, point: Point<Pixels>) -> Pos {
+        let bounds = self.editor_bounds.get();
+        let gutter = if self.config.show_line_numbers {
+            64.0
+        } else {
+            16.0
+        };
+        let x = f32::from(point.x - bounds.origin.x) - gutter;
+        let y = f32::from(point.y - bounds.origin.y);
+        let char_width = char_width_px(self.config.font_size);
+        let tab = self.tab();
+        let line = (tab.scroll_line as isize + (y / self.line_height()) as isize)
+            .clamp(0, tab.buffer.line_count().saturating_sub(1) as isize)
+            as usize;
+        // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）
+        let col_offset = tab.scroll_col;
+        let line_text = tab.buffer.line(line);
+        // 表示開始位置までの表示幅に、クリック位置の表示幅を足して列へ戻す。
+        // ガター側（x<0）でも隠れた部分の列まで戻れるよう負値もそのまま使う。
+        let target_width = display_width_up_to(line_text, col_offset) + x / char_width;
+        Pos {
+            line,
+            col: col_for_display_width(line_text, target_width),
+        }
+    }
+
+    fn on_editor_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.reset_caret_blink();
+        self.target = FocusTarget::Editor;
+        window_focus(self, cx);
+        let pos = self.pos_for_point(event.position);
+        if event.click_count >= 2 {
+            // ダブルクリックで単語選択
+            let line_text = self.tab().buffer.line(pos.line).to_string();
+            let chars: Vec<char> = line_text.chars().collect();
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let mut start = pos.col.min(chars.len());
+            let mut end = start;
+            if start < chars.len() && is_word(chars[start]) {
+                while start > 0 && is_word(chars[start - 1]) {
+                    start -= 1;
+                }
+                while end < chars.len() && is_word(chars[end]) {
+                    end += 1;
+                }
+            }
+            let tab = self.tab_mut();
+            tab.buffer.set_cursor(
+                Pos {
+                    line: pos.line,
+                    col: start,
+                },
+                false,
+            );
+            tab.buffer.set_cursor(
+                Pos {
+                    line: pos.line,
+                    col: end,
+                },
+                true,
+            );
+        } else {
+            self.tab_mut().buffer.set_cursor(pos, event.modifiers.shift);
+            self.mouse_selecting = true;
+        }
+        cx.notify();
+    }
+
+    fn on_editor_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.mouse_selecting && event.pressed_button == Some(MouseButton::Left) {
+            let pos = self.pos_for_point(event.position);
+            self.tab_mut().buffer.set_cursor(pos, true);
+            self.ensure_cursor_visible();
+            cx.notify();
+        }
+    }
+
+    fn on_editor_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let delta = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / self.line_height(),
+        };
+        let tab = self.tab_mut();
+        let max_scroll = tab.buffer.line_count().saturating_sub(1);
+        let next = (tab.scroll_line as f32 - delta).clamp(0.0, max_scroll as f32);
+        tab.scroll_line = next as usize;
+        cx.notify();
+    }
+}
+
+fn window_focus(_app: &NoteApp, _cx: &mut Context<NoteApp>) {
+    // フォーカスはrender側で常時維持する
+}
+
+// ---------- IME（EntityInputHandler） ----------
+
+impl NoteApp {
+    /// IME対象テキスト全体（エディタは全文、検索/置換は欄の文字列）。
+    fn ime_text(&self) -> String {
+        match self.target {
+            FocusTarget::Editor => self.tab().buffer.text(),
+            FocusTarget::Search => self.search_query.clone(),
+            FocusTarget::Replace => self.replace_query.clone(),
+            FocusTarget::Commit => self.commit_message.clone(),
+            FocusTarget::ExplorerInput => self.explorer.input.clone(),
+        }
+    }
+
+    /// IME対象のカーソル位置（UTF-16オフセット）。
+    fn ime_caret(&self) -> usize {
+        match self.target {
+            FocusTarget::Editor => {
+                let tab = self.tab();
+                pos_to_utf16_offset(&tab.buffer, tab.buffer.cursor())
+            }
+            FocusTarget::Search => utf16_len(&self.search_query),
+            FocusTarget::Replace => utf16_len(&self.replace_query),
+            FocusTarget::Commit => utf16_len(&self.commit_message),
+            FocusTarget::ExplorerInput => utf16_len(&self.explorer.input),
+        }
+    }
+
+    fn ime_replace(&mut self, range: Range<usize>, text: &str, record_undo: bool) {
+        match self.target {
+            FocusTarget::Editor => {
+                if self.tab().loading {
+                    return;
+                }
+                let start = utf16_offset_to_pos(&self.tab().buffer, range.start);
+                let end = utf16_offset_to_pos(&self.tab().buffer, range.end);
+                self.tab_mut()
+                    .buffer
+                    .replace_range(start, end, text, record_undo);
+                self.mark_dirty();
+            }
+            FocusTarget::Search
+            | FocusTarget::Replace
+            | FocusTarget::Commit
+            | FocusTarget::ExplorerInput => {
+                let field = match self.target {
+                    FocusTarget::Search => &mut self.search_query,
+                    FocusTarget::Replace => &mut self.replace_query,
+                    FocusTarget::ExplorerInput => &mut self.explorer.input,
+                    _ => &mut self.commit_message,
+                };
+                let len = utf16_len(field);
+                let start = utf16_to_byte(field, range.start.min(len));
+                let end = utf16_to_byte(field, range.end.min(len)).max(start);
+                field.replace_range(start..end, text);
+            }
+        }
+    }
+
+    /// IME登録用canvas。エディタ／検索・置換欄／コミットメッセージ欄に重ねて使う。
+    /// GPUIは最後に登録されたハンドラだけを有効にするため、入力対象の欄にだけ置き、
+    /// エディタ側は対象がエディタのときだけ登録する（boundsが欄の矩形になり、
+    /// 変換候補ウィンドウも欄の近くに出る）。
+    /// `track_bounds` がtrueのときだけエディタ領域としてboundsを記録する
+    /// （コミット欄側で上書きするとクリック位置変換が壊れるため）。
+    fn ime_canvas(&self, cx: &mut Context<Self>, track_bounds: bool) -> impl IntoElement + use<> {
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        let bounds_cell = self.editor_bounds.clone();
+        canvas(
+            move |bounds, _, _| {
+                if track_bounds {
+                    bounds_cell.set(bounds);
+                }
+            },
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+impl EntityInputHandler for NoteApp {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_text();
+        let len = utf16_len(&text);
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        *adjusted_range = Some(start..end);
+        Some(text[utf16_to_byte(&text, start)..utf16_to_byte(&text, end)].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if let Some(marked) = &self.marked_utf16 {
+            return Some(UTF16Selection {
+                range: marked.end..marked.end,
+                reversed: false,
+            });
+        }
+        if self.target == FocusTarget::Editor {
+            if let Some((start, end)) = self.tab().buffer.selection_range() {
+                let buffer = &self.tab().buffer;
+                return Some(UTF16Selection {
+                    range: pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end),
+                    reversed: false,
+                });
+            }
+        }
+        let caret = self.ime_caret();
+        Some(UTF16Selection {
+            range: caret..caret,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_utf16.clone()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_utf16 = None;
+        self.marked_undo_recorded = false;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marked = self.marked_utf16.take();
+        let already_recorded = self.marked_undo_recorded;
+        self.marked_undo_recorded = false;
+        let range = range.or(marked).unwrap_or_else(|| {
+            if self.target == FocusTarget::Editor {
+                if let Some((start, end)) = self.tab().buffer.selection_range() {
+                    let buffer = &self.tab().buffer;
+                    return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+                }
+            }
+            let caret = self.ime_caret();
+            caret..caret
+        });
+        self.reset_caret_blink();
+        // 変換中に記録済みなら確定時は二重にUndoを積まない
+        self.ime_replace(range, text, !already_recorded);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marked = self.marked_utf16.take();
+        let range = range.or(marked).unwrap_or_else(|| {
+            if self.target == FocusTarget::Editor {
+                if let Some((start, end)) = self.tab().buffer.selection_range() {
+                    let buffer = &self.tab().buffer;
+                    return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+                }
+            }
+            let caret = self.ime_caret();
+            caret..caret
+        });
+        let start_utf16 = range.start;
+        self.reset_caret_blink();
+        // 変換開始時の1回だけUndoを記録する
+        let record = !self.marked_undo_recorded;
+        self.marked_undo_recorded = true;
+        self.ime_replace(range, new_text, record);
+        self.marked_utf16 = if new_text.is_empty() {
+            None
+        } else {
+            Some(start_utf16..start_utf16 + utf16_len(new_text))
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // 変換候補ウィンドウはカーソル付近に出す（概算）
+        if self.target == FocusTarget::Editor {
+            let bounds = self.editor_bounds.get();
+            let tab = self.tab();
+            let cursor = tab.buffer.cursor();
+            let gutter = if self.config.show_line_numbers {
+                64.0
+            } else {
+                16.0
+            };
+            let char_width = char_width_px(self.config.font_size);
+            // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）。
+            // x座標はカーソルまでの表示幅（半角=1、全角=2）で計算する。
+            let col_offset = tab.scroll_col;
+            let line_text = tab.buffer.line(cursor.line);
+            let cursor_width = display_width_up_to(line_text, cursor.col);
+            let offset_width = display_width_up_to(line_text, col_offset);
+            let visible_width = (cursor_width - offset_width).max(0.0);
+            let x = bounds.origin.x + px(gutter + visible_width * char_width);
+            let y = bounds.origin.y
+                + px((cursor.line.saturating_sub(tab.scroll_line)) as f32 * self.line_height());
+            // 候補ウィンドウの基準矩形はカーソル位置の文字幅（行末なら半角1文字分）
+            let caret_width = line_text
+                .chars()
+                .nth(cursor.col)
+                .map(|ch| char_display_width(ch, cursor_width))
+                .filter(|w| *w > 0.0)
+                .unwrap_or(1.0)
+                * char_width;
+            return Some(Bounds::new(
+                Point::new(x, y),
+                size(px(caret_width), px(self.line_height())),
+            ));
+        }
+        // 検索・置換・コミット欄: element_boundsは欄自体の矩形。
+        // ラベル（検索/置換のみ）＋入力済みテキスト幅の分だけ右へ寄せ、
+        // 変換候補ウィンドウが欄のカーソル付近に出るようにする（概算）。
+        let text = self.ime_text();
+        let caret_utf16 = self
+            .marked_utf16
+            .as_ref()
+            .map(|range| range.start)
+            .unwrap_or_else(|| self.ime_caret());
+        let caret_byte = utf16_to_byte(&text, caret_utf16.min(utf16_len(&text)));
+        // 欄の文字はtext_sm（14px）。表示幅（半角=1、全角≈1.82）で概算する
+        let text_width = display_width(&text[..caret_byte]) * char_width_px(14.0);
+        let label_width: f32 = match self.target {
+            FocusTarget::Search | FocusTarget::Replace => 36.0, // px_2 + ラベル + gap_1
+            _ => 8.0,                                           // px_2のみ
+        };
+        let max_x = f32::from(element_bounds.size.width) - 16.0;
+        let x = element_bounds.origin.x + px((label_width + text_width).min(max_x.max(0.0)));
+        Some(Bounds::new(
+            Point::new(x, element_bounds.origin.y),
+            size(px(2.0), element_bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.target == FocusTarget::Editor {
+            let pos = self.pos_for_point(point);
+            return Some(pos_to_utf16_offset(&self.tab().buffer, pos));
+        }
+        Some(self.ime_caret())
+    }
+}
+
+// ---------- 描画 ----------
+
+impl NoteApp {
+    /// タブバーとタイトルバーの一体化（Windows 11メモ帳風）。
+    /// アクティブタブは編集領域と同色で、空き領域ドラッグでウィンドウ移動。
+    fn render_tab_bar(
+        &self,
+        window: &Window,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let maximized = window.is_maximized();
+        let drag = |_: &mut NoteApp,
+                    event: &MouseDownEvent,
+                    window: &mut Window,
+                    cx: &mut Context<NoteApp>| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                window.zoom_window();
+            } else if cfg!(windows) {
+                titlebar::start_drag();
+            } else {
+                window.start_window_move();
+            }
+        };
+        let window_button = |icon_name: &'static str,
+                             icon_size: f32,
+                             area: WindowControlArea,
+                             close: bool,
+                             cx: &mut Context<NoteApp>| {
+            div()
+                .id(icon_name)
+                .w(px(46.0))
+                .h(px(40.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(if close { 0xc42b1c } else { palette.hover })))
+                .window_control_area(area)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => this.request_quit(window),
+                            _ => {}
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(icon(icon_name, light, icon_size))
+        };
+
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap_1()
+            .pl_2()
+            .pt(px(6.0))
+            .min_w_0()
+            .overflow_hidden();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let selected = index == self.active;
+            tabs = tabs.child(
+                div()
+                    .id(gpui::SharedString::from(format!("tab-{index}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(34.0))
+                    .min_w(px(90.0))
+                    .max_w(px(220.0))
+                    .px_3()
+                    .rounded_t_lg()
+                    .text_sm()
+                    .text_color(rgb(if selected {
+                        palette.text
+                    } else {
+                        palette.muted
+                    }))
+                    .bg(rgb(if selected {
+                        palette.editor
+                    } else {
+                        palette.tab_inactive
+                    }))
+                    .cursor_pointer()
+                    .when(!selected, |el| el.hover(|s| s.bg(rgb(palette.hover))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.active = index;
+                            this.target = FocusTarget::Editor;
+                            this.history = None;
+                            this.open_menu = None;
+                            this.scm_stale = true;
+                            if this.show_scm {
+                                this.refresh_scm(cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                    .when(tab.dirty, |el| {
+                        el.child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(palette.muted)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("tab-close-{index}")))
+                            .p(px(2.0))
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close_tab(index);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon("close", light, 12.0)),
+                    ),
+            );
+        }
+        tabs = tabs.child(
+            div()
+                .id("tab-new")
+                .mb(px(5.0))
+                .p_1()
+                .flex_shrink_0()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.new_tab();
+                        cx.notify();
+                    }),
+                )
+                .child(icon("add", light, 16.0)),
+        );
+
+        div()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .bg(rgb(palette.tab_bar))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, cx.listener(drag))
+            .child(
+                // アプリマーク（アクセント色の角丸スクエア＋鉛筆）
+                // タブは上6px・高さ34px（中心は上から23px）なので、
+                // 28pxのマークは上9pxで縦中央がタブと揃う。
+                div()
+                    .ml(px(10.0))
+                    .mr(px(2.0))
+                    .mt(px(9.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .rounded_lg()
+                    .bg(gpui::rgba((palette.accent << 8) | 0x26))
+                    .child(
+                        // edit.svgのグリフはviewBox内でやや上・左に寄っているため、
+                        // 光学中心に合わせて0.5pxだけ右下へ寄せる
+                        div().ml(px(0.5)).mt(px(0.5)).flex().child(icon_colored(
+                            "edit",
+                            palette.accent,
+                            17.0,
+                        )),
+                    ),
+            )
+            .child(tabs)
+            // 空き領域（ドラッグでウィンドウ移動、ダブルクリックで最大化）
+            .child(div().flex_1().min_w(px(24.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .child(window_button(
+                        "remove",
+                        16.0,
+                        WindowControlArea::Min,
+                        false,
+                        cx,
+                    ))
+                    .child(window_button(
+                        if maximized {
+                            "filter_none"
+                        } else {
+                            "crop_square"
+                        },
+                        14.0,
+                        WindowControlArea::Max,
+                        false,
+                        cx,
+                    ))
+                    .child(window_button(
+                        "close",
+                        16.0,
+                        WindowControlArea::Close,
+                        true,
+                        cx,
+                    )),
+            )
+    }
+
+    /// メニューバー（ファイル／編集／表示）。ドロップダウンは
+    /// render_menu_overlay で最前面に描く。
+    fn render_menu_bar(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menus = [
+            (MenuKind::File, "ファイル"),
+            (MenuKind::Edit, "編集"),
+            (MenuKind::View, "表示"),
+        ];
+        let mut bar = div()
+            .h(px(32.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(rgb(palette.menu_bar));
+        for (kind, label) in menus {
+            let open = self.open_menu == Some(kind);
+            bar = bar.child(
+                div()
+                    .id(label)
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .cursor_pointer()
+                    .when(open, |el| el.bg(rgb(palette.hover)))
+                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_menu = if this.open_menu == Some(kind) {
+                                None
+                            } else {
+                                Some(kind)
+                            };
+                            this.show_recent = false;
+                            cx.notify();
+                        }),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        // メニューが開いている間はホバーで切り替える
+                        if *hovered && this.open_menu.is_some() && this.open_menu != Some(kind) {
+                            this.open_menu = Some(kind);
+                            cx.notify();
+                        }
+                    }))
+                    .child(label),
+            );
+        }
+        bar = bar.child(div().flex_1());
+        // Markdownファイルでは右端に表示モード切替（編集／分割／プレビュー）
+        if self.tab().is_markdown() {
+            let mode_button = |id: &'static str,
+                               icon_name: &'static str,
+                               mode: MdMode,
+                               cx: &mut Context<NoteApp>| {
+                let active = self.tab().md_mode == mode;
+                div()
+                    .id(id)
+                    .p_1()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(rgb(palette.hover)))
+                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_md_mode(mode);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(icon_name, light, 18.0))
+            };
+            bar = bar
+                .child(mode_button("md-mode-edit", "edit", MdMode::Edit, cx))
+                .child(mode_button(
+                    "md-mode-split",
+                    "split_screen",
+                    MdMode::Split,
+                    cx,
+                ))
+                .child(mode_button(
+                    "md-mode-preview",
+                    "visibility",
+                    MdMode::Preview,
+                    cx,
+                ));
+        }
+        // パネル切替（ピル型セグメント）＋設定。
+        // VSCode風の左端アクティビティバーは使わず、メニューバー右側に置く。
+        let change_count = self
+            .scm
+            .as_ref()
+            .map(|scm| scm.status.changes.len())
+            .unwrap_or(0);
+        let segment = |id: &'static str,
+                       icon_name: &'static str,
+                       label: &'static str,
+                       active: bool,
+                       badge: usize,
+                       action: fn(&mut NoteApp, &mut Context<NoteApp>),
+                       cx: &mut Context<NoteApp>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(3.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(if active { palette.text } else { palette.muted }))
+                .when(active, |el| el.bg(rgb(palette.card)).shadow_sm())
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        action(this, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(icon_colored(
+                    icon_name,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                    14.0,
+                ))
+                .child(label)
+                .when(badge > 0, |el| {
+                    el.child(
+                        div()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px_1()
+                            .rounded_full()
+                            .bg(rgb(palette.commit_button))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(format!("{badge}")),
+                    )
+                })
+        };
+        bar = bar
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(rgb(palette.hover))
+                    .flex_shrink_0()
+                    .child(segment(
+                        "panel-explorer",
+                        "folder_open",
+                        "フォルダ",
+                        self.show_explorer,
+                        0,
+                        |this, _| this.toggle_explorer(),
+                        cx,
+                    ))
+                    .child(segment(
+                        "panel-scm",
+                        "branch",
+                        "ソース管理",
+                        self.show_scm,
+                        change_count,
+                        |this, cx| this.toggle_scm(cx),
+                        cx,
+                    ))
+                    .child(segment(
+                        "panel-history",
+                        "history",
+                        "履歴",
+                        self.history.is_some(),
+                        0,
+                        |this, cx| {
+                            if this.history.is_some() {
+                                this.history = None;
+                            } else {
+                                this.open_history(cx);
+                            }
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("menu-settings")
+                    .p_1()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(self.show_settings, |el| el.bg(rgb(palette.hover)))
+                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            this.show_settings = true;
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon("settings", light, 16.0)),
+            );
+        bar
+    }
+
+    /// ドロップダウンメニュー＋外側クリックで閉じるための受け皿（最前面）。
+    /// 受け皿はメニューバーより下だけを覆い、ホバー切替を邪魔しない。
+    fn render_menu_overlay(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let kind = self.open_menu.unwrap();
+        // (ラベル, ショートカット, チェック, 動作) / Noneは区切り線
+        type Item = Option<(&'static str, &'static str, bool, MenuAction)>;
+        let items: Vec<Item> = match kind {
+            MenuKind::File => vec![
+                Some(("新規タブ", "Ctrl+N", false, MenuAction::NewTab)),
+                Some(("開く", "Ctrl+O", false, MenuAction::Open)),
+                Some(("保存", "Ctrl+S", false, MenuAction::Save)),
+                Some((
+                    "名前を付けて保存",
+                    "Ctrl+Shift+S",
+                    false,
+                    MenuAction::SaveAs,
+                )),
+                None,
+                Some(("最近使ったファイル", "", false, MenuAction::Recent)),
+                None,
+                Some(("終了", "", false, MenuAction::Quit)),
+            ],
+            MenuKind::Edit => vec![
+                Some(("元に戻す", "Ctrl+Z", false, MenuAction::Undo)),
+                Some(("やり直し", "Ctrl+Y", false, MenuAction::Redo)),
+                None,
+                Some(("切り取り", "Ctrl+X", false, MenuAction::Cut)),
+                Some(("コピー", "Ctrl+C", false, MenuAction::Copy)),
+                Some(("貼り付け", "Ctrl+V", false, MenuAction::Paste)),
+                Some(("削除", "Del", false, MenuAction::Delete)),
+                None,
+                Some(("すべて選択", "Ctrl+A", false, MenuAction::SelectAll)),
+                None,
+                Some(("検索", "Ctrl+F", false, MenuAction::Find)),
+                Some(("置換", "Ctrl+H", false, MenuAction::Replace)),
+                None,
+                Some((
+                    "行を複製",
+                    "Ctrl+Shift+D",
+                    false,
+                    MenuAction::DuplicateLines,
+                )),
+                Some(("行を上へ移動", "Alt+↑", false, MenuAction::MoveLineUp)),
+                Some(("行を下へ移動", "Alt+↓", false, MenuAction::MoveLineDown)),
+                Some((
+                    "コメントの切り替え",
+                    "Ctrl+/",
+                    false,
+                    MenuAction::ToggleComment,
+                )),
+                Some(("行を削除", "Ctrl+Shift+K", false, MenuAction::DeleteLines)),
+                Some((
+                    "下に行を挿入",
+                    "Ctrl+Enter",
+                    false,
+                    MenuAction::InsertLineBelow,
+                )),
+                Some((
+                    "上に行を挿入",
+                    "Ctrl+Shift+Enter",
+                    false,
+                    MenuAction::InsertLineAbove,
+                )),
+            ],
+            MenuKind::View => vec![
+                Some((
+                    "行番号",
+                    "",
+                    self.config.show_line_numbers,
+                    MenuAction::ToggleLineNumbers,
+                )),
+                Some((
+                    "折り返し",
+                    "",
+                    self.config.word_wrap,
+                    MenuAction::ToggleWordWrap,
+                )),
+                None,
+                Some(("拡大", "Ctrl++", false, MenuAction::ZoomIn)),
+                Some(("縮小", "Ctrl+-", false, MenuAction::ZoomOut)),
+                Some(("ズームを既定に戻す", "Ctrl+0", false, MenuAction::ZoomReset)),
+                None,
+                Some(("ダークテーマ", "", self.config.dark, MenuAction::ToggleDark)),
+                Some((
+                    "エクスプローラー",
+                    "Ctrl+Shift+E",
+                    self.show_explorer,
+                    MenuAction::ToggleExplorer,
+                )),
+                Some((
+                    "ソース管理パネル",
+                    "Ctrl+Shift+G",
+                    self.show_scm,
+                    MenuAction::ToggleSourceControl,
+                )),
+                None,
+                Some((
+                    "Markdown: 編集",
+                    "",
+                    self.tab().md_mode == MdMode::Edit,
+                    MenuAction::MdEdit,
+                )),
+                Some((
+                    "Markdown: プレビュー",
+                    "Ctrl+Shift+V",
+                    self.tab().md_mode == MdMode::Preview,
+                    MenuAction::MdPreview,
+                )),
+                Some((
+                    "Markdown: 分割表示",
+                    "",
+                    self.tab().md_mode == MdMode::Split,
+                    MenuAction::MdSplit,
+                )),
+                Some(("ファイル履歴", "", false, MenuAction::FileHistory)),
+                None,
+                Some(("設定", "", false, MenuAction::Settings)),
+            ],
+        };
+        // メニューバーは全幅なので、項目位置の概算だけ
+        let menu_x = match kind {
+            MenuKind::File => 8.0,
+            MenuKind::Edit => 92.0,
+            MenuKind::View => 148.0,
+        };
+        let mut menu = div()
+            .absolute()
+            .top(px(70.0))
+            .left(px(menu_x))
+            .w(px(280.0))
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(palette.menu))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (index, item) in items.into_iter().enumerate() {
+            match item {
+                None => {
+                    menu = menu.child(div().my_1().mx_2().h(px(1.0)).bg(rgb(palette.border)));
+                }
+                Some((label, shortcut, checked, action)) => {
+                    menu = menu.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("menu-{index}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.handle_menu_action(action, window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(16.0))
+                                    .flex_shrink_0()
+                                    .when(checked, |el| el.child(icon("check", light, 14.0))),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(shortcut),
+                            ),
+                    );
+                }
+            }
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(72.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(menu)
+    }
+
+    fn render_find_bar(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let field = |label: &'static str,
+                     value: &str,
+                     target: FocusTarget,
+                     cx: &mut Context<NoteApp>| {
+            let active = self.target == target;
+            // IME変換中はその範囲に下線
+            let (before, marked, after) = if active {
+                if let Some(range) = &self.marked_utf16 {
+                    let start = utf16_to_byte(value, range.start);
+                    let end = utf16_to_byte(value, range.end);
+                    (
+                        value[..start].to_string(),
+                        value[start..end].to_string(),
+                        value[end..].to_string(),
+                    )
+                } else {
+                    (value.to_string(), String::new(), String::new())
+                }
+            } else {
+                (value.to_string(), String::new(), String::new())
+            };
+            // 入力対象のときだけIME登録用canvasを重ねる（コミット欄と同じ方式）
+            let ime = if active {
+                Some(self.ime_canvas(cx, false))
+            } else {
+                None
+            };
+            div()
+                .id(label)
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .h(px(30.0))
+                .w(px(220.0))
+                .rounded_md()
+                .bg(rgb(palette.input))
+                .border_1()
+                .border_color(rgb(if active {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .text_sm()
+                .line_height(px(20.0))
+                .text_color(rgb(palette.text))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.reset_caret_blink();
+                        if this.target != target {
+                            // 別欄の変換中範囲を持ち越さない
+                            this.marked_utf16 = None;
+                            this.marked_undo_recorded = false;
+                        }
+                        this.target = target;
+                        cx.notify();
+                    }),
+                )
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .line_height(px(20.0))
+                        .text_color(rgb(palette.muted))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(20.0))
+                        .line_height(px(20.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(before)
+                        .when(!marked.is_empty(), |el| {
+                            el.child(div().underline().child(marked))
+                        })
+                        .child(after)
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .w(px(2.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .when(self.caret_visible(), |el| el.bg(rgb(palette.accent))),
+                            )
+                        }),
+                )
+                .when_some(ime, |el, ime| el.child(ime))
+        };
+        let small_button =
+            |label: &'static str, action: fn(&mut NoteApp), cx: &mut Context<NoteApp>| {
+                div()
+                    .id(label)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            action(this);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
+        div()
+            .mx_2()
+            .mb_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("search", light, 16.0))
+                    .child(field("検索", &self.search_query, FocusTarget::Search, cx))
+                    .child(small_button("次へ", |this| this.find_next(true), cx))
+                    .child(small_button("前へ", |this| this.find_next(false), cx))
+                    .child(
+                        div()
+                            .id("case-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(rgb(if self.case_sensitive {
+                                palette.accent
+                            } else {
+                                palette.hover
+                            }))
+                            .text_color(rgb(if self.case_sensitive {
+                                0xffffff
+                            } else {
+                                palette.text
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.case_sensitive = !this.case_sensitive;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Aa"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("find-close")
+                            .p_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.find_open = false;
+                                    this.replace_open = false;
+                                    this.target = FocusTarget::Editor;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon("close", light, 14.0)),
+                    ),
+            )
+            .when(self.replace_open, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon("find_replace", light, 16.0))
+                        .child(field("置換", &self.replace_query, FocusTarget::Replace, cx))
+                        .child(small_button("置換", |this| this.replace_one(), cx))
+                        .child(small_button("すべて置換", |this| this.replace_all(), cx)),
+                )
+            })
+    }
+
+    /// 現在タブの最大行長（文字数）。横スクロールバーのつまみ計算用。
+    /// 描画のたびに全行を数え直さないよう版番号等でキャッシュする。
+    fn editor_max_cols(&self) -> usize {
+        let tab = self.tab();
+        let key = (
+            self.active,
+            tab.buffer.version(),
+            tab.path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            tab.title.clone(),
+        );
+        if let Some((cached_key, max_cols)) = &*self.editor_max_cols_cache.borrow() {
+            if *cached_key == key {
+                return *max_cols;
+            }
+        }
+        let mut max_cols = 0usize;
+        for index in 0..tab.buffer.line_count() {
+            let line = tab.buffer.line(index);
+            // 文字数 <= バイト数なので、バイト数が既存最大以下なら数えない
+            if line.len() > max_cols {
+                max_cols = max_cols.max(line.chars().count());
+            }
+        }
+        *self.editor_max_cols_cache.borrow_mut() = Some((key, max_cols));
+        max_cols
+    }
+
+    /// エディタの縦／横スクロールバーのジオメトリ。
+    /// エディタ領域のbounds（前フレームでcanvasが記録）は初回だけ未確定で、
+    /// その間はバーなし（次の再描画で現れる）。
+    /// つまみの大きさは可視行数／可視列数 ÷ 全体、位置は
+    /// scroll_line / scroll_col ÷ 最大スクロール量（全体−可視）で決める。
+    fn editor_scrollbar_geoms(
+        &self,
+        gutter_width: f32,
+    ) -> (Option<scrollbar::BarGeom>, Option<scrollbar::BarGeom>) {
+        let bounds = self.editor_bounds.get();
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if width <= 0.0 || height <= 0.0 {
+            return (None, None);
+        }
+        let tab = self.tab();
+        let total_lines = tab.buffer.line_count() as f32;
+        // pt_1（4px）分を引いた可視行数
+        let visible_rows = ((height - 4.0) / self.line_height()).floor().max(1.0);
+        let max_cols = self.editor_max_cols() as f32;
+        let visible_cols = ((width - gutter_width - 12.0) / char_width_px(self.config.font_size))
+            .floor()
+            .max(1.0);
+        // 縦横バーが交差する角で重ならないよう、相手がいる側は余白を広げる
+        let need_v = total_lines > visible_rows;
+        let need_h = max_cols > visible_cols;
+        let v_end = if need_h { 14.0 } else { 2.0 };
+        let h_end = if need_v { 14.0 } else { 2.0 };
+        let vertical = scrollbar::BarGeom::from_content(
+            f32::from(bounds.origin.y) + 2.0,
+            height - 2.0 - v_end,
+            2.0,
+            v_end,
+            total_lines,
+            visible_rows,
+            tab.scroll_line as f32,
+            total_lines - visible_rows,
+        );
+        let horizontal = scrollbar::BarGeom::from_content(
+            f32::from(bounds.origin.x) + gutter_width,
+            width - gutter_width - h_end,
+            gutter_width,
+            h_end,
+            max_cols,
+            visible_cols,
+            tab.scroll_col as f32,
+            max_cols - visible_cols,
+        );
+        (vertical, horizontal)
+    }
+
+    fn render_editor(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.tab();
+        let font_size = self.config.font_size;
+        let line_height = self.line_height();
+        let visible = self.visible_lines() + 2;
+        let start_line = tab
+            .scroll_line
+            .min(tab.buffer.line_count().saturating_sub(1));
+        let end_line = (start_line + visible).min(tab.buffer.line_count());
+        let cursor = tab.buffer.cursor();
+        let selection = tab.buffer.selection_range();
+        // IME変換中範囲（Pos）
+        let marked_pos = if self.target == FocusTarget::Editor {
+            self.marked_utf16.as_ref().map(|range| {
+                (
+                    utf16_offset_to_pos(&tab.buffer, range.start),
+                    utf16_offset_to_pos(&tab.buffer, range.end),
+                )
+            })
+        } else {
+            None
+        };
+        let gutter_width = if self.config.show_line_numbers {
+            64.0
+        } else {
+            16.0
+        };
+
+        let mut lines = div().flex().flex_col().w_full();
+        for line_index in start_line..end_line {
+            let text = tab.buffer.line(line_index);
+            let chars: Vec<char> = text.chars().collect();
+            // 横スクロール（ensure_cursor_visible参照）
+            let col_offset = tab.scroll_col.min(chars.len());
+            // セグメント分割: 選択・変換中・カーソル位置
+            let mut segments: Vec<(String, bool, bool)> = Vec::new(); // (text, selected, marked)
+            let mut current = String::new();
+            let mut current_state = (false, false);
+            let push_segment = |segments: &mut Vec<(String, bool, bool)>,
+                                current: &mut String,
+                                state: (bool, bool)| {
+                if !current.is_empty() {
+                    segments.push((std::mem::take(current), state.0, state.1));
+                }
+            };
+            for (col, ch) in chars.iter().enumerate().skip(col_offset) {
+                let pos = Pos {
+                    line: line_index,
+                    col,
+                };
+                let selected = selection.is_some_and(|(start, end)| pos >= start && pos < end);
+                let marked = marked_pos.is_some_and(|(start, end)| pos >= start && pos < end);
+                let state = (selected, marked);
+                if state != current_state {
+                    push_segment(&mut segments, &mut current, current_state);
+                    current_state = state;
+                }
+                current.push(*ch);
+            }
+            push_segment(&mut segments, &mut current, current_state);
+            // 行末まで選択が続く場合は改行分も色付け
+            let newline_selected = selection.is_some_and(|(start, end)| {
+                Pos {
+                    line: line_index,
+                    col: chars.len(),
+                } >= start
+                    && Pos {
+                        line: line_index,
+                        col: chars.len(),
+                    } < end
+            });
+
+            let diff_color = tab.diff.get(&line_index).map(|kind| match kind {
+                DiffKind::Added => 0x2ea043,
+                DiffKind::Modified => 0xd29922,
+                DiffKind::Deleted => 0xf85149,
+            });
+            let is_cursor_line = cursor.line == line_index;
+            let cursor_col_in_view = cursor.col.saturating_sub(col_offset);
+
+            let mut text_row = div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .flex_1()
+                .min_w_0()
+                .font(editor_font())
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .text_color(rgb(palette.text));
+            // カーソル表示: カーソル位置の直前に細いバーを挟む
+            let mut rendered_cols = 0usize;
+            let mut cursor_drawn = false;
+            for (segment, selected, marked) in segments {
+                let segment_len = segment.chars().count();
+                if is_cursor_line
+                    && !cursor_drawn
+                    && cursor_col_in_view >= rendered_cols
+                    && cursor_col_in_view <= rendered_cols + segment_len
+                {
+                    let split_at = cursor_col_in_view - rendered_cols;
+                    let before: String = segment.chars().take(split_at).collect();
+                    let after: String = segment.chars().skip(split_at).collect();
+                    if !before.is_empty() {
+                        text_row = text_row.child(segment_div(before, selected, marked, palette));
+                    }
+                    text_row = text_row.child(cursor_bar(
+                        line_height,
+                        palette,
+                        self.target == FocusTarget::Editor && self.caret_visible(),
+                    ));
+                    cursor_drawn = true;
+                    if !after.is_empty() {
+                        text_row = text_row.child(segment_div(after, selected, marked, palette));
+                    }
+                } else {
+                    text_row = text_row.child(segment_div(segment, selected, marked, palette));
+                }
+                rendered_cols += segment_len;
+            }
+            if is_cursor_line && !cursor_drawn {
+                text_row = text_row.child(cursor_bar(
+                    line_height,
+                    palette,
+                    self.target == FocusTarget::Editor && self.caret_visible(),
+                ));
+            }
+            if newline_selected {
+                text_row = text_row.child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(line_height))
+                        .bg(rgb(palette.selection)),
+                );
+            }
+            if chars.is_empty() && !is_cursor_line {
+                text_row = text_row.child(div().h(px(line_height)).child(" "));
+            }
+
+            lines = lines.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .w_full()
+                    .when(is_cursor_line, |el| el.bg(rgb(palette.hover)))
+                    .child(
+                        div()
+                            .w(px(gutter_width))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(4.0))
+                                    .h(px(line_height))
+                                    .when_some(diff_color, |el, color| el.bg(rgb(color))),
+                            )
+                            .when(self.config.show_line_numbers, |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .pr_2()
+                                        .text_right()
+                                        .text_size(px(font_size * 0.85))
+                                        .line_height(px(line_height))
+                                        .text_color(rgb(palette.gutter))
+                                        .child(format!("{}", line_index + 1)),
+                                )
+                            }),
+                    )
+                    .child(text_row),
+            );
+        }
+
+        let (v_bar, h_bar) = self.editor_scrollbar_geoms(gutter_width);
+
+        div()
+            .id("editor")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .pt_1()
+            .bg(rgb(palette.editor))
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.open_menu = None;
+                    this.show_recent = false;
+                    this.on_editor_mouse_down(event, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_editor_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.mouse_selecting = false;
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                this.on_editor_scroll(event, cx);
+            }))
+            .when(tab.loading, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("読み込み中…"),
+                )
+            })
+            .when(!tab.loading, |el| el.child(lines))
+            // 検索・置換・コミット欄が入力対象のときはIME登録をそちらへ譲る
+            // （最後に登録されたハンドラだけが有効になるため）
+            .when(self.target == FocusTarget::Editor, |el| {
+                el.child(self.ime_canvas(cx, true))
+            })
+            // スクロールバー（オーバーレイ。IME canvasより上に置く）
+            .child(scrollbar::render_bar(
+                self,
+                scrollbar::ScrollTarget::EditorVertical,
+                v_bar,
+                palette,
+                cx,
+            ))
+            .child(scrollbar::render_bar(
+                self,
+                scrollbar::ScrollTarget::EditorHorizontal,
+                h_bar,
+                palette,
+                cx,
+            ))
+    }
+
+    fn render_status_bar(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab = self.tab();
+        let cursor = tab.buffer.cursor();
+        let branch = tab.git.as_ref().map(|git| {
+            format!(
+                "{}{}",
+                git.branch,
+                if git.untracked {
+                    " (未追跡)"
+                } else if git.dirty {
+                    " ●"
+                } else {
+                    ""
+                }
+            )
+        });
+        let (ahead, behind) = self
+            .scm
+            .as_ref()
+            .map(|scm| (scm.status.ahead, scm.status.behind))
+            .unwrap_or((0, 0));
+        div()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .bg(rgb(palette.editor))
+            .border_t_1()
+            .border_color(rgb(palette.border))
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .when_some(branch, |el, branch| {
+                el.child(
+                    div()
+                        .id("status-branch")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_scm(cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon("branch", light, 13.0))
+                        .child(div().max_w(px(220.0)).truncate().child(branch))
+                        .when(behind > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(icon("south", light, 11.0))
+                                    .child(format!("{behind}")),
+                            )
+                        })
+                        .when(ahead > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(icon("north", light, 11.0))
+                                    .child(format!("{ahead}")),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.status.clone()),
+            )
+            .child(div().flex_shrink_0().child(format!(
+                "{}行、{}列",
+                cursor.line + 1,
+                cursor.col + 1
+            )))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(format!("{}文字", tab.buffer.char_count())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(format!("{}%", self.zoom_percent())),
+            )
+            .child(div().flex_shrink_0().child(tab.newline.name()))
+            .child(div().flex_shrink_0().child(tab.encoding.name()))
+    }
+}
+
+fn segment_div(text: String, selected: bool, marked: bool, palette: Palette) -> impl IntoElement {
+    div()
+        .whitespace_nowrap()
+        .when(selected, |el| el.bg(rgb(palette.selection)))
+        .when(marked, |el| el.underline())
+        .child(text)
+}
+
+fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoElement {
+    // 非表示時も幅を確保して文字がずれないようにする
+    div()
+        .w(px(2.0))
+        .h(px(line_height))
+        .flex_shrink_0()
+        .when(visible, |el| el.bg(rgb(palette.accent)))
+}
+
+impl Render for NoteApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus);
+        }
+        self.viewport_height = f32::from(window.viewport_size().height);
+        // .gitignore判定（dirtyなときだけバックグラウンド実行）
+        self.maybe_refresh_explorer_ignored(cx);
+        let palette = self.palette();
+        let light = !self.config.dark;
+
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_key(event, window, cx);
+            }))
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(palette.bg))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.on_drop_paths(paths.paths().to_vec(), cx);
+                if this.show_scm {
+                    this.refresh_scm(cx);
+                }
+                cx.notify();
+            }))
+            // パネル境界／スクロールバーのドラッグはルートで受ける
+            // （ポインタが境界やトラックを離れても追従する）
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_panel_drag_move(event, cx);
+                this.on_scrollbar_drag_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.on_panel_drag_end(cx);
+                    this.end_scrollbar_drag(cx);
+                }),
+            )
+            // タブバー＋タイトルバー一体（Windows 11メモ帳風）
+            .child(self.render_tab_bar(window, palette, light, cx))
+            // メニューバーは全幅（右側にパネル切替セグメント＋設定）
+            .child(self.render_menu_bar(palette, light, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .when(self.show_explorer, |el| {
+                        el.child(explorer::render_panel(self, palette, light, cx))
+                    })
+                    .when(self.show_scm, |el| {
+                        el.child(ui::render_scm_panel(self, palette, light, cx))
+                    })
+                    .when(self.show_explorer || self.show_scm, |el| {
+                        el.child(self.render_panel_handle(false, palette, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .bg(rgb(palette.editor))
+                            .when(self.find_open, |el| {
+                                el.child(self.render_find_bar(palette, light, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_row()
+                                    .when(
+                                        !(self.tab().is_markdown()
+                                            && self.tab().md_mode == MdMode::Preview),
+                                        |el| el.child(self.render_editor(palette, cx)),
+                                    )
+                                    .when(
+                                        self.tab().is_markdown()
+                                            && self.tab().md_mode != MdMode::Edit,
+                                        |el| {
+                                            el.child(preview::render_preview(
+                                                self, palette, light, cx,
+                                            ))
+                                        },
+                                    )
+                                    .when(self.history.is_some(), |el| {
+                                        el.child(self.render_panel_handle(true, palette, cx))
+                                            .child(ui::render_history(self, palette, light, cx))
+                                    }),
+                            ),
+                    ),
+            )
+            .child(self.render_status_bar(palette, light, cx))
+            // ドロップダウン／最近使ったファイルは最前面
+            .when(self.open_menu.is_some(), |el| {
+                el.child(self.render_menu_overlay(palette, light, cx))
+            })
+            .when(self.show_recent, |el| {
+                el.child(ui::render_recent(self, palette, light, cx))
+            })
+            .when(self.show_settings, |el| {
+                el.child(ui::render_settings(self, palette, light, cx))
+            })
+            .when(self.confirm.is_some(), |el| {
+                el.child(ui::render_confirm(self, palette, cx))
+            })
+            .when(self.discard_confirm.is_some(), |el| {
+                el.child(ui::render_discard_confirm(self, palette, cx))
+            })
+            .when(self.recovery_offer, |el| {
+                el.child(ui::render_recovery(self, palette, cx))
+            })
+            .when(self.preview.is_some(), |el| {
+                el.child(ui::render_preview(self, palette, light, cx))
+            })
+            .when(self.diff_view.is_some(), |el| {
+                el.child(ui::render_diff_view(self, palette, light, cx))
+            })
+            .when(self.explorer.context.is_some(), |el| {
+                el.child(explorer::render_context_menu(self, palette, cx))
+            })
+            .when(self.explorer.delete_confirm.is_some(), |el| {
+                el.child(explorer::render_delete_confirm(self, palette, cx))
+            })
+    }
+}
+
+fn main() {
+    Application::new()
+        .with_assets(IconAssets)
+        .run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(WindowDecorations::Client),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("SagamiNote".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    titlebar::register(window);
+                    cx.new(NoteApp::new)
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AssetSource, Encoding, ICONS, IconAssets, Newline, PathBuf, Pos, SessionTab, parse_session,
+        serialize_session,
+    };
+
+    #[test]
+    fn icon_assets_load_all_icons() {
+        // svg()要素はAssetSource経由で icons/<名前>.svg を引く。
+        // 登録漏れがあるとアイコンが無言で消えるので全件確認する。
+        let assets = IconAssets;
+        assert_eq!(assets.list("icons").unwrap().len(), ICONS.len());
+        for (name, bytes) in ICONS {
+            let loaded = assets
+                .load(&format!("icons/{name}.svg"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} が読み込めない"));
+            assert_eq!(&*loaded, *bytes);
+            // アルファマスク描画なので、形（path/circle等）があること
+            let text = String::from_utf8_lossy(bytes);
+            assert!(text.contains("viewBox="), "{name}: {text}");
+            assert!(
+                text.contains("<path") || text.contains("<circle"),
+                "{name}: {text}"
+            );
+        }
+        assert!(assets.load("icons/nonexistent.svg").unwrap().is_none());
+        assert!(assets.load("settings.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn session_roundtrip() {
+        let tabs = vec![
+            SessionTab {
+                path: Some(PathBuf::from("D:\\dev\\memo\\a b.txt")),
+                title: "a b.txt".to_string(),
+                cursor: Pos::new(10, 3),
+                scroll_line: 5,
+                scroll_col: 2,
+                encoding: Encoding::ShiftJis,
+                newline: Newline::CrLf,
+                dirty_text: Some("未保存\n本文\tタブ入り".to_string()),
+            },
+            SessionTab {
+                path: None,
+                title: "無題 2".to_string(),
+                cursor: Pos::new(0, 4),
+                scroll_line: 0,
+                scroll_col: 0,
+                encoding: Encoding::Utf8,
+                newline: Newline::Lf,
+                dirty_text: Some("メモ".to_string()),
+            },
+            SessionTab {
+                path: Some(PathBuf::from("/tmp/clean.txt")),
+                title: "clean.txt".to_string(),
+                cursor: Pos::ZERO,
+                scroll_line: 0,
+                scroll_col: 0,
+                encoding: Encoding::Utf8,
+                newline: Newline::Lf,
+                dirty_text: None,
+            },
+        ];
+        let text = serialize_session(1, &tabs);
+        let (active, parsed) = parse_session(&text).unwrap();
+        assert_eq!(active, 1);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].path, tabs[0].path);
+        assert_eq!(parsed[0].cursor, Pos::new(10, 3));
+        assert_eq!(parsed[0].scroll_line, 5);
+        assert_eq!(parsed[0].encoding, Encoding::ShiftJis);
+        assert_eq!(parsed[0].newline, Newline::CrLf);
+        assert_eq!(
+            parsed[0].dirty_text.as_deref(),
+            Some("未保存\n本文\tタブ入り")
+        );
+        assert_eq!(parsed[1].path, None);
+        assert_eq!(parsed[1].dirty_text.as_deref(), Some("メモ"));
+        assert_eq!(parsed[2].dirty_text, None);
+        // 壊れた入力は None
+        assert!(parse_session("garbage").is_none());
+        assert!(parse_session("").is_none());
+    }
+}
