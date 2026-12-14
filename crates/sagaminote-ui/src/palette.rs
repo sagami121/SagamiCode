@@ -3,6 +3,7 @@
 //! あいまい検索のスコアリングとコマンド一覧、候補パネルの描画を持つ。
 //! 実行そのものは main.rs 側（NoteApp::execute_palette_command）で行う。
 
+use crate::anim;
 use crate::{FocusTarget, MenuAction, NoteApp, Palette, icon_colored};
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, div, prelude::*, px, relative, rgb,
@@ -18,6 +19,7 @@ pub enum CommandAction {
     GitSync,
     ToggleHistory,
     ToggleHighlight,
+    ToggleAnimations,
     CloseTab,
     NextTab,
     ReloadFile,
@@ -205,6 +207,12 @@ pub const COMMANDS: &[CommandDef] = &[
         "シンタックスハイライトの切り替え",
         "",
         CommandAction::ToggleHighlight,
+    ),
+    cmd(
+        "toggle-animations",
+        "アニメーションのオン／オフ",
+        "",
+        CommandAction::ToggleAnimations,
     ),
     cmd(
         "zoom-in",
@@ -591,85 +599,95 @@ pub fn render_palette(
         );
     }
 
-    div()
-        .absolute()
-        .occlude()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .bg(gpui::rgba(0x00000033))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_palette();
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .mt(px(64.0))
-                .w(px(560.0))
-                .max_w(relative(0.92))
-                .rounded_lg()
-                .bg(rgb(palette.surface))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .h(px(40.0))
-                        .border_b_1()
-                        .border_color(rgb(palette.border))
-                        .child(icon_colored(
-                            if is_command { "search" } else { "folder" },
-                            palette.muted,
-                            18.0,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .text_sm()
-                                .line_height(px(20.0))
-                                .text_color(rgb(palette.text))
-                                .when(state.query.is_empty(), |el| {
-                                    el.child(div().text_color(rgb(palette.muted)).child(
-                                        if is_command {
-                                            "コマンドを入力"
-                                        } else {
-                                            "ファイル名を入力"
-                                        },
-                                    ))
-                                })
-                                .when(!state.query.is_empty(), |el| el.child(state.query.clone()))
-                                .child(
-                                    div()
-                                        .w(px(2.0))
-                                        .h(px(18.0))
-                                        .flex_shrink_0()
-                                        .when(caret, |el| el.bg(rgb(palette.accent))),
-                                ),
-                        )
-                        .when(app.target == FocusTarget::Palette, |el| {
-                            el.child(app.ime_canvas(cx, false))
-                        }),
-                )
-                .child(list),
-        )
-        .into_any_element()
+    anim::backdrop_fade(
+        div()
+            .absolute()
+            .occlude()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(gpui::rgba(0x00000033))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_palette();
+                    cx.notify();
+                }),
+            )
+            .child(anim::fade_slide(
+                div()
+                    .mt(px(64.0))
+                    .w(px(560.0))
+                    .max_w(relative(0.92))
+                    .rounded_lg()
+                    .bg(rgb(palette.surface))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(40.0))
+                            .border_b_1()
+                            .border_color(rgb(palette.border))
+                            .child(icon_colored(
+                                if is_command { "search" } else { "folder" },
+                                palette.muted,
+                                18.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .text_sm()
+                                    .line_height(px(20.0))
+                                    .text_color(rgb(palette.text))
+                                    .when(state.query.is_empty(), |el| {
+                                        el.child(div().text_color(rgb(palette.muted)).child(
+                                            if is_command {
+                                                "コマンドを入力"
+                                            } else {
+                                                "ファイル名を入力"
+                                            },
+                                        ))
+                                    })
+                                    .when(!state.query.is_empty(), |el| {
+                                        el.child(state.query.clone())
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(2.0))
+                                            .h(px(18.0))
+                                            .flex_shrink_0()
+                                            .when(caret, |el| el.bg(rgb(palette.accent))),
+                                    ),
+                            )
+                            .when(app.target == FocusTarget::Palette, |el| {
+                                el.child(app.ime_canvas(cx, false))
+                            }),
+                    )
+                    .child(list),
+                "palette-card-anim",
+                app.animations_enabled(),
+                48.0,
+                64.0,
+            )),
+        "palette-backdrop-anim",
+        app.animations_enabled(),
+        0.2,
+    )
 }
 
 #[cfg(test)]

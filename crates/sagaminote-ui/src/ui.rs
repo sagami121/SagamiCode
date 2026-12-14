@@ -1,6 +1,7 @@
 //! 設定画面・ダイアログ・履歴パネル・ソース管理パネル。
 //! 設定画面はWindows 11 Fluent風、ソース管理はカード型のFluent寄り。
 
+use crate::anim;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::text_tooltip;
 use crate::{Confirm, FocusTarget, NoteApp, Palette, editor_font, icon, utf16_to_byte};
@@ -12,6 +13,7 @@ use sagaminote_core::textio::Encoding;
 use std::path::PathBuf;
 
 fn dialog_button(
+    app: &NoteApp,
     label: &'static str,
     primary: bool,
     palette: Palette,
@@ -26,13 +28,29 @@ fn dialog_button(
         .rounded_md()
         .text_sm()
         .cursor_pointer()
-        .bg(rgb(if primary {
-            palette.accent
-        } else {
-            palette.hover
-        }))
+        .bg(app.hover_bg(
+            label,
+            Some(if primary {
+                palette.accent
+            } else {
+                palette.hover
+            }),
+            anim::blend_rgb(
+                if primary {
+                    palette.accent
+                } else {
+                    palette.hover
+                },
+                if primary { 0xffffff } else { palette.text },
+                0.14,
+            ),
+        ))
         .text_color(rgb(if primary { 0xffffff } else { palette.text }))
-        .hover(|s| s.opacity(0.85))
+        .active(|s| s.opacity(0.85))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.set_hover(label, *hovered);
+            cx.notify();
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
@@ -43,7 +61,8 @@ fn dialog_button(
         .child(label)
 }
 
-fn overlay(
+/// ダイアログの背景（クリックで閉じる）。
+fn overlay_backdrop(
     palette: Palette,
     cx: &mut Context<NoteApp>,
     on_background: fn(&mut NoteApp),
@@ -66,6 +85,27 @@ fn overlay(
         )
 }
 
+/// 背景＋カードに出現アニメーション（背景フェード＋カードの上昇）を付ける。
+fn dialog_overlay(
+    id: &'static str,
+    enabled: bool,
+    backdrop: gpui::Div,
+    card: gpui::Div,
+) -> gpui::AnyElement {
+    anim::backdrop_fade(
+        backdrop.child(anim::fade_slide(
+            card,
+            gpui::SharedString::from(format!("{id}-card-anim")),
+            enabled,
+            12.0,
+            0.0,
+        )),
+        gpui::SharedString::from(format!("{id}-backdrop-anim")),
+        enabled,
+        0.4,
+    )
+}
+
 /// 未保存変更の確認ダイアログ。
 pub fn render_confirm(
     app: &NoteApp,
@@ -83,7 +123,10 @@ pub fn render_confirm(
         Some(Confirm::Quit) => "未保存の変更があります。すべて保存して終了しますか？".to_string(),
         None => String::new(),
     };
-    overlay(palette, cx, |this| this.confirm = None).child(
+    dialog_overlay(
+        "confirm",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.confirm = None),
         div()
             .w(px(420.0))
             .max_w(relative(0.92))
@@ -111,6 +154,7 @@ pub fn render_confirm(
                     .justify_end()
                     .gap_2()
                     .child(dialog_button(
+                        app,
                         "保存する",
                         true,
                         palette,
@@ -151,6 +195,7 @@ pub fn render_confirm(
                         cx,
                     ))
                     .child(dialog_button(
+                        app,
                         "保存しない",
                         false,
                         palette,
@@ -167,6 +212,7 @@ pub fn render_confirm(
                         cx,
                     ))
                     .child(dialog_button(
+                        app,
                         "キャンセル",
                         false,
                         palette,
@@ -179,11 +225,14 @@ pub fn render_confirm(
 
 /// クラッシュ復旧の提案ダイアログ。
 pub fn render_recovery(
-    _app: &NoteApp,
+    app: &NoteApp,
     palette: Palette,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    overlay(palette, cx, |_| {}).child(
+    dialog_overlay(
+        "recovery",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |_| {}),
         div()
             .w(px(420.0))
             .max_w(relative(0.92))
@@ -215,6 +264,7 @@ pub fn render_recovery(
                     .justify_end()
                     .gap_2()
                     .child(dialog_button(
+                        app,
                         "復旧する",
                         true,
                         palette,
@@ -222,6 +272,7 @@ pub fn render_recovery(
                         cx,
                     ))
                     .child(dialog_button(
+                        app,
                         "破棄する",
                         false,
                         palette,
@@ -303,7 +354,15 @@ pub fn render_recent(
                 .py_1()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(app.hover_bg(&path, None, palette.hover))
+                .active(|s| s.opacity(0.85))
+                .on_hover({
+                    let hover_id = path.clone();
+                    cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(&hover_id, *hovered);
+                        cx.notify();
+                    })
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -352,7 +411,13 @@ pub fn render_recent(
                     }),
                 ),
         )
-        .child(list)
+        .child(anim::fade_slide(
+            list,
+            "recent-anim",
+            app.animations_enabled(),
+            -6.0,
+            0.0,
+        ))
 }
 
 /// コミット履歴パネル（右側）。
@@ -362,7 +427,11 @@ pub fn render_history(
     light: bool,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let panel = app.history.as_ref().unwrap();
+    let panel = app
+        .history
+        .as_ref()
+        .or(app.history_closing.as_ref())
+        .unwrap();
     // 外側パネル > relativeラッパー > スクロール専用div > 内側flex列
     // （子はshrink禁止）。スクロールバーはラッパーにオーバーレイ。
     let mut list = div().flex().flex_col().gap_1().child(
@@ -389,11 +458,16 @@ pub fn render_history(
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .bg(app.hover_bg("history-close", None, palette.hover))
+                    .active(|s| s.opacity(0.8))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_hover("history-close", *hovered);
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.history = None;
+                            this.close_history();
                             cx.notify();
                         }),
                     )
@@ -482,7 +556,10 @@ pub fn render_preview(
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
     let preview = app.preview.as_ref().unwrap();
-    overlay(palette, cx, |this| this.preview = None).child(
+    dialog_overlay(
+        "commit-preview",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.preview = None),
         div()
             .w(px(720.0))
             .max_w(relative(0.94))
@@ -514,6 +591,7 @@ pub fn render_preview(
                             .child(preview.title.clone()),
                     )
                     .child(dialog_button(
+                        app,
                         "この版に戻す",
                         true,
                         palette,
@@ -527,7 +605,12 @@ pub fn render_preview(
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .bg(app.hover_bg("preview-close", None, palette.hover))
+                            .active(|s| s.opacity(0.8))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("preview-close", *hovered);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -630,34 +713,38 @@ pub fn render_settings(
                 div()
                     .id(label)
                     .tooltip(text_tooltip(description, palette))
+                    .relative()
                     .flex_shrink_0()
                     .w(px(44.0))
                     .h(px(24.0))
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(if value {
-                        rgb(palette.accent)
-                    } else {
-                        rgb(palette.border)
-                    })
-                    .flex()
-                    .items_center()
-                    .when(value, |el| el.justify_end())
+                    .bg(rgb(anim::blend_rgb(
+                        palette.border,
+                        palette.accent,
+                        app.toggle_value(label, value),
+                    )))
+                    .active(|s| s.opacity(0.85))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.note_toggle_anim(label, value);
                             action(this);
                             this.save_config();
                             cx.notify();
                         }),
                     )
                     .child(
+                        // つまみ（オン／オフで左右にスライド）
                         div()
-                            .mx_1()
+                            .absolute()
+                            .left(px(anim::lerp(4.0, 24.0, app.toggle_value(label, value))))
+                            .top(px(4.0))
                             .w(px(16.0))
                             .h(px(16.0))
                             .rounded_full()
-                            .bg(rgb(0xffffff)),
+                            .bg(rgb(0xffffff))
+                            .shadow_sm(),
                     ),
             )
     };
@@ -675,12 +762,29 @@ pub fn render_settings(
             .rounded_full()
             .text_sm()
             .cursor_pointer()
-            .bg(rgb(if selected {
-                palette.accent
-            } else {
-                palette.hover
-            }))
+            .bg(app.hover_bg(
+                label,
+                Some(if selected {
+                    palette.accent
+                } else {
+                    palette.hover
+                }),
+                anim::blend_rgb(
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.hover
+                    },
+                    if selected { 0xffffff } else { palette.text },
+                    0.14,
+                ),
+            ))
             .text_color(rgb(if selected { 0xffffff } else { palette.text }))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(label, *hovered);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -775,6 +879,14 @@ pub fn render_settings(
                 "edit",
                 app.config.syntax_highlight,
                 |this| this.config.syntax_highlight = !this.config.syntax_highlight,
+                cx,
+            ))
+            .child(toggle(
+                "アニメーション",
+                "パネルやメニュー、ダイアログの開閉に滑らかな動きを付ける",
+                "visibility",
+                app.config.animations,
+                |this| this.config.animations = !this.config.animations,
                 cx,
             ))
             .child(toggle(
@@ -919,7 +1031,10 @@ pub fn render_settings(
             ),
     };
 
-    overlay(palette, cx, |this| this.show_settings = false).child(
+    dialog_overlay(
+        "settings",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.show_settings = false),
         div()
             .w(px(760.0))
             .max_w(relative(0.94))
@@ -970,8 +1085,16 @@ pub fn render_settings(
                             .text_sm()
                             .text_color(rgb(palette.text))
                             .cursor_pointer()
-                            .when(selected, |el| el.bg(rgb(palette.hover)))
-                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .bg(app.hover_bg(
+                                label,
+                                if selected { Some(palette.hover) } else { None },
+                                palette.hover,
+                            ))
+                            .active(|s| s.opacity(0.85))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hover(label, *hovered);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -1023,7 +1146,21 @@ pub fn render_settings(
                                                     .p_1()
                                                     .rounded_md()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(palette.hover)))
+                                                    .bg(app.hover_bg(
+                                                        "settings-close",
+                                                        None,
+                                                        palette.hover,
+                                                    ))
+                                                    .active(|s| s.opacity(0.8))
+                                                    .on_hover(cx.listener(
+                                                        |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(
+                                                                "settings-close",
+                                                                *hovered,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
@@ -1034,7 +1171,15 @@ pub fn render_settings(
                                                     .child(icon("close", light, 18.0)),
                                             ),
                                     )
-                                    .child(div().flex_shrink_0().child(content)),
+                                    .child(div().flex_shrink_0().child(anim::fade_slide(
+                                        content,
+                                        gpui::SharedString::from(format!(
+                                            "settings-content-anim-{tab}"
+                                        )),
+                                        app.animations_enabled(),
+                                        8.0,
+                                        0.0,
+                                    ))),
                             ),
                     )
                     .child(scrollbar::render_bar(
@@ -1052,6 +1197,7 @@ pub fn render_settings(
 
 /// パネル内の小さいアイコンボタン。
 fn scm_icon_button(
+    app: &NoteApp,
     id: String,
     icon_name: &'static str,
     tip: &'static str,
@@ -1062,14 +1208,19 @@ fn scm_icon_button(
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
     div()
-        .id(gpui::SharedString::from(id))
+        .id(gpui::SharedString::from(id.clone()))
         .tooltip(text_tooltip(tip, palette))
         .p_1()
         .flex_shrink_0()
         .rounded_md()
         .cursor_pointer()
         .when(disabled, |el| el.opacity(0.4))
-        .hover(|s| s.bg(rgb(palette.hover)))
+        .bg(app.hover_bg(&id, None, palette.hover))
+        .active(|s| s.opacity(0.8))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.set_hover(&id, *hovered);
+            cx.notify();
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -1099,6 +1250,7 @@ fn status_badge(status: char) -> (String, u32) {
 /// 変更ファイル1行（ホバーでステージ／破棄／差分アイコン）。
 #[allow(clippy::too_many_arguments)]
 fn change_row(
+    app: &NoteApp,
     rel_path: String,
     status: char,
     staged: bool,
@@ -1173,6 +1325,7 @@ fn change_row(
                 .opacity(0.0)
                 .group_hover(group, |s| s.opacity(1.0))
                 .child(scm_icon_button(
+                    app,
                     format!("diff-{staged}-{rel_path}"),
                     "diff",
                     "差分を表示",
@@ -1183,6 +1336,7 @@ fn change_row(
                     cx,
                 ))
                 .child(scm_icon_button(
+                    app,
                     format!("discard-{staged}-{rel_path}"),
                     "undo",
                     "変更を破棄",
@@ -1193,6 +1347,7 @@ fn change_row(
                     cx,
                 ))
                 .child(scm_icon_button(
+                    app,
                     format!("stage-{staged}-{rel_path}"),
                     if staged { "remove" } else { "add" },
                     if staged {
@@ -1304,6 +1459,7 @@ pub fn render_scm_panel(
                     )
                 })
                 .child(scm_icon_button(
+                    app,
                     "scm-refresh".to_string(),
                     "refresh",
                     "最新の状態に更新",
@@ -1461,12 +1617,20 @@ pub fn render_scm_panel(
                 .justify_center()
                 .gap_1()
                 .rounded_full()
-                .bg(rgb(palette.commit_button))
                 .text_sm()
                 .text_color(rgb(0xffffff))
                 .cursor_pointer()
+                .bg(app.hover_bg(
+                    "commit-button",
+                    Some(palette.commit_button),
+                    anim::blend_rgb(palette.commit_button, 0xffffff, 0.16),
+                ))
                 .when(busy, |el| el.opacity(0.55))
-                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.9))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("commit-button", *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1490,10 +1654,18 @@ pub fn render_scm_panel(
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(palette.commit_button))
                 .cursor_pointer()
+                .bg(app.hover_bg(
+                    "commit-menu-button",
+                    Some(palette.commit_button),
+                    anim::blend_rgb(palette.commit_button, 0xffffff, 0.16),
+                ))
                 .when(busy, |el| el.opacity(0.55))
-                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.9))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("commit-menu-button", *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1549,7 +1721,12 @@ pub fn render_scm_panel(
                 .text_sm()
                 .text_color(rgb(palette.text))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(app.hover_bg(label, None, palette.hover))
+                .active(|s| s.opacity(0.85))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(label, *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1560,7 +1737,7 @@ pub fn render_scm_panel(
                 )
                 .child(label)
         };
-        commit_area = commit_area.child(
+        commit_area = commit_area.child(anim::fade_slide(
             div()
                 .p_1()
                 .rounded_lg()
@@ -1572,7 +1749,11 @@ pub fn render_scm_panel(
                 .flex_col()
                 .child(menu_item("コミットしてプッシュ", 1, cx))
                 .child(menu_item("コミットして同期", 2, cx)),
-        );
+            "commit-menu-anim",
+            app.animations_enabled(),
+            -6.0,
+            0.0,
+        ));
     }
     panel = panel.child(commit_area);
 
@@ -1585,7 +1766,9 @@ pub fn render_scm_panel(
             palette,
         ));
         for (rel_path, status) in staged {
-            scroll = scroll.child(change_row(rel_path, status, true, palette, light, busy, cx));
+            scroll = scroll.child(change_row(
+                app, rel_path, status, true, palette, light, busy, cx,
+            ));
         }
     }
     scroll = scroll.child(scm_section_header("変更", unstaged.len(), palette));
@@ -1602,7 +1785,7 @@ pub fn render_scm_panel(
     }
     for (rel_path, status) in unstaged {
         scroll = scroll.child(change_row(
-            rel_path, status, false, palette, light, busy, cx,
+            app, rel_path, status, false, palette, light, busy, cx,
         ));
     }
 
@@ -1656,6 +1839,7 @@ pub fn render_scm_panel(
                     }),
             )
             .child(scm_icon_button(
+                app,
                 "graph-sync".to_string(),
                 "sync",
                 "同期（pull してから push）",
@@ -1666,6 +1850,7 @@ pub fn render_scm_panel(
                 cx,
             ))
             .child(scm_icon_button(
+                app,
                 "graph-pull".to_string(),
                 "south",
                 "プル（リモートの変更を取り込む）",
@@ -1676,6 +1861,7 @@ pub fn render_scm_panel(
                 cx,
             ))
             .child(scm_icon_button(
+                app,
                 "graph-push".to_string(),
                 "north",
                 "プッシュ（コミットをリモートへ送る）",
@@ -1686,6 +1872,7 @@ pub fn render_scm_panel(
                 cx,
             ))
             .child(scm_icon_button(
+                app,
                 "graph-refresh".to_string(),
                 "refresh",
                 "最新の状態に更新",
@@ -1925,9 +2112,21 @@ pub fn render_discard_confirm(
             .rounded_md()
             .text_sm()
             .cursor_pointer()
-            .bg(rgb(if primary { 0xc42b1c } else { palette.hover }))
+            .bg(app.hover_bg(
+                label,
+                Some(if primary { 0xc42b1c } else { palette.hover }),
+                anim::blend_rgb(
+                    if primary { 0xc42b1c } else { palette.hover },
+                    0xffffff,
+                    0.14,
+                ),
+            ))
             .text_color(rgb(if primary { 0xffffff } else { palette.text }))
-            .hover(|s| s.opacity(0.85))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(label, *hovered);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1937,7 +2136,10 @@ pub fn render_discard_confirm(
             )
             .child(label)
     };
-    overlay(palette, cx, |this| this.discard_confirm = None).child(
+    dialog_overlay(
+        "discard-confirm",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.discard_confirm = None),
         div()
             .w(px(420.0))
             .max_w(relative(0.92))
@@ -2044,7 +2246,10 @@ pub fn render_diff_view(
                 .child(format!("…以降 {total} 行中 {MAX_LINES} 行まで表示")),
         );
     }
-    overlay(palette, cx, |this| this.diff_view = None).child(
+    dialog_overlay(
+        "diff-view",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.diff_view = None),
         div()
             .w(px(780.0))
             .max_w(relative(0.94))
@@ -2082,7 +2287,12 @@ pub fn render_diff_view(
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .bg(app.hover_bg("diff-close", None, palette.hover))
+                            .active(|s| s.opacity(0.8))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_hover("diff-close", *hovered);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -2134,7 +2344,7 @@ pub fn render_external_confirm(
         .and_then(|index| app.tabs.get(index))
         .map(|t| t.title.clone())
         .unwrap_or_default();
-    overlay(palette, cx, |_| {}).child(
+    dialog_overlay("external-confirm", app.animations_enabled(), overlay_backdrop(palette, cx, |_| {}),
         div()
             .w(px(440.0))
             .max_w(relative(0.92))
@@ -2163,6 +2373,7 @@ pub fn render_external_confirm(
                     .justify_end()
                     .gap_2()
                     .child(dialog_button(
+                        app,
                         "再読込する",
                         true,
                         palette,
@@ -2170,6 +2381,7 @@ pub fn render_external_confirm(
                         cx,
                     ))
                     .child(dialog_button(
+                        app,
                         "自分の変更を保持",
                         false,
                         palette,

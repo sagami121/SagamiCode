@@ -2,6 +2,7 @@
 
 //! SagamiNote（仮名）— git連動のメモ帳。Rust + GPUI、自前UI。
 
+mod anim;
 mod explorer;
 mod file_dialog;
 mod palette;
@@ -444,6 +445,7 @@ enum MenuAction {
     FileHistory,
     Settings,
     ToggleHighlight,
+    ToggleAnimations,
     CommandPalette,
     FilePalette,
 }
@@ -585,6 +587,30 @@ struct NoteApp {
     palette_generation: u64,
     /// 外部変更の確認ダイアログ対象タブ
     external_confirm: Option<usize>,
+    /// 左パネル（エクスプローラー／ソース管理）の幅アニメーション
+    left_panel_anim: Option<anim::Tween>,
+    /// 左パネルを閉じるアニメーション中か（終わるまで表示を残す）
+    left_panel_closing: bool,
+    /// 履歴パネルの幅アニメーション
+    right_panel_anim: Option<anim::Tween>,
+    /// 閉じるアニメーション中の履歴パネル（内容を残して縮める）
+    history_closing: Option<HistoryPanel>,
+    /// セグメント選択インジケーターの移動（x位置・不透明度）
+    segment_anim: Option<(anim::Tween, anim::Tween, anim::Tween)>,
+    /// 前フレームの左パネル選択（0=フォルダ、1=ソース管理、None=なし）
+    prev_segment: Option<usize>,
+    /// 履歴セグメントの背景フェード（0.0〜1.0）
+    history_segment_anim: Option<anim::Tween>,
+    prev_history_open: bool,
+    /// タブ切替の背景フェード（切替元・切替先・進行度）
+    tab_anim: Option<(usize, usize, anim::Tween)>,
+    prev_active: usize,
+    /// ボタンごとのホバーフェード（id→進行度 0.0〜1.0）
+    hover_anims: HashMap<String, anim::Tween>,
+    /// 設定トグルのつまみ移動（ラベル→位置 0.0〜1.0）
+    toggle_anims: HashMap<&'static str, anim::Tween>,
+    /// アニメーション用ティッカーが動いているか
+    anim_ticker_running: bool,
     /// ハイライトの行開始状態キャッシュ
     /// （キー: パス・タイトル・言語、版番号、行ごとの開始状態）
     highlight_cache: std::cell::RefCell<
@@ -661,6 +687,25 @@ impl NoteApp {
             palette_state: None,
             palette_generation: 0,
             external_confirm: None,
+            left_panel_anim: None,
+            left_panel_closing: false,
+            right_panel_anim: None,
+            history_closing: None,
+            segment_anim: None,
+            prev_segment: if show_explorer {
+                Some(0)
+            } else if show_scm {
+                Some(1)
+            } else {
+                None
+            },
+            history_segment_anim: None,
+            prev_history_open: false,
+            tab_anim: None,
+            prev_active: 0,
+            hover_anims: HashMap::new(),
+            toggle_anims: HashMap::new(),
+            anim_ticker_running: false,
             highlight_cache: std::cell::RefCell::new(None),
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
@@ -815,35 +860,379 @@ impl NoteApp {
         self.ensure_cursor_visible();
     }
 
+    /// UIアニメーションが有効か（設定）。
+    fn animations_enabled(&self) -> bool {
+        self.config.animations
+    }
+
+    /// 左パネルの表示幅（開閉アニメーション中は補間値）。
+    fn left_panel_width(&self) -> f32 {
+        match &self.left_panel_anim {
+            Some(tween) => tween.value().max(0.0),
+            None => self.panel_width(),
+        }
+    }
+
+    /// 左パネルの不透明度（スライドと連動したフェード）。
+    fn left_panel_opacity(&self) -> f32 {
+        match &self.left_panel_anim {
+            Some(tween) => {
+                let t = tween.progress();
+                if self.left_panel_closing { 1.0 - t } else { t }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// 履歴パネルの表示幅（開閉アニメーション中は補間値）。
+    fn right_panel_width(&self) -> f32 {
+        match &self.right_panel_anim {
+            Some(tween) => tween.value().max(0.0),
+            None => self.panel_width(),
+        }
+    }
+
+    fn right_panel_opacity(&self) -> f32 {
+        match &self.right_panel_anim {
+            Some(tween) => {
+                let t = tween.progress();
+                if self.history_closing.is_some() {
+                    1.0 - t
+                } else {
+                    t
+                }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// 左パネルの現在の選択（セグメント表示用。閉じる途中は「なし」）。
+    fn left_segment(&self) -> Option<usize> {
+        if self.left_panel_closing {
+            None
+        } else if self.show_explorer {
+            Some(0)
+        } else if self.show_scm {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// ボタンのホバー進行度（0.0=通常、1.0=ホバー中）。
+    fn hover_factor(&self, id: &str) -> f32 {
+        self.hover_anims
+            .get(id)
+            .map(|tween| tween.value().clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    /// ホバー開始／終了を記録し、背景色をなめらかに遷移させる。
+    fn set_hover(&mut self, id: &str, hovered: bool) {
+        let current = self.hover_factor(id);
+        let duration = if self.animations_enabled() {
+            anim::DUR_FAST
+        } else {
+            Duration::ZERO
+        };
+        self.hover_anims.insert(
+            id.to_string(),
+            anim::Tween::new(current, if hovered { 1.0 } else { 0.0 }, duration),
+        );
+    }
+
+    /// ホバー遷移を反映した背景色。`base` が None なら透明からフェードイン。
+    fn hover_bg(&self, id: &str, base: Option<u32>, hover: u32) -> gpui::Rgba {
+        let factor = self.hover_factor(id);
+        match base {
+            Some(base) => rgb(anim::blend_rgb(base, hover, factor)),
+            None => gpui::rgba(anim::rgba(hover, factor)),
+        }
+    }
+
+    /// 設定トグルのつまみ位置（0.0=オフ、1.0=オン。移動中は補間値）。
+    fn toggle_value(&self, label: &'static str, value: bool) -> f32 {
+        match self.toggle_anims.get(label) {
+            Some(tween) => tween.value().clamp(0.0, 1.0),
+            None => {
+                if value {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// トグルが切り替わったことを記録し、つまみを移動させる。
+    /// `was` は切替前の値。
+    fn note_toggle_anim(&mut self, label: &'static str, was: bool) {
+        // 「アニメーション」自身のトグルは、オンにした瞬間も動かす
+        if !self.animations_enabled() && label != "アニメーション" {
+            self.toggle_anims.remove(label);
+            return;
+        }
+        let current = self.toggle_value(label, was);
+        self.toggle_anims.insert(
+            label,
+            anim::Tween::new(current, if was { 0.0 } else { 1.0 }, anim::DUR_FAST).ease_in_out(),
+        );
+    }
+
+    /// 履歴パネルを閉じる（アニメーション中は内容を残して縮める）。
+    fn close_history(&mut self) {
+        if self.history.is_none() {
+            return;
+        }
+        if self.animations_enabled() {
+            self.history_closing = self.history.take();
+            let current = self.right_panel_width();
+            self.right_panel_anim = Some(anim::Tween::new(current, 0.0, anim::DUR_PANEL));
+        } else {
+            self.history = None;
+            self.history_closing = None;
+            self.right_panel_anim = None;
+        }
+    }
+
+    /// 何らかのアニメーションが進行中か。
+    fn anim_active(&self) -> bool {
+        let running =
+            |tween: &Option<anim::Tween>| tween.as_ref().is_some_and(|tween| !tween.done());
+        running(&self.left_panel_anim)
+            || running(&self.right_panel_anim)
+            || running(&self.history_segment_anim)
+            || self
+                .segment_anim
+                .as_ref()
+                .is_some_and(|(x, opacity, width)| !x.done() || !opacity.done() || !width.done())
+            || self
+                .tab_anim
+                .as_ref()
+                .is_some_and(|(_, _, tween)| !tween.done())
+            || self.hover_anims.values().any(|tween| !tween.done())
+            || self.toggle_anims.values().any(|tween| !tween.done())
+    }
+
+    /// アニメーション中だけ約60fpsで再描画するティッカー。
+    /// 終われば止まるので、通常の編集・入力には影響しない。
+    fn ensure_anim_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.anim_ticker_running || !self.anim_active() {
+            return;
+        }
+        self.anim_ticker_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.anim_active() {
+                        cx.notify();
+                        true
+                    } else {
+                        this.anim_ticker_running = false;
+                        // 最終状態を1回描いてから止める
+                        cx.notify();
+                        false
+                    }
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// アニメーション状態の更新（描画の冒頭で呼ぶ）。
+    /// 終了した開閉の確定と、セグメント／タブ切替の検知を行う。
+    fn update_anim_state(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.animations_enabled();
+        // 左パネルの開閉完了
+        if self
+            .left_panel_anim
+            .as_ref()
+            .is_some_and(|tween| tween.done() || !enabled)
+        {
+            self.left_panel_anim = None;
+            if self.left_panel_closing {
+                self.left_panel_closing = false;
+                self.show_explorer = false;
+                self.show_scm = false;
+            }
+        }
+        // 履歴パネルの開閉完了
+        if self
+            .right_panel_anim
+            .as_ref()
+            .is_some_and(|tween| tween.done() || !enabled)
+        {
+            self.right_panel_anim = None;
+            self.history_closing = None;
+        }
+        // セグメント選択インジケーターの移動検知
+        let segment = self.left_segment();
+        if segment != self.prev_segment {
+            if enabled {
+                let (from_x, from_opacity, from_width) = match &self.segment_anim {
+                    Some((x, opacity, width)) => (x.value(), opacity.value(), width.value()),
+                    None => (
+                        self.prev_segment.map(segment_offset).unwrap_or(0.0),
+                        if self.prev_segment.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        self.prev_segment
+                            .map(|index| SEGMENT_WIDTHS[index])
+                            .unwrap_or(SEGMENT_WIDTHS[0]),
+                    ),
+                };
+                let to_x = segment
+                    .map(segment_offset)
+                    .unwrap_or_else(|| self.prev_segment.map(segment_offset).unwrap_or(from_x));
+                let to_width = segment
+                    .map(|index| SEGMENT_WIDTHS[index])
+                    .unwrap_or(from_width);
+                self.segment_anim = Some((
+                    anim::Tween::new(from_x, to_x, anim::DUR).ease_in_out(),
+                    anim::Tween::new(
+                        from_opacity,
+                        if segment.is_some() { 1.0 } else { 0.0 },
+                        anim::DUR_FAST,
+                    ),
+                    anim::Tween::new(from_width, to_width, anim::DUR).ease_in_out(),
+                ));
+            } else {
+                self.segment_anim = None;
+            }
+            self.prev_segment = segment;
+        }
+        // 履歴セグメントの背景フェード検知
+        let history_open = self.history.is_some();
+        if history_open != self.prev_history_open {
+            if enabled {
+                let current = self
+                    .history_segment_anim
+                    .as_ref()
+                    .map(|tween| tween.value())
+                    .unwrap_or(if self.prev_history_open { 1.0 } else { 0.0 });
+                self.history_segment_anim = Some(anim::Tween::new(
+                    current,
+                    if history_open { 1.0 } else { 0.0 },
+                    anim::DUR_FAST,
+                ));
+            } else {
+                self.history_segment_anim = None;
+            }
+            self.prev_history_open = history_open;
+        }
+        // タブ切替の背景フェード検知
+        if self.active != self.prev_active {
+            if enabled {
+                self.tab_anim = Some((
+                    self.prev_active,
+                    self.active,
+                    anim::Tween::new(0.0, 1.0, anim::DUR_FAST),
+                ));
+            }
+            self.prev_active = self.active;
+        }
+        if self
+            .tab_anim
+            .as_ref()
+            .is_some_and(|(_, _, tween)| tween.done())
+        {
+            self.tab_anim = None;
+        }
+        self.toggle_anims.retain(|_, tween| !tween.done());
+        self.ensure_anim_ticker(cx);
+    }
+
     /// ソース管理パネルの開閉（設定に保存）。エクスプローラーとは排他。
+    /// 開閉は幅のスライド＋フェード、切替は内容のフェードで見せる。
     fn toggle_scm(&mut self, cx: &mut Context<Self>) {
-        self.show_scm = !self.show_scm;
-        if self.show_scm {
-            self.show_explorer = false;
-            self.config.show_explorer = false;
+        if self.show_scm && !self.left_panel_closing {
+            // 閉じる（アニメーションが終わるまで表示を残す）
+            self.config.show_source_control = false;
+            self.save_config();
+            if self.target == FocusTarget::Commit {
+                self.target = FocusTarget::Editor;
+            }
+            if self.animations_enabled() {
+                self.left_panel_closing = true;
+                let current = self.left_panel_width();
+                self.left_panel_anim = Some(anim::Tween::new(current, 0.0, anim::DUR_PANEL));
+            } else {
+                self.show_scm = false;
+            }
+            return;
         }
-        self.config.show_source_control = self.show_scm;
+        // 開く／エクスプローラーから切り替える／閉じる途中から開き直す
+        let switching = self.show_explorer && !self.left_panel_closing;
+        let current = if self.show_explorer || self.show_scm {
+            self.left_panel_width()
+        } else {
+            0.0
+        };
+        self.show_scm = true;
+        self.show_explorer = false;
+        self.left_panel_closing = false;
+        self.config.show_source_control = true;
+        self.config.show_explorer = false;
         self.save_config();
-        if self.show_scm {
-            self.refresh_scm(cx);
-        } else if self.target == FocusTarget::Commit {
-            self.target = FocusTarget::Editor;
-        }
+        self.left_panel_anim = if self.animations_enabled() && !switching {
+            Some(anim::Tween::new(
+                current,
+                self.panel_width(),
+                anim::DUR_PANEL,
+            ))
+        } else {
+            None
+        };
+        self.refresh_scm(cx);
     }
 
     /// エクスプローラーパネルの開閉（設定に保存）。ソース管理とは排他。
     fn toggle_explorer(&mut self) {
-        self.show_explorer = !self.show_explorer;
-        if self.show_explorer {
-            self.show_scm = false;
-            self.config.show_source_control = false;
-            if self.target == FocusTarget::Commit {
-                self.target = FocusTarget::Editor;
+        if self.show_explorer && !self.left_panel_closing {
+            self.config.show_explorer = false;
+            self.save_config();
+            if self.animations_enabled() {
+                self.left_panel_closing = true;
+                let current = self.left_panel_width();
+                self.left_panel_anim = Some(anim::Tween::new(current, 0.0, anim::DUR_PANEL));
+            } else {
+                self.show_explorer = false;
             }
-            self.ensure_explorer_root();
+            return;
         }
-        self.config.show_explorer = self.show_explorer;
+        let switching = self.show_scm && !self.left_panel_closing;
+        let current = if self.show_explorer || self.show_scm {
+            self.left_panel_width()
+        } else {
+            0.0
+        };
+        self.show_explorer = true;
+        self.show_scm = false;
+        self.left_panel_closing = false;
+        self.config.show_explorer = true;
+        self.config.show_source_control = false;
+        if self.target == FocusTarget::Commit {
+            self.target = FocusTarget::Editor;
+        }
+        self.ensure_explorer_root();
         self.save_config();
+        self.left_panel_anim = if self.animations_enabled() && !switching {
+            Some(anim::Tween::new(
+                current,
+                self.panel_width(),
+                anim::DUR_PANEL,
+            ))
+        } else {
+            None
+        };
     }
 
     /// エクスプローラーのルートが未設定なら、設定値→現在のファイルの
@@ -1037,7 +1426,7 @@ impl NoteApp {
         } else if index < self.active {
             self.active -= 1;
         }
-        self.history = None;
+        self.close_history();
         self.preview = None;
         self.scm_stale = true;
     }
@@ -1609,10 +1998,13 @@ impl NoteApp {
             CA::GitSync => self.git_sync(cx),
             CA::ToggleHistory => {
                 if self.history.is_some() {
-                    self.history = None;
+                    self.close_history();
                 } else {
                     self.open_history(cx);
                 }
+            }
+            CA::ToggleAnimations => {
+                self.handle_menu_action(MenuAction::ToggleAnimations, window, cx);
             }
             CA::ToggleHighlight => {
                 self.config.syntax_highlight = !self.config.syntax_highlight;
@@ -1874,10 +2266,26 @@ impl NoteApp {
                         if commits.is_empty() {
                             this.status = "コミット履歴がありません".to_string();
                         } else {
+                            let was_open = this.history.is_some();
+                            let current = if this.history_closing.is_some() {
+                                this.right_panel_width()
+                            } else {
+                                0.0
+                            };
                             this.history = Some(HistoryPanel {
                                 commits,
                                 selected: None,
                             });
+                            this.history_closing = None;
+                            this.right_panel_anim = if this.animations_enabled() && !was_open {
+                                Some(anim::Tween::new(
+                                    current,
+                                    this.panel_width(),
+                                    anim::DUR_PANEL,
+                                ))
+                            } else {
+                                None
+                            };
                             this.status = "SagamiNote".to_string();
                         }
                     }
@@ -1955,7 +2363,7 @@ impl NoteApp {
             "{} の版に戻しました（未保存）",
             &preview.hash[..preview.hash.len().min(7)]
         );
-        self.history = None;
+        self.close_history();
     }
 
     /// ソース管理パネルを現在のタブのリポジトリで再取得する（非同期）。
@@ -2785,7 +3193,7 @@ impl NoteApp {
             | MenuAction::InsertLineAbove => self.line_op(action),
             MenuAction::FileHistory => {
                 if self.history.is_some() {
-                    self.history = None;
+                    self.close_history();
                 } else {
                     self.open_history(cx);
                 }
@@ -2794,6 +3202,15 @@ impl NoteApp {
             MenuAction::ToggleHighlight => {
                 self.config.syntax_highlight = !self.config.syntax_highlight;
                 self.save_config();
+            }
+            MenuAction::ToggleAnimations => {
+                self.config.animations = !self.config.animations;
+                self.save_config();
+                self.status = if self.config.animations {
+                    "アニメーション: ON".to_string()
+                } else {
+                    "アニメーション: OFF".to_string()
+                };
             }
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
@@ -3145,7 +3562,7 @@ impl NoteApp {
                 self.find_open = false;
                 self.replace_open = false;
                 self.show_recent = false;
-                self.history = None;
+                self.close_history();
                 self.open_menu = None;
                 self.commit_menu_open = false;
             }
@@ -3606,7 +4023,16 @@ impl NoteApp {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(if close { 0xc42b1c } else { palette.hover })))
+                .bg(self.hover_bg(
+                    icon_name,
+                    None,
+                    if close { 0xc42b1c } else { palette.hover },
+                ))
+                .active(|style| style.opacity(0.8))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(icon_name, *hovered);
+                    cx.notify();
+                }))
                 .window_control_area(area)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3673,8 +4099,12 @@ impl NoteApp {
                     .text_sm()
                     .text_color(rgb(palette.text))
                     .cursor_pointer()
-                    .when(open, |el| el.bg(rgb(palette.hover)))
-                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .bg(self.hover_bg(
+                        label,
+                        if open { Some(palette.hover) } else { None },
+                        palette.hover,
+                    ))
+                    .active(|s| s.opacity(0.8))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -3689,11 +4119,12 @@ impl NoteApp {
                         }),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(label, *hovered);
                         // メニューが開いている間はホバーで切り替える
                         if *hovered && this.open_menu.is_some() && this.open_menu != Some(kind) {
                             this.open_menu = Some(kind);
-                            cx.notify();
                         }
+                        cx.notify();
                     }))
                     .child(label),
             );
@@ -3714,8 +4145,16 @@ impl NoteApp {
                     .flex_shrink_0()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(active, |el| el.bg(rgb(palette.hover)))
-                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .bg(self.hover_bg(
+                        id,
+                        if active { Some(palette.hover) } else { None },
+                        palette.hover,
+                    ))
+                    .active(|s| s.opacity(0.8))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(id, *hovered);
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -3756,7 +4195,36 @@ impl NoteApp {
             .as_ref()
             .map(|scm| scm.status.changes.len())
             .unwrap_or(0);
+        // 選択インジケーター（左パネル分）はスライド移動する。
+        // 履歴は左パネルと同時表示できるため、背景フェードで示す。
+        let (pill_x, pill_opacity, pill_width) = match &self.segment_anim {
+            Some((x, opacity, width)) => {
+                (x.value(), opacity.value().clamp(0.0, 1.0), width.value())
+            }
+            None => (
+                self.left_segment().map(segment_offset).unwrap_or(0.0),
+                if self.left_segment().is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                self.left_segment()
+                    .map(|index| SEGMENT_WIDTHS[index])
+                    .unwrap_or(SEGMENT_WIDTHS[0]),
+            ),
+        };
+        let history_factor = match &self.history_segment_anim {
+            Some(tween) => tween.value().clamp(0.0, 1.0),
+            None => {
+                if self.history.is_some() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
         let segment = |id: &'static str,
+                       index: usize,
                        icon_name: &'static str,
                        label: &'static str,
                        active: bool,
@@ -3764,22 +4232,41 @@ impl NoteApp {
                        tip: &'static str,
                        action: fn(&mut NoteApp, &mut Context<NoteApp>),
                        cx: &mut Context<NoteApp>| {
+            // 履歴（index=2）は背景フェード、それ以外はインジケーターが背景
+            let bg = if index == 2 {
+                let base = gpui::rgba(anim::rgba(palette.card, history_factor));
+                let hover = self.hover_factor(id) * 0.6;
+                if hover > history_factor {
+                    gpui::rgba(anim::rgba(palette.hover, hover))
+                } else {
+                    base
+                }
+            } else {
+                gpui::rgba(anim::rgba(palette.hover, self.hover_factor(id) * 0.55))
+            };
             div()
                 .id(id)
                 .tooltip(tooltip::text_tooltip(tip, palette))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .w(px(SEGMENT_WIDTHS[index]))
+                .h(px(24.0))
                 .px_2()
-                .py(px(3.0))
                 .rounded_full()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
                 .text_color(rgb(if active { palette.text } else { palette.muted }))
-                .when(active, |el| el.bg(rgb(palette.card)).shadow_sm())
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(bg)
+                .when(index == 2 && history_factor > 0.5, |el| el.shadow_sm())
+                .active(|s| s.opacity(0.85))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(id, *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -3819,6 +4306,7 @@ impl NoteApp {
         bar = bar
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3827,11 +4315,24 @@ impl NoteApp {
                     .rounded_full()
                     .bg(rgb(palette.hover))
                     .flex_shrink_0()
+                    .child(
+                        // スライドする選択インジケーター
+                        div()
+                            .absolute()
+                            .left(px(pill_x))
+                            .top(px(2.0))
+                            .w(px(pill_width))
+                            .h(px(24.0))
+                            .rounded_full()
+                            .bg(gpui::rgba(anim::rgba(palette.card, pill_opacity)))
+                            .when(pill_opacity > 0.5, |el| el.shadow_sm()),
+                    )
                     .child(segment(
                         "panel-explorer",
+                        0,
                         "folder_open",
                         "フォルダ",
-                        self.show_explorer,
+                        self.show_explorer && !self.left_panel_closing,
                         0,
                         "ファイルエクスプローラー (Ctrl+Shift+E)",
                         |this, _| this.toggle_explorer(),
@@ -3839,9 +4340,10 @@ impl NoteApp {
                     ))
                     .child(segment(
                         "panel-scm",
+                        1,
                         "branch",
                         "ソース管理",
-                        self.show_scm,
+                        self.show_scm && !self.left_panel_closing,
                         change_count,
                         "ソース管理 (Ctrl+Shift+G)",
                         |this, cx| this.toggle_scm(cx),
@@ -3849,6 +4351,7 @@ impl NoteApp {
                     ))
                     .child(segment(
                         "panel-history",
+                        2,
                         "history",
                         "履歴",
                         self.history.is_some(),
@@ -3856,7 +4359,7 @@ impl NoteApp {
                         "現在のファイルのコミット履歴",
                         |this, cx| {
                             if this.history.is_some() {
-                                this.history = None;
+                                this.close_history();
                             } else {
                                 this.open_history(cx);
                             }
@@ -3872,8 +4375,20 @@ impl NoteApp {
                     .flex_shrink_0()
                     .rounded_full()
                     .cursor_pointer()
-                    .when(self.show_settings, |el| el.bg(rgb(palette.hover)))
-                    .hover(|s| s.bg(rgb(palette.hover)))
+                    .bg(self.hover_bg(
+                        "menu-settings",
+                        if self.show_settings {
+                            Some(palette.hover)
+                        } else {
+                            None
+                        },
+                        palette.hover,
+                    ))
+                    .active(|s| s.opacity(0.8))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_hover("menu-settings", *hovered);
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -3949,7 +4464,27 @@ impl NoteApp {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| tab.title.clone());
-            tabs = tabs.child(
+            // 切替時は背景色をフェードさせる（切替先は現れ、切替元は退く）
+            let tab_bg = match &self.tab_anim {
+                Some((_, to, tween)) if *to == index && selected => rgb(anim::blend_rgb(
+                    palette.tab_inactive,
+                    palette.editor,
+                    tween.progress(),
+                )),
+                Some((from, _, tween)) if *from == index && !selected => rgb(anim::blend_rgb(
+                    palette.editor,
+                    palette.tab_inactive,
+                    tween.progress(),
+                )),
+                _ if selected => rgb(palette.editor),
+                _ => self.hover_bg(
+                    &format!("tab-hover-{index}"),
+                    Some(palette.tab_inactive),
+                    palette.hover,
+                ),
+            };
+            let hover_id = format!("tab-hover-{index}");
+            tabs = tabs.child(anim::grow_in(
                 div()
                     .id(gpui::SharedString::from(format!("tab-{index}")))
                     .tooltip(tooltip::text_tooltip(tab_tip, palette))
@@ -3968,20 +4503,19 @@ impl NoteApp {
                     } else {
                         palette.muted
                     }))
-                    .bg(rgb(if selected {
-                        palette.editor
-                    } else {
-                        palette.tab_inactive
-                    }))
+                    .bg(tab_bg)
                     .cursor_pointer()
-                    .when(!selected, |el| el.hover(|s| s.bg(rgb(palette.hover))))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hover(&hover_id, *hovered);
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.active = index;
                             this.target = FocusTarget::Editor;
-                            this.history = None;
+                            this.close_history();
                             this.open_menu = None;
                             this.scm_stale = true;
                             if this.show_scm {
@@ -4009,7 +4543,16 @@ impl NoteApp {
                             .flex_shrink_0()
                             .rounded_sm()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .bg(self.hover_bg(
+                                &format!("tab-close-hover-{index}"),
+                                None,
+                                palette.hover,
+                            ))
+                            .active(|s| s.opacity(0.8))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hover(&format!("tab-close-hover-{index}"), *hovered);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -4020,7 +4563,10 @@ impl NoteApp {
                             )
                             .child(icon("close", light, 12.0)),
                     ),
-            );
+                gpui::SharedString::from(format!("tab-anim-{index}")),
+                self.animations_enabled(),
+                90.0,
+            ));
         }
         tabs = tabs.child(
             div()
@@ -4031,7 +4577,12 @@ impl NoteApp {
                 .flex_shrink_0()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(self.hover_bg("tab-new", None, palette.hover))
+                .active(|s| s.opacity(0.8))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("tab-new", *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -4136,6 +4687,12 @@ impl NoteApp {
                     MenuAction::ToggleWordWrap,
                 )),
                 Some((
+                    "アニメーション",
+                    "",
+                    self.config.animations,
+                    MenuAction::ToggleAnimations,
+                )),
+                Some((
                     "シンタックスハイライト",
                     "",
                     self.config.syntax_highlight,
@@ -4231,7 +4788,12 @@ impl NoteApp {
                             .text_sm()
                             .text_color(rgb(palette.text))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .bg(self.hover_bg(label, None, palette.hover))
+                            .active(|s| s.opacity(0.85))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hover(label, *hovered);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
@@ -4275,7 +4837,20 @@ impl NoteApp {
                         }),
                     ),
             )
-            .child(menu)
+            .child(anim::fade_slide(
+                menu,
+                gpui::SharedString::from(format!(
+                    "menu-anim-{}",
+                    match kind {
+                        MenuKind::File => "file",
+                        MenuKind::Edit => "edit",
+                        MenuKind::View => "view",
+                    }
+                )),
+                self.animations_enabled(),
+                -6.0,
+                0.0,
+            ))
     }
 
     fn render_find_bar(
@@ -4394,7 +4969,12 @@ impl NoteApp {
                 .text_sm()
                 .text_color(rgb(palette.text))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(self.hover_bg(label, None, palette.hover))
+                .active(|s| s.opacity(0.8))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(label, *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -4404,109 +4984,122 @@ impl NoteApp {
                 )
                 .child(label)
         };
-        div()
-            .mx_2()
-            .mb_1()
-            .p_2()
-            .rounded_md()
-            .bg(rgb(palette.card))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(icon("search", light, 16.0))
-                    .child(field("検索", &self.search_query, FocusTarget::Search, cx))
-                    .child(small_button(
-                        "次へ",
-                        "次の一致へ (Enter)",
-                        |this| this.find_next(true),
-                        cx,
-                    ))
-                    .child(small_button(
-                        "前へ",
-                        "前の一致へ (Shift+Enter)",
-                        |this| this.find_next(false),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("case-toggle")
-                            .tooltip(tooltip::text_tooltip("大文字と小文字を区別する", palette))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .cursor_pointer()
-                            .bg(rgb(if self.case_sensitive {
-                                palette.accent
-                            } else {
-                                palette.hover
-                            }))
-                            .text_color(rgb(if self.case_sensitive {
-                                0xffffff
-                            } else {
-                                palette.text
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.case_sensitive = !this.case_sensitive;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Aa"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("find-close")
-                            .tooltip(tooltip::text_tooltip("検索バーを閉じる (Esc)", palette))
-                            .p_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.find_open = false;
-                                    this.replace_open = false;
-                                    this.target = FocusTarget::Editor;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon("close", light, 14.0)),
-                    ),
-            )
-            .when(self.replace_open, |el| {
-                el.child(
+        anim::fade_slide(
+            div()
+                .mx_2()
+                .mb_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(palette.card))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon("find_replace", light, 16.0))
-                        .child(field("置換", &self.replace_query, FocusTarget::Replace, cx))
+                        .child(icon("search", light, 16.0))
+                        .child(field("検索", &self.search_query, FocusTarget::Search, cx))
                         .child(small_button(
-                            "置換",
-                            "現在の一致を置換して次へ",
-                            |this| this.replace_one(),
+                            "次へ",
+                            "次の一致へ (Enter)",
+                            |this| this.find_next(true),
                             cx,
                         ))
                         .child(small_button(
-                            "すべて置換",
-                            "一致する箇所をすべて置換",
-                            |this| this.replace_all(),
+                            "前へ",
+                            "前の一致へ (Shift+Enter)",
+                            |this| this.find_next(false),
                             cx,
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .id("case-toggle")
+                                .tooltip(tooltip::text_tooltip("大文字と小文字を区別する", palette))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_sm()
+                                .cursor_pointer()
+                                .bg(rgb(if self.case_sensitive {
+                                    palette.accent
+                                } else {
+                                    palette.hover
+                                }))
+                                .text_color(rgb(if self.case_sensitive {
+                                    0xffffff
+                                } else {
+                                    palette.text
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.case_sensitive = !this.case_sensitive;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Aa"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("find-close")
+                                .tooltip(tooltip::text_tooltip("検索バーを閉じる (Esc)", palette))
+                                .p_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(self.hover_bg("find-close", None, palette.hover))
+                                .active(|s| s.opacity(0.8))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.set_hover("find-close", *hovered);
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.find_open = false;
+                                        this.replace_open = false;
+                                        this.target = FocusTarget::Editor;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon("close", light, 14.0)),
+                        ),
                 )
-            })
+                .when(self.replace_open, |el| {
+                    el.child(anim::fade_in(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon("find_replace", light, 16.0))
+                            .child(field("置換", &self.replace_query, FocusTarget::Replace, cx))
+                            .child(small_button(
+                                "置換",
+                                "現在の一致を置換して次へ",
+                                |this| this.replace_one(),
+                                cx,
+                            ))
+                            .child(small_button(
+                                "すべて置換",
+                                "一致する箇所をすべて置換",
+                                |this| this.replace_all(),
+                                cx,
+                            )),
+                        "replace-row-anim",
+                        self.animations_enabled(),
+                    ))
+                }),
+            "find-bar-anim",
+            self.animations_enabled(),
+            6.0,
+            0.0,
+        )
     }
 
     /// 現在タブの最大行長（文字数）。横スクロールバーのつまみ計算用。
@@ -5006,7 +5599,12 @@ impl NoteApp {
                         .py(px(2.0))
                         .rounded_sm()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette.hover)))
+                        .bg(self.hover_bg("status-branch", None, palette.hover))
+                        .active(|s| s.opacity(0.8))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_hover("status-branch", *hovered);
+                            cx.notify();
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -5038,13 +5636,22 @@ impl NoteApp {
                         }),
                 )
             })
-            .child(
+            .child(anim::fade_slide(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .child(self.status.clone()),
-            )
+                gpui::SharedString::from(format!("status-anim-{:x}", {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    self.status.hash(&mut hasher);
+                    hasher.finish()
+                })),
+                self.animations_enabled(),
+                3.0,
+                0.0,
+            ))
             .child(div().flex_shrink_0().child(format!(
                 "{}行、{}列",
                 cursor.line + 1,
@@ -5144,12 +5751,24 @@ fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoEle
         .when(visible, |el| el.bg(rgb(palette.accent)))
 }
 
+/// セグメント（フォルダ／ソース管理／履歴）の固定幅。
+/// 選択インジケーターをスライドさせるため、幅を固定して位置を決める。
+const SEGMENT_WIDTHS: [f32; 3] = [88.0, 118.0, 72.0];
+
+/// セグメント選択インジケーターの左位置（コンテナ内、px）。
+fn segment_offset(index: usize) -> f32 {
+    // 左パディング2px + 前のセグメント幅 + 間隔2pxずつ
+    2.0 + SEGMENT_WIDTHS[..index].iter().sum::<f32>() + 2.0 * index as f32
+}
+
 impl Render for NoteApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
             window.focus(&self.focus);
         }
         self.viewport_height = f32::from(window.viewport_size().height);
+        // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
+        self.update_anim_state(cx);
         // .gitignore判定（dirtyなときだけバックグラウンド実行）
         self.maybe_refresh_explorer_ignored(cx);
         let palette = self.palette();
@@ -5196,15 +5815,50 @@ impl Render for NoteApp {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .when(self.show_explorer, |el| {
-                        el.child(explorer::render_panel(self, palette, light, cx))
-                    })
-                    .when(self.show_scm, |el| {
-                        el.child(ui::render_scm_panel(self, palette, light, cx))
-                    })
                     .when(self.show_explorer || self.show_scm, |el| {
-                        el.child(self.render_panel_handle(false, palette, cx))
+                        // 開閉は幅スライド＋フェード。内容切替はフェード。
+                        let panel = if self.show_explorer {
+                            anim::fade_in(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .child(explorer::render_panel(self, palette, light, cx)),
+                                "left-panel-explorer",
+                                self.animations_enabled(),
+                            )
+                        } else {
+                            anim::fade_in(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .child(ui::render_scm_panel(self, palette, light, cx)),
+                                "left-panel-scm",
+                                self.animations_enabled(),
+                            )
+                        };
+                        el.child(
+                            div()
+                                .w(px(self.left_panel_width()))
+                                .flex_shrink_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .opacity(self.left_panel_opacity())
+                                        .child(panel),
+                                ),
+                        )
                     })
+                    .when(
+                        (self.show_explorer || self.show_scm)
+                            && !self.left_panel_closing
+                            && self.left_panel_anim.is_none(),
+                        |el| el.child(self.render_panel_handle(false, palette, cx)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -5231,15 +5885,67 @@ impl Render for NoteApp {
                                         self.tab().is_markdown()
                                             && self.tab().md_mode != MdMode::Edit,
                                         |el| {
-                                            el.child(preview::render_preview(
-                                                self, palette, light, cx,
+                                            el.child(anim::fade_in(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .child(preview::render_preview(
+                                                        self, palette, light, cx,
+                                                    )),
+                                                gpui::SharedString::from(format!(
+                                                    "md-preview-anim-{}",
+                                                    match self.tab().md_mode {
+                                                        MdMode::Edit => "edit",
+                                                        MdMode::Split => "split",
+                                                        MdMode::Preview => "preview",
+                                                    }
+                                                )),
+                                                self.animations_enabled(),
                                             ))
                                         },
                                     )
-                                    .when(self.history.is_some(), |el| {
-                                        el.child(self.render_panel_handle(true, palette, cx))
-                                            .child(ui::render_history(self, palette, light, cx))
-                                    }),
+                                    .when(
+                                        self.history.is_some() || self.history_closing.is_some(),
+                                        |el| {
+                                            let el = el.when(
+                                                self.history.is_some()
+                                                    && self.right_panel_anim.is_none(),
+                                                |el| {
+                                                    el.child(
+                                                        self.render_panel_handle(true, palette, cx),
+                                                    )
+                                                },
+                                            );
+                                            el.child(
+                                                div()
+                                                    .w(px(self.right_panel_width()))
+                                                    .flex_shrink_0()
+                                                    .min_h_0()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .justify_end()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .opacity(self.right_panel_opacity())
+                                                            .child(anim::fade_in(
+                                                                div().flex().flex_row().child(
+                                                                    ui::render_history(
+                                                                        self, palette, light, cx,
+                                                                    ),
+                                                                ),
+                                                                "history-panel-anim",
+                                                                self.animations_enabled(),
+                                                            )),
+                                                    ),
+                                            )
+                                        },
+                                    ),
                             ),
                     ),
             )

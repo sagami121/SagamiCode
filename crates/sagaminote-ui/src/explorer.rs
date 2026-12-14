@@ -6,6 +6,7 @@
 //! gitリポジトリ内では `.gitignore` 対象を文字・アイコンとも灰色にする
 //! （判定は `git check-ignore` をバックグラウンドでまとめて実行）。
 
+use crate::anim;
 #[cfg(windows)]
 use crate::file_dialog;
 use crate::scrollbar::{self, ScrollTarget};
@@ -500,6 +501,7 @@ pub fn render_panel(
                         .child(root_name),
                 )
                 .child(header_button(
+                    app,
                     "explorer-new-file",
                     "note_add",
                     "ルートに新しいファイルを作成",
@@ -516,6 +518,7 @@ pub fn render_panel(
                     },
                 ))
                 .child(header_button(
+                    app,
                     "explorer-new-folder",
                     "folder_open",
                     "ルートに新しいフォルダを作成",
@@ -532,6 +535,7 @@ pub fn render_panel(
                     },
                 ))
                 .child(header_button(
+                    app,
                     "explorer-refresh",
                     "refresh",
                     "最新の状態に更新",
@@ -545,6 +549,7 @@ pub fn render_panel(
                     },
                 ))
                 .child(header_button(
+                    app,
                     "explorer-open-folder",
                     "folder",
                     "別のフォルダを開く",
@@ -557,7 +562,13 @@ pub fn render_panel(
 
     // 名前入力欄
     if let Some(kind) = &app.explorer.input_kind {
-        panel = panel.child(render_input_row(app, kind.label(), palette, cx));
+        panel = panel.child(anim::fade_slide(
+            div().child(render_input_row(app, kind.label(), palette, cx)),
+            "explorer-input-anim",
+            app.animations_enabled(),
+            -4.0,
+            0.0,
+        ));
     }
 
     let Some(root) = root else {
@@ -737,6 +748,7 @@ pub fn render_panel(
 }
 
 fn header_button(
+    app: &NoteApp,
     id: &'static str,
     icon_name: &'static str,
     tip: &'static str,
@@ -752,7 +764,12 @@ fn header_button(
         .flex_shrink_0()
         .rounded_md()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(palette.hover)))
+        .bg(app.hover_bg(id, None, palette.hover))
+        .active(|s| s.opacity(0.8))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.set_hover(id, *hovered);
+            cx.notify();
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -918,7 +935,12 @@ pub fn render_context_menu(
                 .text_sm()
                 .text_color(rgb(palette.text))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
+                .bg(app.hover_bg(label, None, palette.hover))
+                .active(|s| s.opacity(0.85))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(label, *hovered);
+                    cx.notify();
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -954,7 +976,13 @@ pub fn render_context_menu(
                     }),
                 ),
         )
-        .child(menu)
+        .child(anim::fade_slide(
+            menu,
+            "explorer-context-anim",
+            app.animations_enabled(),
+            -6.0,
+            0.0,
+        ))
 }
 
 /// 削除確認ダイアログ。
@@ -969,101 +997,126 @@ pub fn render_delete_confirm(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     let is_dir = path.is_dir();
-    div()
-        .absolute()
-        .occlude()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(gpui::rgba(0x00000066))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.explorer.delete_confirm = None;
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .w(px(420.0))
-                .max_w(gpui::relative(0.92))
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(palette.menu))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .text_base()
-                        .text_color(rgb(palette.text))
-                        .child(if is_dir {
-                            "フォルダを削除しますか？"
-                        } else {
-                            "ファイルを削除しますか？"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .child(format!("「{name}」を完全に削除します。元に戻せません。")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("explorer-delete-cancel")
-                                .px_4()
-                                .py_2()
-                                .rounded_md()
-                                .text_sm()
-                                .cursor_pointer()
-                                .bg(rgb(palette.hover))
-                                .text_color(rgb(palette.text))
-                                .hover(|s| s.opacity(0.85))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.explorer.delete_confirm = None;
+    anim::backdrop_fade(
+        div()
+            .absolute()
+            .occlude()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.explorer.delete_confirm = None;
+                    cx.notify();
+                }),
+            )
+            .child(anim::fade_slide(
+                div()
+                    .w(px(420.0))
+                    .max_w(gpui::relative(0.92))
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(palette.menu))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(rgb(palette.text))
+                            .child(if is_dir {
+                                "フォルダを削除しますか？"
+                            } else {
+                                "ファイルを削除しますか？"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("「{name}」を完全に削除します。元に戻せません。")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("explorer-delete-cancel")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .bg(app.hover_bg(
+                                        "explorer-delete-cancel",
+                                        Some(palette.hover),
+                                        anim::blend_rgb(palette.hover, palette.text, 0.14),
+                                    ))
+                                    .text_color(rgb(palette.text))
+                                    .active(|s| s.opacity(0.85))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.set_hover("explorer-delete-cancel", *hovered);
                                         cx.notify();
-                                    }),
-                                )
-                                .child("キャンセル"),
-                        )
-                        .child(
-                            div()
-                                .id("explorer-delete-ok")
-                                .px_4()
-                                .py_2()
-                                .rounded_md()
-                                .text_sm()
-                                .cursor_pointer()
-                                .bg(rgb(0xc42b1c))
-                                .text_color(rgb(0xffffff))
-                                .hover(|s| s.opacity(0.85))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.explorer.delete_confirm = None;
-                                        this.explorer_delete(path.clone());
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.explorer.delete_confirm = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("キャンセル"),
+                            )
+                            .child(
+                                div()
+                                    .id("explorer-delete-ok")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .bg(app.hover_bg(
+                                        "explorer-delete-ok",
+                                        Some(0xc42b1c),
+                                        anim::blend_rgb(0xc42b1c, 0xffffff, 0.14),
+                                    ))
+                                    .text_color(rgb(0xffffff))
+                                    .active(|s| s.opacity(0.85))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.set_hover("explorer-delete-ok", *hovered);
                                         cx.notify();
-                                    }),
-                                )
-                                .child("削除"),
-                        ),
-                ),
-        )
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.explorer.delete_confirm = None;
+                                            this.explorer_delete(path.clone());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("削除"),
+                            ),
+                    ),
+                "explorer-delete-card-anim",
+                app.animations_enabled(),
+                12.0,
+                0.0,
+            )),
+        "explorer-delete-backdrop-anim",
+        app.animations_enabled(),
+        0.4,
+    )
 }
 
 #[cfg(test)]
