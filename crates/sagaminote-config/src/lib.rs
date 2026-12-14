@@ -44,6 +44,10 @@ pub struct Config {
     pub panel_width: f32,
     /// 起動時に前回開いていたタブを復元するか
     pub restore_session: bool,
+    /// シンタックスハイライトを有効にするか
+    pub syntax_highlight: bool,
+    /// 最近使ったコマンドパレットのコマンドID（新しい順、最大10件）
+    pub recent_commands: Vec<String>,
     /// 最近開いたファイル（新しい順、最大10件）
     pub recent: Vec<String>,
 }
@@ -64,6 +68,8 @@ impl Default for Config {
             explorer_root: String::new(),
             panel_width: PANEL_WIDTH_DEFAULT,
             restore_session: true,
+            syntax_highlight: true,
+            recent_commands: Vec::new(),
             recent: Vec::new(),
         }
     }
@@ -121,6 +127,12 @@ pub fn load() -> Config {
                         }
                     }
                     "restore_session" => config.restore_session = value == "true",
+                    "syntax_highlight" => config.syntax_highlight = value == "true",
+                    "recent_command"
+                        if !value.is_empty() && config.recent_commands.len() < RECENT_MAX =>
+                    {
+                        config.recent_commands.push(value.to_string())
+                    }
                     "save_encoding" if !value.is_empty() => {
                         config.save_encoding = value.to_string()
                     }
@@ -141,7 +153,7 @@ pub fn save(config: &Config) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut text = format!(
-        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\n",
+        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\nsyntax_highlight={}\n",
         config.dark,
         config.font_size,
         config.show_line_numbers,
@@ -154,8 +166,12 @@ pub fn save(config: &Config) -> std::io::Result<()> {
         config.show_explorer,
         config.explorer_root,
         config.panel_width,
-        config.restore_session
+        config.restore_session,
+        config.syntax_highlight
     );
+    for command in config.recent_commands.iter().take(RECENT_MAX) {
+        text.push_str(&format!("recent_command={command}\n"));
+    }
     for recent in config.recent.iter().take(RECENT_MAX) {
         text.push_str(&format!("recent={recent}\n"));
     }
@@ -176,6 +192,13 @@ pub fn save(config: &Config) -> std::io::Result<()> {
 
 impl Config {
     /// 最近開いたファイルの先頭に追加する（重複除去・最大10件）。
+    /// 最近使ったコマンドの先頭に追加する（重複除去・最大10件）。
+    pub fn push_recent_command(&mut self, id: &str) {
+        self.recent_commands.retain(|c| c != id);
+        self.recent_commands.insert(0, id.to_string());
+        self.recent_commands.truncate(RECENT_MAX);
+    }
+
     pub fn push_recent(&mut self, path: &str) {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());

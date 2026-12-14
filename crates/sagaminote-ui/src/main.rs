@@ -4,6 +4,7 @@
 
 mod explorer;
 mod file_dialog;
+mod palette;
 mod preview;
 mod scrollbar;
 mod titlebar;
@@ -27,9 +28,9 @@ use gpui::{
     App, AppContext, Application, AssetSource, Bounds, Context, ElementInputHandler,
     EntityInputHandler, ExternalPaths, FocusHandle, Font, FontFallbacks, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollDelta, ScrollWheelEvent, SharedString, Styled, TitlebarOptions, UTF16Selection,
-    Window, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, canvas, div,
-    prelude::*, px, rgb, size, svg,
+    Render, ScrollDelta, ScrollWheelEvent, SharedString, Styled, StyledText, TextRun,
+    TitlebarOptions, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowOptions, canvas, div, prelude::*, px, rgb, size, svg,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -324,6 +325,16 @@ struct Tab {
     git_seq: u64,
     /// Markdown表示モード（.mdファイルのみ意味を持つ）
     md_mode: MdMode,
+    /// 最後に把握したディスク上の状態（更新時刻・サイズ）。
+    /// 外部変更検知の基準。自分の保存でも更新する。
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
+    /// 外部変更ダイアログで「保持」を選んだ時点のディスク状態
+    /// （同じ変更で繰り返し聞かないため）
+    external_ack_stamp: Option<(std::time::SystemTime, u64)>,
+    /// 削除通知を済ませたか（繰り返し通知しない）
+    deleted_notified: bool,
+    /// 外部変更による再読込の世代番号
+    reload_seq: u64,
 }
 
 /// ファイルを開くときの復元オプション（セッション復元用）。
@@ -354,6 +365,10 @@ impl Tab {
             loading: false,
             git_seq: 0,
             md_mode: MdMode::Edit,
+            disk_stamp: None,
+            external_ack_stamp: None,
+            deleted_notified: false,
+            reload_seq: 0,
         }
     }
 
@@ -377,6 +392,8 @@ enum FocusTarget {
     Commit,
     /// エクスプローラーの名前入力欄（新規作成・名前変更）
     ExplorerInput,
+    /// コマンドパレット／ファイル検索の入力欄
+    Palette,
 }
 
 /// メニューバーのメニュー種別。
@@ -425,6 +442,9 @@ enum MenuAction {
     MdSplit,
     FileHistory,
     Settings,
+    ToggleHighlight,
+    CommandPalette,
+    FilePalette,
 }
 
 /// ソース管理パネルの表示用スナップショット。
@@ -558,6 +578,21 @@ struct NoteApp {
     editor_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 直近のウィンドウ高さ（表示行数の見積もり用）
     viewport_height: f32,
+    /// コマンドパレット／ファイル検索（開いているときだけ Some）
+    palette_state: Option<palette::PaletteState>,
+    /// パレットのファイル走査世代
+    palette_generation: u64,
+    /// 外部変更の確認ダイアログ対象タブ
+    external_confirm: Option<usize>,
+    /// ハイライトの行開始状態キャッシュ
+    /// （キー: パス・タイトル・言語、版番号、行ごとの開始状態）
+    highlight_cache: std::cell::RefCell<
+        Option<(
+            (String, String, sagami_syntax::Language),
+            u64,
+            Vec<sagami_syntax::State>,
+        )>,
+    >,
 }
 
 impl NoteApp {
@@ -622,6 +657,10 @@ impl NoteApp {
             panel_drag: None,
             editor_bounds: Rc::new(Cell::new(Bounds::default())),
             viewport_height: 700.0,
+            palette_state: None,
+            palette_generation: 0,
+            external_confirm: None,
+            highlight_cache: std::cell::RefCell::new(None),
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
         // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
@@ -926,6 +965,7 @@ impl NoteApp {
     }
 
     fn periodic(&mut self, cx: &mut Context<Self>) {
+        self.check_external_changes(cx);
         // セッション（開いているタブ）とクラッシュ復旧用未保存タブを退避する。
         // どちらも変化があったときだけバックグラウンドで書き出す。
         self.write_session(cx, false);
@@ -940,7 +980,10 @@ impl NoteApp {
             self.last_autosave = Instant::now();
             let mut saved = 0;
             for index in 0..self.tabs.len() {
-                if self.tabs[index].dirty && self.tabs[index].path.is_some() {
+                if self.tabs[index].dirty
+                    && self.tabs[index].path.is_some()
+                    && self.external_confirm != Some(index)
+                {
                     if self.save_tab(index, false, cx) {
                         saved += 1;
                     }
@@ -1047,6 +1090,10 @@ impl NoteApp {
             loading: opts.dirty_text.is_none(),
             git_seq: 0,
             md_mode: MdMode::Edit,
+            disk_stamp: file_stamp(&path),
+            external_ack_stamp: None,
+            deleted_notified: false,
+            reload_seq: 0,
         };
         if let Some(text) = &opts.dirty_text {
             // セッション復元の未保存内容（ファイルは読まない）
@@ -1102,6 +1149,8 @@ impl NoteApp {
                         tab.encoding = encoding;
                         tab.newline = newline;
                         tab.loading = false;
+                        tab.disk_stamp = file_stamp(&path);
+                        tab.deleted_notified = false;
                         this.status = format!("開きました: {}", path.display());
                         this.refresh_tab_git(index, cx);
                         if this.show_scm {
@@ -1228,6 +1277,9 @@ impl NoteApp {
             return false;
         }
         self.tabs[index].dirty = false;
+        self.tabs[index].disk_stamp = file_stamp(&path);
+        self.tabs[index].external_ack_stamp = None;
+        self.tabs[index].deleted_notified = false;
         self.status = format!("保存しました: {}", path.display());
         self.scm_stale = true;
         // .gitignore の変更や自動コミットで追跡状態が変わると
@@ -1272,6 +1324,323 @@ impl NoteApp {
             self.refresh_tab_git(index, cx);
         }
         true
+    }
+
+    /// 外部変更チェック（定期処理から呼ぶ）。
+    /// ディスク上の更新時刻・サイズが把握済みの状態と違えば、
+    /// 未編集タブは自動再読込、編集中タブは確認ダイアログを出す。
+    fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+            let Some(path) = tab.path.clone() else {
+                continue;
+            };
+            if tab.loading {
+                continue;
+            }
+            let stamp = file_stamp(&path);
+            match stamp {
+                None => {
+                    // 削除された（または読めなくなった）
+                    if tab.disk_stamp.is_some() && !tab.deleted_notified {
+                        self.tabs[index].deleted_notified = true;
+                        self.tabs[index].disk_stamp = None;
+                        self.status = format!(
+                            "ファイルが削除されました: {}（保存すると再作成されます）",
+                            path.display()
+                        );
+                        cx.notify();
+                    }
+                }
+                Some(stamp) => {
+                    let tab = &mut self.tabs[index];
+                    if tab.deleted_notified {
+                        // 削除後に再作成されたら通常の変更として扱う
+                        tab.deleted_notified = false;
+                        tab.disk_stamp = None;
+                    }
+                    match tab.disk_stamp {
+                        None => {
+                            // 基準がなければ今の状態を基準にする
+                            tab.disk_stamp = Some(stamp);
+                        }
+                        Some(known) if known == stamp => {}
+                        Some(_) => {
+                            if !tab.dirty {
+                                self.reload_tab(index, cx);
+                            } else if tab.external_ack_stamp != Some(stamp)
+                                && self.external_confirm.is_none()
+                            {
+                                self.external_confirm = Some(index);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// タブをディスクから再読込する（カーソル・スクロールは維持を試みる）。
+    fn reload_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) else {
+            return;
+        };
+        self.tabs[index].reload_seq += 1;
+        let seq = self.tabs[index].reload_seq;
+        let cursor = self.tabs[index].buffer.cursor();
+        let scroll_line = self.tabs[index].scroll_line;
+        let scroll_col = self.tabs[index].scroll_col;
+        let load_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let stamp = file_stamp(&load_path);
+                    let bytes = std::fs::read(&load_path).map_err(|e| {
+                        format!("再読込できませんでした: {} ({e})", load_path.display())
+                    })?;
+                    let decoded = textio::decode(&bytes);
+                    Ok::<_, String>((
+                        Buffer::from_text(&decoded.text),
+                        decoded.encoding,
+                        decoded.newline,
+                        stamp,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.path.as_ref() == Some(&path) && t.reload_seq == seq)
+                else {
+                    return;
+                };
+                match result {
+                    Ok((mut buffer, encoding, newline, stamp)) => {
+                        buffer.set_cursor(cursor, false);
+                        tab.buffer = buffer;
+                        tab.encoding = encoding;
+                        tab.newline = newline;
+                        tab.dirty = false;
+                        tab.disk_stamp = stamp;
+                        tab.external_ack_stamp = None;
+                        tab.deleted_notified = false;
+                        tab.scroll_line =
+                            scroll_line.min(tab.buffer.line_count().saturating_sub(1));
+                        tab.scroll_col = scroll_col;
+                        this.status = format!("外部変更を再読込しました: {}", path.display());
+                        this.scm_stale = true;
+                        this.explorer.ignore_dirty = true;
+                        if let Some(index) = this
+                            .tabs
+                            .iter()
+                            .position(|t| t.path.as_ref() == Some(&path))
+                        {
+                            this.refresh_tab_git(index, cx);
+                        }
+                    }
+                    Err(message) => {
+                        this.status = message;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 外部変更ダイアログの選択（true=再読込、false=自分の変更を保持）。
+    fn resolve_external_confirm(&mut self, reload: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.external_confirm.take() else {
+            return;
+        };
+        if index >= self.tabs.len() {
+            return;
+        }
+        if reload {
+            self.reload_tab(index, cx);
+        } else {
+            // 今のディスク状態を了承済みにして、同じ変更で繰り返し聞かない。
+            // 次に保存すれば自分の内容で上書きされる。
+            if let Some(path) = self.tabs[index].path.clone() {
+                let stamp = file_stamp(&path);
+                self.tabs[index].external_ack_stamp = stamp;
+                self.tabs[index].disk_stamp = stamp;
+            }
+            self.status = "自分の変更を保持します（保存で上書きされます）".to_string();
+        }
+        cx.notify();
+    }
+
+    // ---------- コマンドパレット ----------
+
+    fn open_palette(&mut self, mode: palette::PaletteMode, cx: &mut Context<Self>) {
+        self.palette_generation += 1;
+        let generation = self.palette_generation;
+        self.palette_state = Some(palette::PaletteState::new(mode, generation));
+        self.target = FocusTarget::Palette;
+        self.marked_utf16 = None;
+        self.open_menu = None;
+        self.show_recent = false;
+        self.show_settings = false;
+        self.commit_menu_open = false;
+        if mode == palette::PaletteMode::File {
+            self.ensure_explorer_root();
+            let root = self
+                .explorer
+                .root
+                .clone()
+                .or_else(|| {
+                    self.tab().path.as_ref().and_then(|p| {
+                        git::repo_root_for(p).or_else(|| p.parent().map(|d| d.to_path_buf()))
+                    })
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            cx.spawn(async move |this, cx| {
+                let files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let collected = palette::collect_files(&root, 5000);
+                        // .gitignore 対象を除外する
+                        let paths: Vec<PathBuf> =
+                            collected.iter().map(|(_, p)| p.clone()).collect();
+                        let ignored = git::ignored_paths(&paths);
+                        collected
+                            .into_iter()
+                            .filter(|(_, p)| !ignored.contains(p))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(state) = &mut this.palette_state {
+                        if state.generation == generation
+                            && state.mode == palette::PaletteMode::File
+                        {
+                            state.files = files;
+                            state.files_loading = false;
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn close_palette(&mut self) {
+        self.palette_state = None;
+        if self.target == FocusTarget::Palette {
+            self.target = FocusTarget::Editor;
+        }
+        self.marked_utf16 = None;
+    }
+
+    /// パレットの選択候補数。
+    fn palette_total(&self) -> usize {
+        let Some(state) = &self.palette_state else {
+            return 0;
+        };
+        match state.mode {
+            palette::PaletteMode::Command => {
+                palette::ranked_commands(&state.query, &self.config.recent_commands).len()
+            }
+            palette::PaletteMode::File => palette::ranked_files(&state.query, &state.files).len(),
+        }
+    }
+
+    fn palette_move(&mut self, delta: isize) {
+        let total = self.palette_total();
+        if total == 0 {
+            return;
+        }
+        if let Some(state) = &mut self.palette_state {
+            let next = (state.selected as isize + delta).clamp(0, total as isize - 1);
+            state.selected = next as usize;
+        }
+    }
+
+    fn execute_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &self.palette_state else {
+            return;
+        };
+        match state.mode {
+            palette::PaletteMode::File => {
+                let files = palette::ranked_files(&state.query, &state.files);
+                let Some((_, path)) = files.get(state.selected.min(files.len().saturating_sub(1)))
+                else {
+                    return;
+                };
+                let path = (*path).clone();
+                self.close_palette();
+                self.open_path(path, cx);
+            }
+            palette::PaletteMode::Command => {
+                let commands = palette::ranked_commands(&state.query, &self.config.recent_commands);
+                let Some(def) = commands
+                    .get(state.selected.min(commands.len().saturating_sub(1)))
+                    .copied()
+                else {
+                    return;
+                };
+                self.config.push_recent_command(def.id);
+                self.save_config();
+                self.close_palette();
+                self.execute_command(def.action, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn execute_command(
+        &mut self,
+        action: palette::CommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use palette::CommandAction as CA;
+        match action {
+            CA::Menu(menu) => self.handle_menu_action(menu, window, cx),
+            CA::GitPull => self.git_push_pull(false, cx),
+            CA::GitPush => self.git_push_pull(true, cx),
+            CA::GitSync => self.git_sync(cx),
+            CA::ToggleHistory => {
+                if self.history.is_some() {
+                    self.history = None;
+                } else {
+                    self.open_history(cx);
+                }
+            }
+            CA::ToggleHighlight => {
+                self.config.syntax_highlight = !self.config.syntax_highlight;
+                self.save_config();
+                self.status = if self.config.syntax_highlight {
+                    "シンタックスハイライト: ON".to_string()
+                } else {
+                    "シンタックスハイライト: OFF".to_string()
+                };
+            }
+            CA::CloseTab => {
+                let index = self.active;
+                self.request_close_tab(index);
+            }
+            CA::NextTab => {
+                if !self.tabs.is_empty() {
+                    self.active = (self.active + 1) % self.tabs.len();
+                    self.scm_stale = true;
+                }
+            }
+            CA::ReloadFile => {
+                let index = self.active;
+                if self.tabs[index].path.is_some() {
+                    self.reload_tab(index, cx);
+                }
+            }
+            CA::OpenCommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
+            CA::OpenFilePalette => self.open_palette(palette::PaletteMode::File, cx),
+        }
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -2010,6 +2379,10 @@ impl NoteApp {
                         loading: false,
                         git_seq: 0,
                         md_mode: MdMode::Edit,
+                        disk_stamp: None,
+                        external_ack_stamp: None,
+                        deleted_notified: false,
+                        reload_seq: 0,
                     };
                     if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
                         self.tabs[0] = new_tab;
@@ -2135,6 +2508,10 @@ impl NoteApp {
                 loading: false,
                 git_seq: 0,
                 md_mode: MdMode::Edit,
+                disk_stamp: None,
+                external_ack_stamp: None,
+                deleted_notified: false,
+                reload_seq: 0,
             });
             restored += 1;
             rest = &rest[body_start + len..];
@@ -2413,6 +2790,12 @@ impl NoteApp {
                 }
             }
             MenuAction::Settings => self.show_settings = true,
+            MenuAction::ToggleHighlight => {
+                self.config.syntax_highlight = !self.config.syntax_highlight;
+                self.save_config();
+            }
+            MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
+            MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
         }
         cx.notify();
     }
@@ -2437,6 +2820,7 @@ impl NoteApp {
             || self.diff_view.is_some()
             || self.discard_confirm.is_some()
             || self.explorer.delete_confirm.is_some()
+            || self.external_confirm.is_some()
         {
             if key == "escape" {
                 self.show_settings = false;
@@ -2445,6 +2829,7 @@ impl NoteApp {
                 self.diff_view = None;
                 self.discard_confirm = None;
                 self.explorer.delete_confirm = None;
+                self.external_confirm = None;
                 cx.notify();
             }
             return;
@@ -2459,16 +2844,45 @@ impl NoteApp {
         if self.recovery_offer {
             return;
         }
+        // コマンドパレット表示中（文字入力はIME経由）
+        if self.palette_state.is_some() {
+            match key {
+                "escape" => self.close_palette(),
+                "up" => self.palette_move(-1),
+                "down" => self.palette_move(1),
+                "pageup" => self.palette_move(-12),
+                "pagedown" => self.palette_move(12),
+                "enter" => self.execute_palette_selection(window, cx),
+                "backspace" => {
+                    if let Some(state) = &mut self.palette_state {
+                        state.query.pop();
+                        state.selected = 0;
+                    }
+                }
+                "p" if ctrl && shift => {
+                    self.open_palette(palette::PaletteMode::Command, cx);
+                }
+                "p" if ctrl => {
+                    self.open_palette(palette::PaletteMode::File, cx);
+                }
+                "n" if ctrl => self.palette_move(1),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         // 読み込み中のタブへの文字入力・編集は受け付けない
         if self.target == FocusTarget::Editor
             && self.tab().loading
-            && !(ctrl && matches!(key, "n" | "o" | "t" | "w" | "tab" | "g" | "e"))
+            && !(ctrl && matches!(key, "n" | "o" | "t" | "w" | "tab" | "g" | "e" | "p"))
         {
             return;
         }
 
         if ctrl {
             match key {
+                "p" if shift => self.open_palette(palette::PaletteMode::Command, cx),
+                "p" => self.open_palette(palette::PaletteMode::File, cx),
                 "n" => self.new_tab(),
                 "o" => self.pick_open(cx),
                 "s" if shift => self.save_active_as(cx),
@@ -2850,6 +3264,11 @@ impl NoteApp {
             FocusTarget::Replace => self.replace_query.clone(),
             FocusTarget::Commit => self.commit_message.clone(),
             FocusTarget::ExplorerInput => self.explorer.input.clone(),
+            FocusTarget::Palette => self
+                .palette_state
+                .as_ref()
+                .map(|state| state.query.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -2864,6 +3283,11 @@ impl NoteApp {
             FocusTarget::Replace => utf16_len(&self.replace_query),
             FocusTarget::Commit => utf16_len(&self.commit_message),
             FocusTarget::ExplorerInput => utf16_len(&self.explorer.input),
+            FocusTarget::Palette => self
+                .palette_state
+                .as_ref()
+                .map(|state| utf16_len(&state.query))
+                .unwrap_or(0),
         }
     }
 
@@ -2883,17 +3307,36 @@ impl NoteApp {
             FocusTarget::Search
             | FocusTarget::Replace
             | FocusTarget::Commit
-            | FocusTarget::ExplorerInput => {
+            | FocusTarget::ExplorerInput
+            | FocusTarget::Palette => {
+                if self.target == FocusTarget::Palette && self.palette_state.is_none() {
+                    return;
+                }
+                let mut palette_query = String::new();
                 let field = match self.target {
                     FocusTarget::Search => &mut self.search_query,
                     FocusTarget::Replace => &mut self.replace_query,
                     FocusTarget::ExplorerInput => &mut self.explorer.input,
+                    FocusTarget::Palette => {
+                        palette_query = self
+                            .palette_state
+                            .as_ref()
+                            .map(|state| state.query.clone())
+                            .unwrap_or_default();
+                        &mut palette_query
+                    }
                     _ => &mut self.commit_message,
                 };
                 let len = utf16_len(field);
                 let start = utf16_to_byte(field, range.start.min(len));
                 let end = utf16_to_byte(field, range.end.min(len)).max(start);
                 field.replace_range(start..end, text);
+                if self.target == FocusTarget::Palette {
+                    if let Some(state) = &mut self.palette_state {
+                        state.query = palette_query;
+                        state.selected = 0;
+                    }
+                }
             }
         }
     }
@@ -3660,6 +4103,20 @@ impl NoteApp {
                     self.config.word_wrap,
                     MenuAction::ToggleWordWrap,
                 )),
+                Some((
+                    "シンタックスハイライト",
+                    "",
+                    self.config.syntax_highlight,
+                    MenuAction::ToggleHighlight,
+                )),
+                None,
+                Some((
+                    "コマンドパレット",
+                    "Ctrl+Shift+P",
+                    false,
+                    MenuAction::CommandPalette,
+                )),
+                Some(("ファイル検索", "Ctrl+P", false, MenuAction::FilePalette)),
                 None,
                 Some(("拡大", "Ctrl++", false, MenuAction::ZoomIn)),
                 Some(("縮小", "Ctrl+-", false, MenuAction::ZoomOut)),
@@ -4076,6 +4533,115 @@ impl NoteApp {
         (vertical, horizontal)
     }
 
+    /// 表示行の文字ごとのハイライト色を返す（行ごと、文字単位）。
+    /// 行をまたぐ状態（複数行コメント等）はキャッシュし、編集時は
+    /// カーソル行以降だけ再計算する。巨大ファイルでも表示分だけ処理する。
+    fn highlight_colors(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        palette: Palette,
+    ) -> Vec<Vec<u32>> {
+        let tab = self.tab();
+        let plain: Vec<Vec<u32>> = (start_line..end_line)
+            .map(|line| vec![palette.text; tab.buffer.line(line).chars().count()])
+            .collect();
+        if !self.config.syntax_highlight || tab.loading {
+            return plain;
+        }
+        let Some(language) = tab
+            .path
+            .as_ref()
+            .and_then(|path| sagami_syntax::language_for_path(path))
+        else {
+            return plain;
+        };
+        if language == sagami_syntax::Language::PlainText {
+            return plain;
+        }
+        let key = (
+            tab.path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            tab.title.clone(),
+            language,
+        );
+        let version = tab.buffer.version();
+        let cursor_line = tab.buffer.cursor().line;
+        let mut cache = self.highlight_cache.borrow_mut();
+        let entry = cache.get_or_insert_with(|| (key.clone(), version, Vec::new()));
+        if entry.0 != key {
+            *entry = (key.clone(), version, Vec::new());
+        }
+        if entry.1 != version {
+            // 編集行（カーソル行）より前の状態は変わらない前提で切り詰める。
+            // Undo等で離れた行が変わった場合は次の編集・スクロールで追いつく。
+            entry.2.truncate(cursor_line);
+            entry.1 = version;
+        }
+        // 必要な行までの開始状態を用意する
+        while entry.2.len() < end_line {
+            let line_index = entry.2.len();
+            if line_index >= tab.buffer.line_count() {
+                break;
+            }
+            let state = if line_index == 0 {
+                sagami_syntax::State::normal()
+            } else {
+                // entry.2[i] は i 行目の開始状態。次行の開始状態は
+                // 前行をトークナイズして得る（下でまとめて計算する）。
+                entry.2[line_index - 1].clone()
+            };
+            if line_index == 0 {
+                entry.2.push(state);
+            } else {
+                let (_, next) = sagami_syntax::highlight_line(
+                    language,
+                    tab.buffer.line(line_index - 1),
+                    &state,
+                );
+                entry.2.push(next);
+            }
+        }
+        let dark = self.config.dark;
+        (start_line..end_line)
+            .map(|line_index| {
+                let text = tab.buffer.line(line_index);
+                let mut colors = vec![palette.text; text.chars().count()];
+                let state = entry
+                    .2
+                    .get(line_index)
+                    .cloned()
+                    .unwrap_or_else(sagami_syntax::State::normal);
+                let (tokens, _) = sagami_syntax::highlight_line(language, text, &state);
+                // バイト位置→文字位置の対応表
+                let byte_to_char: std::collections::HashMap<usize, usize> = text
+                    .char_indices()
+                    .enumerate()
+                    .map(|(ci, (bi, _))| (bi, ci))
+                    .chain(std::iter::once((text.len(), colors.len())))
+                    .collect();
+                for token in tokens {
+                    let color = token_color(token.kind, dark, palette);
+                    if color == palette.text {
+                        continue;
+                    }
+                    let start = byte_to_char.get(&token.range.start).copied().unwrap_or(0);
+                    let end = byte_to_char
+                        .get(&token.range.end)
+                        .copied()
+                        .unwrap_or(colors.len());
+                    let end = end.min(colors.len());
+                    for slot in colors.iter_mut().take(end).skip(start) {
+                        *slot = color;
+                    }
+                }
+                colors
+            })
+            .collect()
+    }
+
     fn render_editor(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab();
         let font_size = self.config.font_size;
@@ -4104,21 +4670,24 @@ impl NoteApp {
             16.0
         };
 
+        let line_colors = self.highlight_colors(start_line, end_line, palette);
         let mut lines = div().flex().flex_col().w_full();
         for line_index in start_line..end_line {
+            let colors = &line_colors[line_index - start_line];
             let text = tab.buffer.line(line_index);
             let chars: Vec<char> = text.chars().collect();
             // 横スクロール（ensure_cursor_visible参照）
             let col_offset = tab.scroll_col.min(chars.len());
             // セグメント分割: 選択・変換中・カーソル位置
-            let mut segments: Vec<(String, bool, bool)> = Vec::new(); // (text, selected, marked)
+            // (text, selected, marked, color)
+            let mut segments: Vec<(String, bool, bool, u32)> = Vec::new();
             let mut current = String::new();
-            let mut current_state = (false, false);
-            let push_segment = |segments: &mut Vec<(String, bool, bool)>,
+            let mut current_state = (false, false, palette.text);
+            let push_segment = |segments: &mut Vec<(String, bool, bool, u32)>,
                                 current: &mut String,
-                                state: (bool, bool)| {
+                                state: (bool, bool, u32)| {
                 if !current.is_empty() {
-                    segments.push((std::mem::take(current), state.0, state.1));
+                    segments.push((std::mem::take(current), state.0, state.1, state.2));
                 }
             };
             for (col, ch) in chars.iter().enumerate().skip(col_offset) {
@@ -4128,7 +4697,11 @@ impl NoteApp {
                 };
                 let selected = selection.is_some_and(|(start, end)| pos >= start && pos < end);
                 let marked = marked_pos.is_some_and(|(start, end)| pos >= start && pos < end);
-                let state = (selected, marked);
+                let state = (
+                    selected,
+                    marked,
+                    colors.get(col).copied().unwrap_or(palette.text),
+                );
                 if state != current_state {
                     push_segment(&mut segments, &mut current, current_state);
                     current_state = state;
@@ -4169,7 +4742,7 @@ impl NoteApp {
             // カーソル表示: カーソル位置の直前に細いバーを挟む
             let mut rendered_cols = 0usize;
             let mut cursor_drawn = false;
-            for (segment, selected, marked) in segments {
+            for (segment, selected, marked, color) in segments {
                 let segment_len = segment.chars().count();
                 if is_cursor_line
                     && !cursor_drawn
@@ -4180,7 +4753,8 @@ impl NoteApp {
                     let before: String = segment.chars().take(split_at).collect();
                     let after: String = segment.chars().skip(split_at).collect();
                     if !before.is_empty() {
-                        text_row = text_row.child(segment_div(before, selected, marked, palette));
+                        text_row =
+                            text_row.child(segment_div(before, selected, marked, color, palette));
                     }
                     text_row = text_row.child(cursor_bar(
                         line_height,
@@ -4189,10 +4763,12 @@ impl NoteApp {
                     ));
                     cursor_drawn = true;
                     if !after.is_empty() {
-                        text_row = text_row.child(segment_div(after, selected, marked, palette));
+                        text_row =
+                            text_row.child(segment_div(after, selected, marked, color, palette));
                     }
                 } else {
-                    text_row = text_row.child(segment_div(segment, selected, marked, palette));
+                    text_row =
+                        text_row.child(segment_div(segment, selected, marked, color, palette));
                 }
                 rendered_cols += segment_len;
             }
@@ -4428,12 +5004,74 @@ impl NoteApp {
     }
 }
 
-fn segment_div(text: String, selected: bool, marked: bool, palette: Palette) -> impl IntoElement {
+/// ファイルのディスク上の状態（更新時刻・サイズ）。外部変更検知用。
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// トークン種別ごとの色（ダーク／ライト）。
+fn token_color(kind: sagami_syntax::TokenKind, dark: bool, palette: Palette) -> u32 {
+    use sagami_syntax::TokenKind as K;
+    if dark {
+        match kind {
+            K::Plain | K::Punctuation => palette.text,
+            K::Keyword | K::Preprocessor => 0xc586c0,
+            K::String | K::Code => 0xce9178,
+            K::Comment => 0x6a9955,
+            K::Number | K::Constant => 0xb5cea8,
+            K::Type => 0x4ec9b0,
+            K::Function | K::Macro => 0xdcdcaa,
+            K::Attribute | K::Key => 0x9cdcfe,
+            K::Variable => 0x9cdcfe,
+            K::Operator => 0xd4d4d4,
+            K::Heading => 0x569cd6,
+            K::Emphasis => 0xd7ba7d,
+            K::Link => 0x4cc2ff,
+        }
+    } else {
+        match kind {
+            K::Plain | K::Punctuation => palette.text,
+            K::Keyword | K::Preprocessor => 0xaf00db,
+            K::String | K::Code => 0xa31515,
+            K::Comment => 0x008000,
+            K::Number | K::Constant => 0x098658,
+            K::Type => 0x267f99,
+            K::Function | K::Macro => 0x795e26,
+            K::Attribute | K::Key => 0x001080,
+            K::Variable => 0x001080,
+            K::Operator => 0x383838,
+            K::Heading => 0x0451a5,
+            K::Emphasis => 0x9c6a00,
+            K::Link => 0x0067c0,
+        }
+    }
+}
+
+/// エディタの1セグメント（選択・IME変換中・ハイライト色で分割済み）を
+/// StyledText＋TextRunで描く。
+fn segment_div(
+    text: String,
+    selected: bool,
+    marked: bool,
+    color: u32,
+    palette: Palette,
+) -> impl IntoElement {
+    let run = TextRun {
+        len: text.len(),
+        font: editor_font(),
+        color: rgb(color).into(),
+        background_color: selected.then(|| rgb(palette.selection).into()),
+        underline: marked.then(|| UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(rgb(palette.text).into()),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
     div()
         .whitespace_nowrap()
-        .when(selected, |el| el.bg(rgb(palette.selection)))
-        .when(marked, |el| el.underline())
-        .child(text)
+        .child(StyledText::new(text).with_runs(vec![run]))
 }
 
 fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoElement {
@@ -4575,6 +5213,12 @@ impl Render for NoteApp {
             })
             .when(self.explorer.delete_confirm.is_some(), |el| {
                 el.child(explorer::render_delete_confirm(self, palette, cx))
+            })
+            .when(self.external_confirm.is_some(), |el| {
+                el.child(ui::render_external_confirm(self, palette, cx))
+            })
+            .when(self.palette_state.is_some(), |el| {
+                el.child(palette::render_palette(self, palette, light, cx))
             })
     }
 }

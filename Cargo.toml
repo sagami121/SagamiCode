@@ -6,6 +6,7 @@ members = [
     "crates/sagaminote-git",
     "crates/sagaminote-config",
     "crates/sagaminote-ui",
+    "crates/sagami-syntax",
 ]
 
 [workspace.package]

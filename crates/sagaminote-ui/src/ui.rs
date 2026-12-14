@@ -765,6 +765,14 @@ pub fn render_settings(
                 cx,
             ))
             .child(toggle(
+                "シンタックスハイライト",
+                "コードや設定ファイルのキーワード・文字列・コメント等を色分けする",
+                "edit",
+                app.config.syntax_highlight,
+                |this| this.config.syntax_highlight = !this.config.syntax_highlight,
+                cx,
+            ))
+            .child(toggle(
                 "折り返し",
                 "現在は横スクロールで表示します（折り返し表示は今後対応）",
                 "wrap_text",
@@ -2044,6 +2052,63 @@ pub fn render_diff_view(
                         ScrollTarget::Diff,
                         scrollbar::handle_geom(&app.diff_scroll),
                         palette,
+                        cx,
+                    )),
+            ),
+    )
+}
+
+/// 外部変更の確認ダイアログ（編集中タブのファイルが外部で変わったとき）。
+pub fn render_external_confirm(
+    app: &NoteApp,
+    palette: Palette,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let title = app
+        .external_confirm
+        .and_then(|index| app.tabs.get(index))
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+    overlay(palette, cx, |_| {}).child(
+        div()
+            .w(px(440.0))
+            .max_w(relative(0.92))
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(palette.surface))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_color(rgb(palette.text))
+                    .child("外部で変更されました"),
+            )
+            .child(div().text_sm().text_color(rgb(palette.muted)).child(format!(
+                "「{title}」が他のアプリや git pull などで変更されました。未保存の変更があります。どうしますか？"
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(dialog_button(
+                        "再読込する",
+                        true,
+                        palette,
+                        |this, _, cx| this.resolve_external_confirm(true, cx),
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        "自分の変更を保持",
+                        false,
+                        palette,
+                        |this, _, cx| this.resolve_external_confirm(false, cx),
                         cx,
                     )),
             ),
