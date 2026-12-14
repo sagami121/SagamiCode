@@ -241,10 +241,10 @@ pub fn render_recent(
     light: bool,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let left = 8.0;
+    let left = 40.0;
     let mut list = div()
         .absolute()
-        .top(px(70.0))
+        .top(px(34.0))
         .left(px(left))
         .w(px(520.0))
         .max_w(relative(0.92))
@@ -338,7 +338,7 @@ pub fn render_recent(
         .child(
             div()
                 .absolute()
-                .top(px(72.0))
+                .top(px(36.0))
                 .left_0()
                 .right_0()
                 .bottom_0()

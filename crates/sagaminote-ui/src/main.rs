@@ -211,13 +211,13 @@ pub(crate) fn editor_font() -> Font {
 #[derive(Clone, Copy)]
 struct Palette {
     bg: u32,
-    /// タブバー（タイトルバー一体）の背景
+    /// 下段タブバーの背景
     tab_bar: u32,
     /// 非アクティブタブの背景
     tab_inactive: u32,
     /// 編集領域（アクティブタブと同色でつながって見せる）
     editor: u32,
-    /// メニューバー背景
+    /// 上段（メニューバー＋タイトルバー）背景
     menu_bar: u32,
     /// ドロップダウンメニュー背景
     menu: u32,
@@ -3565,9 +3565,10 @@ impl EntityInputHandler for NoteApp {
 // ---------- 描画 ----------
 
 impl NoteApp {
-    /// タブバーとタイトルバーの一体化（Windows 11メモ帳風）。
-    /// アクティブタブは編集領域と同色で、空き領域ドラッグでウィンドウ移動。
-    fn render_tab_bar(
+    /// 上段：アプリマーク＋メニューバー＋タイトルバー一体。
+    /// 空き領域ドラッグでウィンドウ移動、ダブルクリックで最大化。
+    /// ドロップダウンは render_menu_overlay で最前面に描く。
+    fn render_title_menu_bar(
         &self,
         window: &Window,
         palette: Palette,
@@ -3596,7 +3597,7 @@ impl NoteApp {
             div()
                 .id(icon_name)
                 .w(px(46.0))
-                .h(px(40.0))
+                .h(px(36.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -3620,124 +3621,26 @@ impl NoteApp {
                 .child(icon(icon_name, light, icon_size))
         };
 
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap_1()
-            .pl_2()
-            .pt(px(6.0))
-            .min_w_0()
-            .overflow_hidden();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let selected = index == self.active;
-            tabs = tabs.child(
-                div()
-                    .id(gpui::SharedString::from(format!("tab-{index}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .h(px(34.0))
-                    .min_w(px(90.0))
-                    .max_w(px(220.0))
-                    .px_3()
-                    .rounded_t_lg()
-                    .text_sm()
-                    .text_color(rgb(if selected {
-                        palette.text
-                    } else {
-                        palette.muted
-                    }))
-                    .bg(rgb(if selected {
-                        palette.editor
-                    } else {
-                        palette.tab_inactive
-                    }))
-                    .cursor_pointer()
-                    .when(!selected, |el| el.hover(|s| s.bg(rgb(palette.hover))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.active = index;
-                            this.target = FocusTarget::Editor;
-                            this.history = None;
-                            this.open_menu = None;
-                            this.scm_stale = true;
-                            if this.show_scm {
-                                this.refresh_scm(cx);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
-                    .when(tab.dirty, |el| {
-                        el.child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(palette.muted)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(gpui::SharedString::from(format!("tab-close-{index}")))
-                            .p(px(2.0))
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.request_close_tab(index);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon("close", light, 12.0)),
-                    ),
-            );
-        }
-        tabs = tabs.child(
-            div()
-                .id("tab-new")
-                .mb(px(5.0))
-                .p_1()
-                .flex_shrink_0()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.new_tab();
-                        cx.notify();
-                    }),
-                )
-                .child(icon("add", light, 16.0)),
-        );
-
-        div()
-            .h(px(40.0))
+        let menus = [
+            (MenuKind::File, "ファイル"),
+            (MenuKind::Edit, "編集"),
+            (MenuKind::View, "表示"),
+        ];
+        let mut bar = div()
+            .h(px(36.0))
             .flex_shrink_0()
             .flex()
             .flex_row()
-            .bg(rgb(palette.tab_bar))
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .bg(rgb(palette.menu_bar))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, cx.listener(drag))
             .child(
-                // アプリマーク（アクセント色の角丸スクエア＋鉛筆）
-                // タブは上6px・高さ34px（中心は上から23px）なので、
-                // 28pxのマークは上9pxで縦中央がタブと揃う。
+                // アプリマーク（アクセント色の角丸スクエア＋鉛筆）。
+                // 上段36pxの縦中央に置く（items_centerで中央揃え）。
                 div()
-                    .ml(px(10.0))
-                    .mr(px(2.0))
-                    .mt(px(9.0))
                     .w(px(28.0))
                     .h(px(28.0))
                     .flex()
@@ -3755,65 +3658,7 @@ impl NoteApp {
                             17.0,
                         )),
                     ),
-            )
-            .child(tabs)
-            // 空き領域（ドラッグでウィンドウ移動、ダブルクリックで最大化）
-            .child(div().flex_1().min_w(px(24.0)))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .child(window_button(
-                        "remove",
-                        16.0,
-                        WindowControlArea::Min,
-                        false,
-                        cx,
-                    ))
-                    .child(window_button(
-                        if maximized {
-                            "filter_none"
-                        } else {
-                            "crop_square"
-                        },
-                        14.0,
-                        WindowControlArea::Max,
-                        false,
-                        cx,
-                    ))
-                    .child(window_button(
-                        "close",
-                        16.0,
-                        WindowControlArea::Close,
-                        true,
-                        cx,
-                    )),
-            )
-    }
-
-    /// メニューバー（ファイル／編集／表示）。ドロップダウンは
-    /// render_menu_overlay で最前面に描く。
-    fn render_menu_bar(
-        &self,
-        palette: Palette,
-        light: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let menus = [
-            (MenuKind::File, "ファイル"),
-            (MenuKind::Edit, "編集"),
-            (MenuKind::View, "表示"),
-        ];
-        let mut bar = div()
-            .h(px(32.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .bg(rgb(palette.menu_bar));
+            );
         for (kind, label) in menus {
             let open = self.open_menu == Some(kind);
             bar = bar.child(
@@ -3869,6 +3714,7 @@ impl NoteApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.set_md_mode(mode);
                             cx.notify();
                         }),
@@ -3922,6 +3768,7 @@ impl NoteApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.open_menu = None;
                         action(this, cx);
                         cx.notify();
@@ -4011,6 +3858,7 @@ impl NoteApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.open_menu = None;
                             this.show_settings = true;
                             cx.notify();
@@ -4018,11 +3866,161 @@ impl NoteApp {
                     )
                     .child(icon("settings", light, 16.0)),
             );
-        bar
+        bar.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .child(window_button(
+                    "remove",
+                    16.0,
+                    WindowControlArea::Min,
+                    false,
+                    cx,
+                ))
+                .child(window_button(
+                    if maximized {
+                        "filter_none"
+                    } else {
+                        "crop_square"
+                    },
+                    14.0,
+                    WindowControlArea::Max,
+                    false,
+                    cx,
+                ))
+                .child(window_button(
+                    "close",
+                    16.0,
+                    WindowControlArea::Close,
+                    true,
+                    cx,
+                )),
+        )
+    }
+
+    /// 下段：タブバー。アクティブタブは編集領域と同色でつながって見せる。
+    /// ここはタイトルバーではないので、ドラッグでウィンドウは動かない。
+    fn render_tab_bar(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap_1()
+            .pl_2()
+            .pt(px(4.0))
+            .min_w_0()
+            .overflow_hidden();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let selected = index == self.active;
+            tabs = tabs.child(
+                div()
+                    .id(gpui::SharedString::from(format!("tab-{index}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(32.0))
+                    .min_w(px(90.0))
+                    .max_w(px(220.0))
+                    .px_3()
+                    .rounded_t_lg()
+                    .text_sm()
+                    .text_color(rgb(if selected {
+                        palette.text
+                    } else {
+                        palette.muted
+                    }))
+                    .bg(rgb(if selected {
+                        palette.editor
+                    } else {
+                        palette.tab_inactive
+                    }))
+                    .cursor_pointer()
+                    .when(!selected, |el| el.hover(|s| s.bg(rgb(palette.hover))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.active = index;
+                            this.target = FocusTarget::Editor;
+                            this.history = None;
+                            this.open_menu = None;
+                            this.scm_stale = true;
+                            if this.show_scm {
+                                this.refresh_scm(cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                    .when(tab.dirty, |el| {
+                        el.child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(palette.muted)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("tab-close-{index}")))
+                            .p(px(2.0))
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close_tab(index);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon("close", light, 12.0)),
+                    ),
+            );
+        }
+        tabs = tabs.child(
+            div()
+                .id("tab-new")
+                .mb(px(4.0))
+                .p_1()
+                .flex_shrink_0()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.new_tab();
+                        cx.notify();
+                    }),
+                )
+                .child(icon("add", light, 16.0)),
+        );
+
+        div()
+            .h(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .bg(rgb(palette.tab_bar))
+            .child(tabs)
+            .child(div().flex_1().min_w_0())
     }
 
     /// ドロップダウンメニュー＋外側クリックで閉じるための受け皿（最前面）。
-    /// 受け皿はメニューバーより下だけを覆い、ホバー切替を邪魔しない。
+    /// 受け皿は上段（メニューバー）より下だけを覆い、ホバー切替を邪魔しない。
     fn render_menu_overlay(
         &self,
         palette: Palette,
@@ -4161,13 +4159,13 @@ impl NoteApp {
         };
         // メニューバーは全幅なので、項目位置の概算だけ
         let menu_x = match kind {
-            MenuKind::File => 8.0,
-            MenuKind::Edit => 92.0,
-            MenuKind::View => 148.0,
+            MenuKind::File => 40.0,
+            MenuKind::Edit => 124.0,
+            MenuKind::View => 180.0,
         };
         let mut menu = div()
             .absolute()
-            .top(px(70.0))
+            .top(px(34.0))
             .left(px(menu_x))
             .w(px(280.0))
             .p_1()
@@ -4230,7 +4228,7 @@ impl NoteApp {
             .child(
                 div()
                     .absolute()
-                    .top(px(72.0))
+                    .top(px(36.0))
                     .left_0()
                     .right_0()
                     .bottom_0()
@@ -5125,10 +5123,10 @@ impl Render for NoteApp {
                     this.end_scrollbar_drag(cx);
                 }),
             )
-            // タブバー＋タイトルバー一体（Windows 11メモ帳風）
-            .child(self.render_tab_bar(window, palette, light, cx))
-            // メニューバーは全幅（右側にパネル切替セグメント＋設定）
-            .child(self.render_menu_bar(palette, light, cx))
+            // 上段：アプリマーク＋メニューバー＋タイトルバー一体
+            .child(self.render_title_menu_bar(window, palette, light, cx))
+            // 下段：タブバー
+            .child(self.render_tab_bar(palette, light, cx))
             .child(
                 div()
                     .flex_1()
