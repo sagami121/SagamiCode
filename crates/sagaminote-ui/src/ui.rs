@@ -4,6 +4,7 @@
 use crate::anim;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::text_tooltip;
+use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{Confirm, FocusTarget, NoteApp, Palette, editor_font, icon, utf16_to_byte};
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, Window, div, prelude::*, px,
@@ -113,14 +114,17 @@ pub fn render_confirm(
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
     let message = match app.confirm {
-        Some(Confirm::CloseTab(index)) => format!(
-            "「{}」に未保存の変更があります。保存しますか？",
-            app.tabs
-                .get(index)
-                .map(|t| t.title.clone())
-                .unwrap_or_default()
+        Some(Confirm::CloseTab(index)) => tf(
+            "dialog.unsaved_close",
+            &[(
+                "title",
+                &app.tabs
+                    .get(index)
+                    .map(|tab| tab.display_title())
+                    .unwrap_or_default(),
+            )],
         ),
-        Some(Confirm::Quit) => "未保存の変更があります。すべて保存して終了しますか？".to_string(),
+        Some(Confirm::Quit) => t("dialog.unsaved_quit").to_string(),
         None => String::new(),
     };
     dialog_overlay(
@@ -140,7 +144,11 @@ pub fn render_confirm(
             .flex_col()
             .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_color(rgb(palette.text)).child("未保存の変更"))
+            .child(
+                div()
+                    .text_color(rgb(palette.text))
+                    .child(t("dialog.unsaved_title")),
+            )
             .child(
                 div()
                     .text_sm()
@@ -155,7 +163,7 @@ pub fn render_confirm(
                     .gap_2()
                     .child(dialog_button(
                         app,
-                        "保存する",
+                        t("dialog.save"),
                         true,
                         palette,
                         |this, window, cx| match this.confirm.take() {
@@ -166,7 +174,8 @@ pub fn render_confirm(
                                 } else {
                                     // 名前未設定は保存先を選んでもらう（タブは閉じない）
                                     this.active = index;
-                                    this.status = "保存先を選んでから閉じてください".to_string();
+                                    this.status =
+                                        t("dialog.choose_save_location_close").to_string();
                                 }
                             }
                             Some(Confirm::Quit) => {
@@ -185,9 +194,7 @@ pub fn render_confirm(
                                     this.cleanup_recovery();
                                     window.remove_window();
                                 } else {
-                                    this.status =
-                                        "名前未設定のタブがあります。保存先を選んでください"
-                                            .to_string();
+                                    this.status = t("dialog.untitled_choose_location").to_string();
                                 }
                             }
                             None => {}
@@ -196,7 +203,7 @@ pub fn render_confirm(
                     ))
                     .child(dialog_button(
                         app,
-                        "保存しない",
+                        t("dialog.dont_save"),
                         false,
                         palette,
                         |this, window, _cx| match this.confirm.take() {
@@ -213,7 +220,7 @@ pub fn render_confirm(
                     ))
                     .child(dialog_button(
                         app,
-                        "キャンセル",
+                        t("common.cancel"),
                         false,
                         palette,
                         |this, _, _| this.confirm = None,
@@ -249,13 +256,13 @@ pub fn render_recovery(
             .child(
                 div()
                     .text_color(rgb(palette.text))
-                    .child("未保存メモの復旧"),
+                    .child(t("dialog.recovery_title")),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(palette.muted))
-                    .child("前回、保存されていないメモが残っています。復旧しますか？"),
+                    .child(t("dialog.recovery_body")),
             )
             .child(
                 div()
@@ -265,7 +272,7 @@ pub fn render_recovery(
                     .gap_2()
                     .child(dialog_button(
                         app,
-                        "復旧する",
+                        t("dialog.recover"),
                         true,
                         palette,
                         |this, _, cx| this.restore_recovery(cx),
@@ -273,7 +280,7 @@ pub fn render_recovery(
                     ))
                     .child(dialog_button(
                         app,
-                        "破棄する",
+                        t("dialog.discard"),
                         false,
                         palette,
                         |this, _, _| {
@@ -324,7 +331,7 @@ pub fn render_recent(
                     div()
                         .text_sm()
                         .text_color(rgb(palette.muted))
-                        .child("最近開いたファイル"),
+                        .child(t("dialog.recent_opened")),
                 ),
         );
     if app.config.recent.is_empty() {
@@ -334,7 +341,7 @@ pub fn render_recent(
                 .py_1()
                 .text_sm()
                 .text_color(rgb(palette.muted))
-                .child("（まだありません）"),
+                .child(t("dialog.none_yet")),
         );
     }
     for path in app.config.recent.clone() {
@@ -449,12 +456,12 @@ pub fn render_history(
                     .truncate()
                     .text_sm()
                     .text_color(rgb(palette.muted))
-                    .child("ファイル履歴（クリックでプレビュー）"),
+                    .child(t("dialog.file_history_hint")),
             )
             .child(
                 div()
                     .id("history-close")
-                    .tooltip(text_tooltip("履歴パネルを閉じる", palette))
+                    .tooltip(text_tooltip(t("dialog.close_history_panel"), palette))
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -508,7 +515,7 @@ pub fn render_history(
                         .child(format!(
                             "{} {}",
                             &commit.hash[..commit.hash.len().min(7)],
-                            commit.date
+                            format_commit_date(&commit.date)
                         )),
                 ),
         );
@@ -592,7 +599,7 @@ pub fn render_preview(
                     )
                     .child(dialog_button(
                         app,
-                        "この版に戻す",
+                        t("dialog.restore_this_version"),
                         true,
                         palette,
                         |this, _, _| this.restore_preview(),
@@ -601,7 +608,7 @@ pub fn render_preview(
                     .child(
                         div()
                             .id("preview-close")
-                            .tooltip(text_tooltip("プレビューを閉じる", palette))
+                            .tooltip(text_tooltip(t("dialog.close_preview"), palette))
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
@@ -667,7 +674,11 @@ pub fn render_settings(
     light: bool,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let nav = [("tune", "一般"), ("sync", "git連動"), ("info", "情報")];
+    let nav = [
+        ("tune", t("settings.general")),
+        ("sync", t("settings.git")),
+        ("info", t("settings.about")),
+    ];
     let tab = app.settings_tab.min(2);
 
     let toggle = |label: &'static str,
@@ -755,7 +766,10 @@ pub fn render_settings(
                 cx: &mut Context<NoteApp>| {
         div()
             .id(label)
-            .tooltip(text_tooltip(format!("{label} に設定"), palette))
+            .tooltip(text_tooltip(
+                tf("settings.set_to", &[("label", label)]),
+                palette,
+            ))
             .flex_shrink_0()
             .px_3()
             .py_1()
@@ -839,96 +853,165 @@ pub fn render_settings(
             .flex()
             .flex_col()
             .gap_2()
+            .child(
+                card(
+                    t("settings.language"),
+                    t("settings.language_desc"),
+                    "language",
+                )
+                .child(chip(
+                    t("settings.language_system"),
+                    app.config.language == "system",
+                    |this| this.set_language("system"),
+                    cx,
+                ))
+                .child(chip(
+                    "日本語",
+                    app.config.language == "ja",
+                    |this| this.set_language("ja"),
+                    cx,
+                ))
+                .child(chip(
+                    "English",
+                    app.config.language == "en",
+                    |this| this.set_language("en"),
+                    cx,
+                ))
+                .child(chip(
+                    "简体中文",
+                    app.config.language == "zh-CN",
+                    |this| this.set_language("zh-CN"),
+                    cx,
+                ))
+                .child(chip(
+                    "한국어",
+                    app.config.language == "ko",
+                    |this| this.set_language("ko"),
+                    cx,
+                )),
+            )
             .child(toggle(
-                "ダークテーマ",
-                "オフでライトテーマ（Windows 11 Fluent風）",
+                t("common.dark_theme"),
+                t("settings.dark_theme_desc"),
                 "dark_mode",
                 app.config.dark,
                 |this| this.config.dark = !this.config.dark,
                 cx,
             ))
             .child(
-                card("フォントサイズ", "エディタの文字サイズ", "text_fields")
-                    .child(chip("12", font_size == 12.0, |this| {
-                        this.config.font_size = 12.0
-                    }, cx))
-                    .child(chip("14", font_size == 14.0, |this| {
-                        this.config.font_size = 14.0
-                    }, cx))
-                    .child(chip("16", font_size == 16.0, |this| {
-                        this.config.font_size = 16.0
-                    }, cx))
-                    .child(chip("18", font_size == 18.0, |this| {
-                        this.config.font_size = 18.0
-                    }, cx))
-                    .child(chip("20", font_size == 20.0, |this| {
-                        this.config.font_size = 20.0
-                    }, cx)),
+                card(
+                    t("settings.font_size"),
+                    t("settings.font_size_desc"),
+                    "text_fields",
+                )
+                .child(chip(
+                    "12",
+                    font_size == 12.0,
+                    |this| this.config.font_size = 12.0,
+                    cx,
+                ))
+                .child(chip(
+                    "14",
+                    font_size == 14.0,
+                    |this| this.config.font_size = 14.0,
+                    cx,
+                ))
+                .child(chip(
+                    "16",
+                    font_size == 16.0,
+                    |this| this.config.font_size = 16.0,
+                    cx,
+                ))
+                .child(chip(
+                    "18",
+                    font_size == 18.0,
+                    |this| this.config.font_size = 18.0,
+                    cx,
+                ))
+                .child(chip(
+                    "20",
+                    font_size == 20.0,
+                    |this| this.config.font_size = 20.0,
+                    cx,
+                )),
             )
             .child(toggle(
-                "行番号",
-                "左端に行番号を表示する",
+                t("common.line_numbers"),
+                t("settings.line_numbers_desc"),
                 "description",
                 app.config.show_line_numbers,
                 |this| this.config.show_line_numbers = !this.config.show_line_numbers,
                 cx,
             ))
             .child(toggle(
-                "シンタックスハイライト",
-                "コードや設定ファイルのキーワード・文字列・コメント等を色分けする",
+                t("common.syntax_highlight"),
+                t("settings.syntax_highlight_desc"),
                 "edit",
                 app.config.syntax_highlight,
                 |this| this.config.syntax_highlight = !this.config.syntax_highlight,
                 cx,
             ))
             .child(toggle(
-                "アニメーション",
-                "パネルやメニュー、ダイアログの開閉に滑らかな動きを付ける",
+                t("common.animations"),
+                t("settings.animations_desc"),
                 "visibility",
                 app.config.animations,
                 |this| this.config.animations = !this.config.animations,
                 cx,
             ))
             .child(toggle(
-                "折り返し",
-                "現在は横スクロールで表示します（折り返し表示は今後対応）",
+                t("common.word_wrap"),
+                t("settings.word_wrap_desc"),
                 "wrap_text",
                 app.config.word_wrap,
                 |this| this.config.word_wrap = !this.config.word_wrap,
                 cx,
             ))
             .child(toggle(
-                "前回のタブを復元",
-                "起動時に前回開いていたファイル・無題メモ・カーソル位置を復元する",
+                t("settings.restore_session"),
+                t("settings.restore_session_desc"),
                 "history",
                 app.config.restore_session,
                 |this| this.config.restore_session = !this.config.restore_session,
                 cx,
             ))
             .child(toggle(
-                "自動保存",
-                "ファイルがあるタブを定期的に保存する（gitコミットはしない）",
+                t("settings.autosave"),
+                t("settings.autosave_desc"),
                 "save",
                 app.config.autosave,
                 |this| this.config.autosave = !this.config.autosave,
                 cx,
             ))
             .child(
-                card("自動保存の間隔", "秒", "history")
-                    .child(chip("30秒", autosave_secs == 30, |this| {
-                        this.config.autosave_secs = 30
-                    }, cx))
-                    .child(chip("60秒", autosave_secs == 60, |this| {
-                        this.config.autosave_secs = 60
-                    }, cx))
-                    .child(chip("5分", autosave_secs == 300, |this| {
-                        this.config.autosave_secs = 300
-                    }, cx)),
+                card(
+                    t("settings.autosave_interval"),
+                    t("settings.seconds"),
+                    "history",
+                )
+                .child(chip(
+                    t("settings.seconds_30"),
+                    autosave_secs == 30,
+                    |this| this.config.autosave_secs = 30,
+                    cx,
+                ))
+                .child(chip(
+                    t("settings.seconds_60"),
+                    autosave_secs == 60,
+                    |this| this.config.autosave_secs = 60,
+                    cx,
+                ))
+                .child(chip(
+                    t("settings.minutes_5"),
+                    autosave_secs == 300,
+                    |this| this.config.autosave_secs = 300,
+                    cx,
+                )),
             )
             .child(
                 card(
-                    "保存時の文字コード",
-                    "新規ファイルと現在のタブに適用（開いたファイルは判定結果を保持）",
+                    t("settings.save_encoding"),
+                    t("settings.save_encoding_desc"),
                     "edit",
                 )
                 .child(chip(
@@ -955,8 +1038,8 @@ pub fn render_settings(
             .flex_col()
             .gap_2()
             .child(toggle(
-                "保存時に自動コミット",
-                "gitリポジトリ内のファイルを手動保存したとき、そのファイルだけコミットする",
+                t("settings.git_auto_commit"),
+                t("settings.git_auto_commit_desc"),
                 "check_circle",
                 app.config.git_auto_commit,
                 |this| this.config.git_auto_commit = !this.config.git_auto_commit,
@@ -977,7 +1060,7 @@ pub fn render_settings(
                         div()
                             .text_sm()
                             .text_color(rgb(palette.text))
-                            .child("git連動について"),
+                            .child(t("settings.git_about_title")),
                     )
                     .child(
                         div()
@@ -986,49 +1069,35 @@ pub fn render_settings(
                             .whitespace_normal()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child(
-                                "リポジトリ内のファイルでは、ステータスバーにブランチと変更状態、\
-                                 左端に前回コミットとの差分（緑=追加、黄=変更、赤=削除）を表示します。\
-                                 左端のブランチアイコン（または表示メニュー、Ctrl+Shift+G）で開く\
-                                 ソース管理パネルから、ステージ・コミット・同期（pull / push）・\
-                                 変更ファイルの差分確認・コミットグラフの閲覧ができます。\
-                                 「ファイル履歴」で過去版のプレビューと復元もできます。\
-                                 認証はgitのcredential helperに任せます。gitが入っていない環境では通常のメモ帳として動きます。",
-                            ),
+                            .child(t("settings.git_about_body")),
                     ),
             ),
-        _ => div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(palette.card))
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_color(rgb(palette.text))
-                            .child("SagamiNote 0.1.0"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child(
-                                "git連動のメモ帳。Rust + GPUI製。アイコンは Google Material Symbols（Apache-2.0）。",
-                            ),
-                    ),
-            ),
+        _ => div().flex().flex_col().gap_2().child(
+            div()
+                .flex_shrink_0()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(palette.card))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(rgb(palette.text))
+                        .child("SagamiNote 0.1.0"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(t("settings.about_body")),
+                ),
+        ),
     };
 
     dialog_overlay(
@@ -1061,17 +1130,17 @@ pub fn render_settings(
                             .px_2()
                             .py_2()
                             .text_color(rgb(palette.text))
-                            .child("設定"),
+                            .child(t("common.settings")),
                     )
                     .children(nav.into_iter().enumerate().map(|(i, (icon_name, label))| {
                         let selected = tab == i;
                         div()
                             .id(label)
                             .tooltip(text_tooltip(
-                                match label {
-                                    "一般" => "テーマ・フォント・保存などの設定",
-                                    "git連動" => "自動コミットなどの設定",
-                                    _ => "アプリ情報",
+                                match i {
+                                    0 => t("settings.general_tip"),
+                                    1 => t("settings.git_tip"),
+                                    _ => t("settings.about_tip"),
                                 },
                                 palette,
                             ))
@@ -1142,7 +1211,10 @@ pub fn render_settings(
                                             .child(
                                                 div()
                                                     .id("settings-close")
-                                                    .tooltip(text_tooltip("設定を閉じる", palette))
+                                                    .tooltip(text_tooltip(
+                                                        t("settings.close_tip"),
+                                                        palette,
+                                                    ))
                                                     .p_1()
                                                     .rounded_md()
                                                     .cursor_pointer()
@@ -1328,7 +1400,7 @@ fn change_row(
                     app,
                     format!("diff-{staged}-{rel_path}"),
                     "diff",
-                    "差分を表示",
+                    t("scm.show_diff"),
                     light,
                     palette,
                     busy,
@@ -1339,7 +1411,7 @@ fn change_row(
                     app,
                     format!("discard-{staged}-{rel_path}"),
                     "undo",
-                    "変更を破棄",
+                    t("scm.discard_change"),
                     light,
                     palette,
                     busy,
@@ -1351,9 +1423,9 @@ fn change_row(
                     format!("stage-{staged}-{rel_path}"),
                     if staged { "remove" } else { "add" },
                     if staged {
-                        "ステージを取り消す"
+                        t("scm.unstage_change")
                     } else {
-                        "変更をステージ"
+                        t("scm.stage_change")
                     },
                     light,
                     palette,
@@ -1440,14 +1512,14 @@ pub fn render_scm_panel(
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text))
-                        .child("ソース管理"),
+                        .child(t("common.source_control")),
                 )
                 .when(app.scm_loading, |el| {
                     el.child(
                         div()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child("更新中…"),
+                            .child(t("scm.updating")),
                     )
                 })
                 .when_some(app.git_busy, |el, label| {
@@ -1455,14 +1527,14 @@ pub fn render_scm_panel(
                         div()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child(format!("{label}実行中…")),
+                            .child(tf("msg.running", &[("label", label)])),
                     )
                 })
                 .child(scm_icon_button(
                     app,
                     "scm-refresh".to_string(),
                     "refresh",
-                    "最新の状態に更新",
+                    t("common.refresh"),
                     light,
                     palette,
                     busy,
@@ -1474,11 +1546,11 @@ pub fn render_scm_panel(
     let Some(scm) = &app.scm else {
         // リポジトリなし／無題タブ
         let message = if app.scm_loading {
-            "読み込み中…"
+            t("common.loading")
         } else if app.tab().path.is_none() {
-            "ファイルを開くと、そのファイルが属するリポジトリを表示します。"
+            t("scm.open_file_hint")
         } else {
-            "リポジトリがありません。このファイルはgitリポジトリの外にあります。"
+            t("scm.no_repository")
         };
         return panel.child(
             div()
@@ -1532,7 +1604,7 @@ pub fn render_scm_panel(
     } else {
         (message.clone(), String::new(), String::new())
     };
-    let placeholder = format!("メッセージ (Ctrl+Enter で \"{branch}\" にコミット)");
+    let placeholder = tf("scm.commit_placeholder", &[("branch", &branch)]);
     let commit_input = div()
         .id("commit-input")
         .relative()
@@ -1605,10 +1677,7 @@ pub fn render_scm_panel(
         .child(
             div()
                 .id("commit-button")
-                .tooltip(text_tooltip(
-                    "ステージ済みの変更をコミット (Ctrl+Enter)",
-                    palette,
-                ))
+                .tooltip(text_tooltip(t("scm.commit_staged_tip"), palette))
                 .flex_1()
                 .h(px(30.0))
                 .flex()
@@ -1642,12 +1711,16 @@ pub fn render_scm_panel(
                     }),
                 )
                 .child(icon("check", false, 16.0))
-                .child(if busy { "実行中…" } else { "コミット" }),
+                .child(if busy {
+                    t("scm.running")
+                } else {
+                    t("common.commit")
+                }),
         )
         .child(
             div()
                 .id("commit-menu-button")
-                .tooltip(text_tooltip("コミットしてプッシュ／同期", palette))
+                .tooltip(text_tooltip(t("scm.commit_push_sync_tip"), palette))
                 .w(px(28.0))
                 .h(px(30.0))
                 .flex()
@@ -1747,8 +1820,8 @@ pub fn render_scm_panel(
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .child(menu_item("コミットしてプッシュ", 1, cx))
-                .child(menu_item("コミットして同期", 2, cx)),
+                .child(menu_item(t("scm.commit_and_push"), 1, cx))
+                .child(menu_item(t("scm.commit_and_sync"), 2, cx)),
             "commit-menu-anim",
             app.animations_enabled(),
             -6.0,
@@ -1761,7 +1834,7 @@ pub fn render_scm_panel(
     let mut scroll = div().flex().flex_col().pb_2();
     if !staged.is_empty() {
         scroll = scroll.child(scm_section_header(
-            "ステージされている変更",
+            t("scm.staged_changes"),
             staged.len(),
             palette,
         ));
@@ -1771,7 +1844,11 @@ pub fn render_scm_panel(
             ));
         }
     }
-    scroll = scroll.child(scm_section_header("変更", unstaged.len(), palette));
+    scroll = scroll.child(scm_section_header(
+        t("scm.changes"),
+        unstaged.len(),
+        palette,
+    ));
     if unstaged.is_empty() && scm.status.changes.is_empty() {
         scroll = scroll.child(
             div()
@@ -1780,7 +1857,7 @@ pub fn render_scm_panel(
                 .py_1()
                 .text_sm()
                 .text_color(rgb(palette.muted))
-                .child("変更はありません"),
+                .child(t("scm.no_changes")),
         );
     }
     for (rel_path, status) in unstaged {
@@ -1807,7 +1884,7 @@ pub fn render_scm_panel(
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text))
-                    .child("履歴グラフ"),
+                    .child(t("scm.history_graph")),
             )
             .child(
                 div()
@@ -1842,7 +1919,7 @@ pub fn render_scm_panel(
                 app,
                 "graph-sync".to_string(),
                 "sync",
-                "同期（pull してから push）",
+                t("scm.sync_tip"),
                 light,
                 palette,
                 busy,
@@ -1853,7 +1930,7 @@ pub fn render_scm_panel(
                 app,
                 "graph-pull".to_string(),
                 "south",
-                "プル（リモートの変更を取り込む）",
+                t("scm.pull_tip"),
                 light,
                 palette,
                 busy,
@@ -1864,7 +1941,7 @@ pub fn render_scm_panel(
                 app,
                 "graph-push".to_string(),
                 "north",
-                "プッシュ（コミットをリモートへ送る）",
+                t("scm.push_tip"),
                 light,
                 palette,
                 busy,
@@ -1875,7 +1952,7 @@ pub fn render_scm_panel(
                 app,
                 "graph-refresh".to_string(),
                 "refresh",
-                "最新の状態に更新",
+                t("common.refresh"),
                 light,
                 palette,
                 busy,
@@ -1891,7 +1968,10 @@ pub fn render_scm_panel(
                 .py_1()
                 .text_xs()
                 .text_color(rgb(palette.muted))
-                .child(format!("履歴を取得できませんでした: {error}")),
+                .child(tf(
+                    "msg.history_failed",
+                    &[("error", &localize_git_message(&error))],
+                )),
         );
     }
     for (index, entry) in scm.log.iter().enumerate() {
@@ -2034,16 +2114,13 @@ pub fn render_scm_panel(
                             .child(format!(
                                 "{}  {}",
                                 &entry.hash[..entry.hash.len().min(7)],
-                                entry.date
+                                format_commit_date(&entry.date)
                             )),
                     )
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!("graph-preview-{index}")))
-                            .tooltip(text_tooltip(
-                                "現在のファイルをこのコミットの内容でプレビュー",
-                                palette,
-                            ))
+                            .tooltip(text_tooltip(t("scm.preview_commit_tip"), palette))
                             .truncate()
                             .px_2()
                             .py_1()
@@ -2062,7 +2139,7 @@ pub fn render_scm_panel(
                                     cx.notify();
                                 }),
                             )
-                            .child("現在のファイルをこの版でプレビュー"),
+                            .child(t("scm.preview_version")),
                     ),
             );
         }
@@ -2153,14 +2230,16 @@ pub fn render_discard_confirm(
             .flex_col()
             .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_color(rgb(palette.text)).child("変更の破棄"))
+            .child(
+                div()
+                    .text_color(rgb(palette.text))
+                    .child(t("msg.discard_changes")),
+            )
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(palette.muted))
-                    .child(format!(
-                        "「{rel_path}」の変更を破棄しますか？この操作は元に戻せません。"
-                    )),
+                    .child(tf("dialog.discard_confirm", &[("path", &rel_path)])),
             )
             .child(
                 div()
@@ -2169,14 +2248,14 @@ pub fn render_discard_confirm(
                     .justify_end()
                     .gap_2()
                     .child(button(
-                        "破棄する",
+                        t("dialog.discard"),
                         true,
                         |this, cx, rel| this.git_discard(rel, cx),
                         discard_rel,
                         cx,
                     ))
                     .child(button(
-                        "キャンセル",
+                        t("common.cancel"),
                         false,
                         |this, _, _| this.discard_confirm = None,
                         rel_path,
@@ -2243,7 +2322,13 @@ pub fn render_diff_view(
                 .py_1()
                 .text_xs()
                 .text_color(rgb(palette.muted))
-                .child(format!("…以降 {total} 行中 {MAX_LINES} 行まで表示")),
+                .child(tf(
+                    "dialog.diff_truncated",
+                    &[
+                        ("total", &total.to_string()),
+                        ("shown", &MAX_LINES.to_string()),
+                    ],
+                )),
         );
     }
     dialog_overlay(
@@ -2283,7 +2368,7 @@ pub fn render_diff_view(
                     .child(
                         div()
                             .id("diff-close")
-                            .tooltip(text_tooltip("差分表示を閉じる", palette))
+                            .tooltip(text_tooltip(t("dialog.close_diff"), palette))
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
@@ -2342,9 +2427,12 @@ pub fn render_external_confirm(
     let title = app
         .external_confirm
         .and_then(|index| app.tabs.get(index))
-        .map(|t| t.title.clone())
+        .map(|tab| tab.display_title())
         .unwrap_or_default();
-    dialog_overlay("external-confirm", app.animations_enabled(), overlay_backdrop(palette, cx, |_| {}),
+    dialog_overlay(
+        "external-confirm",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |_| {}),
         div()
             .w(px(440.0))
             .max_w(relative(0.92))
@@ -2361,11 +2449,14 @@ pub fn render_external_confirm(
             .child(
                 div()
                     .text_color(rgb(palette.text))
-                    .child("外部で変更されました"),
+                    .child(t("dialog.external_changed_title")),
             )
-            .child(div().text_sm().text_color(rgb(palette.muted)).child(format!(
-                "「{title}」が他のアプリや git pull などで変更されました。未保存の変更があります。どうしますか？"
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(tf("dialog.external_changed_body", &[("title", &title)])),
+            )
             .child(
                 div()
                     .flex()
@@ -2374,7 +2465,7 @@ pub fn render_external_confirm(
                     .gap_2()
                     .child(dialog_button(
                         app,
-                        "再読込する",
+                        t("dialog.reload"),
                         true,
                         palette,
                         |this, _, cx| this.resolve_external_confirm(true, cx),
@@ -2382,7 +2473,7 @@ pub fn render_external_confirm(
                     ))
                     .child(dialog_button(
                         app,
-                        "自分の変更を保持",
+                        t("dialog.keep_mine"),
                         false,
                         palette,
                         |this, _, cx| this.resolve_external_confirm(false, cx),

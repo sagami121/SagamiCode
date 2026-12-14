@@ -88,7 +88,32 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     };
     let newline = detect_newline(&text);
     Decoded {
-        text: normalize_newlines(&text),
+        text: normalize_newlines_owned(text),
+        encoding,
+        newline,
+    }
+}
+
+/// 所有権を受け取るデコード（ファイル読み込み用）。
+/// UTF-8 として妥当なら読み込んだバイト列をそのまま文字列として再利用し、
+/// コピーを作らない。判定・正規化の規則は [`decode`] と同じ。
+pub fn decode_owned(bytes: Vec<u8>) -> Decoded {
+    let (text, encoding) = if bytes.starts_with(&UTF8_BOM) {
+        let rest = &bytes[UTF8_BOM.len()..];
+        (String::from_utf8_lossy(rest).into_owned(), Encoding::Utf8)
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => (text, Encoding::Utf8),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
+                (cow.into_owned(), Encoding::ShiftJis)
+            }
+        }
+    };
+    let newline = detect_newline(&text);
+    Decoded {
+        text: normalize_newlines_owned(text),
         encoding,
         newline,
     }
@@ -116,23 +141,13 @@ pub fn encode(text: &str, encoding: Encoding, newline: Newline) -> Vec<u8> {
 
 /// CRLF が改行全体の過半数なら `CrLf`、それ以外は `Lf`。
 fn detect_newline(text: &str) -> Newline {
+    // 大きなファイルでも速いよう、バイト単位の数え上げで判定する。
     let bytes = text.as_bytes();
-    let mut crlf = 0usize;
-    let mut other = 0usize; // 単独 LF と単独 CR
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
-                crlf += 1;
-                i += 2;
-            }
-            b'\r' | b'\n' => {
-                other += 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
+    let crlf = text.matches("\r\n").count();
+    let lf_total = bytes.iter().filter(|&&byte| byte == b'\n').count();
+    let cr_total = bytes.iter().filter(|&&byte| byte == b'\r').count();
+    // 単独 LF + 単独 CR
+    let other = (lf_total - crlf) + (cr_total - crlf);
     if crlf * 2 > crlf + other {
         Newline::CrLf
     } else {
@@ -143,6 +158,14 @@ fn detect_newline(text: &str) -> Newline {
 fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_owned();
+    }
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 改行正規化が不要なら所有文字列をそのまま返す（コピーを作らない）。
+fn normalize_newlines_owned(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -218,6 +241,19 @@ mod tests {
         assert_eq!(decode(b"a\rb\r").newline, Newline::Lf);
         // 単独 CR も \n に正規化される
         assert_eq!(decode(b"a\rb").text, "a\nb");
+    }
+
+    #[test]
+    fn decode_owned_matches_decode() {
+        for bytes in [
+            "こんにちは\n世界\n".as_bytes().to_vec(),
+            b"a\r\nb\r\n".to_vec(),
+            [UTF8_BOM.as_slice(), b"abc\r\ndef"].concat(),
+            vec![0x82, 0xB1, 0x82, 0xF1, 0x0D, 0x0A], // Shift_JIS
+            Vec::new(),
+        ] {
+            assert_eq!(decode_owned(bytes.clone()), decode(&bytes));
+        }
     }
 
     #[test]

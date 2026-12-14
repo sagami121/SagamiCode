@@ -4,6 +4,7 @@
 //! 実行そのものは main.rs 側（NoteApp::execute_palette_command）で行う。
 
 use crate::anim;
+use crate::translations::{lookup_in, t};
 use crate::{FocusTarget, MenuAction, NoteApp, Palette, icon_colored};
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, div, prelude::*, px, relative, rgb,
@@ -29,22 +30,30 @@ pub enum CommandAction {
 
 pub struct CommandDef {
     pub id: &'static str,
-    pub title: &'static str,
+    /// 翻訳キー（表示時に現在の言語で引く）
+    pub title_key: &'static str,
     pub hint: &'static str,
     pub action: CommandAction,
 }
 
 const fn cmd(
     id: &'static str,
-    title: &'static str,
+    title_key: &'static str,
     hint: &'static str,
     action: CommandAction,
 ) -> CommandDef {
     CommandDef {
         id,
-        title,
+        title_key,
         hint,
         action,
+    }
+}
+
+impl CommandDef {
+    /// 現在の言語での表示名。
+    pub fn title(&self) -> &'static str {
+        t(self.title_key)
     }
 }
 
@@ -52,253 +61,288 @@ const fn cmd(
 pub const COMMANDS: &[CommandDef] = &[
     cmd(
         "new-tab",
-        "新規タブ",
+        "common.new_tab",
         "Ctrl+N",
         CommandAction::Menu(MenuAction::NewTab),
     ),
     cmd(
         "open",
-        "ファイルを開く",
+        "common.open_file",
         "Ctrl+O",
         CommandAction::Menu(MenuAction::Open),
     ),
     cmd(
         "save",
-        "保存",
+        "common.save",
         "Ctrl+S",
         CommandAction::Menu(MenuAction::Save),
     ),
     cmd(
         "save-as",
-        "名前を付けて保存",
+        "common.save_as",
         "Ctrl+Shift+S",
         CommandAction::Menu(MenuAction::SaveAs),
     ),
     cmd(
         "recent",
-        "最近使ったファイル",
+        "common.recent_files",
         "",
         CommandAction::Menu(MenuAction::Recent),
     ),
     cmd(
         "close-tab",
-        "タブを閉じる",
+        "cmd.close_tab",
         "Ctrl+W",
         CommandAction::CloseTab,
     ),
-    cmd("next-tab", "次のタブ", "Ctrl+Tab", CommandAction::NextTab),
+    cmd(
+        "next-tab",
+        "cmd.next_tab",
+        "Ctrl+Tab",
+        CommandAction::NextTab,
+    ),
     cmd(
         "reload-file",
-        "ファイルを再読込",
+        "cmd.reload_file",
         "",
         CommandAction::ReloadFile,
     ),
-    cmd("quit", "終了", "", CommandAction::Menu(MenuAction::Quit)),
+    cmd(
+        "quit",
+        "common.quit",
+        "",
+        CommandAction::Menu(MenuAction::Quit),
+    ),
     cmd(
         "undo",
-        "元に戻す",
+        "common.undo",
         "Ctrl+Z",
         CommandAction::Menu(MenuAction::Undo),
     ),
     cmd(
         "redo",
-        "やり直し",
+        "common.redo",
         "Ctrl+Y",
         CommandAction::Menu(MenuAction::Redo),
     ),
     cmd(
         "cut",
-        "切り取り",
+        "common.cut",
         "Ctrl+X",
         CommandAction::Menu(MenuAction::Cut),
     ),
     cmd(
         "copy",
-        "コピー",
+        "common.copy",
         "Ctrl+C",
         CommandAction::Menu(MenuAction::Copy),
     ),
     cmd(
         "paste",
-        "貼り付け",
+        "common.paste",
         "Ctrl+V",
         CommandAction::Menu(MenuAction::Paste),
     ),
     cmd(
         "delete",
-        "削除",
+        "common.delete",
         "Delete",
         CommandAction::Menu(MenuAction::Delete),
     ),
     cmd(
         "select-all",
-        "すべて選択",
+        "common.select_all",
         "Ctrl+A",
         CommandAction::Menu(MenuAction::SelectAll),
     ),
     cmd(
         "find",
-        "検索",
+        "common.find",
         "Ctrl+F",
         CommandAction::Menu(MenuAction::Find),
     ),
     cmd(
         "replace",
-        "置換",
+        "common.replace",
         "Ctrl+H",
         CommandAction::Menu(MenuAction::Replace),
     ),
     cmd(
         "duplicate-lines",
-        "行を複製",
+        "edit.duplicate_lines",
         "Ctrl+Shift+D",
         CommandAction::Menu(MenuAction::DuplicateLines),
     ),
     cmd(
         "move-line-up",
-        "行を上へ移動",
+        "edit.move_line_up",
         "Alt+↑",
         CommandAction::Menu(MenuAction::MoveLineUp),
     ),
     cmd(
         "move-line-down",
-        "行を下へ移動",
+        "edit.move_line_down",
         "Alt+↓",
         CommandAction::Menu(MenuAction::MoveLineDown),
     ),
     cmd(
         "toggle-comment",
-        "コメントの切り替え",
+        "edit.toggle_comment",
         "Ctrl+/",
         CommandAction::Menu(MenuAction::ToggleComment),
     ),
     cmd(
         "delete-lines",
-        "行を削除",
+        "edit.delete_lines",
         "Ctrl+Shift+K",
         CommandAction::Menu(MenuAction::DeleteLines),
     ),
     cmd(
         "insert-line-below",
-        "下に行を挿入",
+        "edit.insert_line_below",
         "Ctrl+Enter",
         CommandAction::Menu(MenuAction::InsertLineBelow),
     ),
     cmd(
         "insert-line-above",
-        "上に行を挿入",
+        "edit.insert_line_above",
         "Ctrl+Shift+Enter",
         CommandAction::Menu(MenuAction::InsertLineAbove),
     ),
     cmd(
         "toggle-line-numbers",
-        "行番号の表示切り替え",
+        "cmd.toggle_line_numbers",
         "",
         CommandAction::Menu(MenuAction::ToggleLineNumbers),
     ),
     cmd(
         "toggle-word-wrap",
-        "折り返しの切り替え",
+        "cmd.toggle_word_wrap",
         "",
         CommandAction::Menu(MenuAction::ToggleWordWrap),
     ),
     cmd(
         "toggle-highlight",
-        "シンタックスハイライトの切り替え",
+        "cmd.toggle_highlight",
         "",
         CommandAction::ToggleHighlight,
     ),
     cmd(
         "toggle-animations",
-        "アニメーションのオン／オフ",
+        "cmd.toggle_animations",
         "",
         CommandAction::ToggleAnimations,
     ),
     cmd(
         "zoom-in",
-        "拡大",
+        "view.zoom_in",
         "Ctrl++",
         CommandAction::Menu(MenuAction::ZoomIn),
     ),
     cmd(
         "zoom-out",
-        "縮小",
+        "view.zoom_out",
         "Ctrl+-",
         CommandAction::Menu(MenuAction::ZoomOut),
     ),
     cmd(
         "zoom-reset",
-        "ズームをリセット",
+        "cmd.zoom_reset",
         "Ctrl+0",
         CommandAction::Menu(MenuAction::ZoomReset),
     ),
     cmd(
         "toggle-dark",
-        "ダーク／ライトテーマ切り替え",
+        "cmd.toggle_dark",
         "",
         CommandAction::Menu(MenuAction::ToggleDark),
     ),
     cmd(
         "toggle-explorer",
-        "ファイルエクスプローラー",
+        "cmd.file_explorer",
         "Ctrl+Shift+E",
         CommandAction::Menu(MenuAction::ToggleExplorer),
     ),
     cmd(
         "toggle-scm",
-        "ソース管理",
+        "common.source_control",
         "Ctrl+Shift+G",
         CommandAction::Menu(MenuAction::ToggleSourceControl),
     ),
     cmd(
         "toggle-history",
-        "ファイル履歴",
+        "common.file_history",
         "",
         CommandAction::ToggleHistory,
     ),
     cmd(
         "md-edit",
-        "Markdown: 編集",
+        "view.markdown_edit",
         "",
         CommandAction::Menu(MenuAction::MdEdit),
     ),
     cmd(
         "md-split",
-        "Markdown: 分割表示",
+        "view.markdown_split",
         "Ctrl+Shift+V",
         CommandAction::Menu(MenuAction::MdSplit),
     ),
     cmd(
         "md-preview",
-        "Markdown: プレビュー",
+        "view.markdown_preview",
         "",
         CommandAction::Menu(MenuAction::MdPreview),
     ),
-    cmd("git-pull", "Git: プル", "", CommandAction::GitPull),
-    cmd("git-push", "Git: プッシュ", "", CommandAction::GitPush),
-    cmd(
-        "git-sync",
-        "Git: 同期（プル＋プッシュ）",
-        "",
-        CommandAction::GitSync,
-    ),
+    cmd("git-pull", "cmd.git_pull", "", CommandAction::GitPull),
+    cmd("git-push", "cmd.git_push", "", CommandAction::GitPush),
+    cmd("git-sync", "cmd.git_sync", "", CommandAction::GitSync),
     cmd(
         "settings",
-        "設定",
+        "common.settings",
         "",
         CommandAction::Menu(MenuAction::Settings),
     ),
     cmd(
         "command-palette",
-        "コマンドパレット",
+        "common.command_palette",
         "Ctrl+Shift+P",
         CommandAction::OpenCommandPalette,
     ),
     cmd(
         "file-palette",
-        "ファイル検索",
+        "common.file_search",
         "Ctrl+P",
         CommandAction::OpenFilePalette,
+    ),
+    cmd(
+        "language-system",
+        "cmd.language_system",
+        "",
+        CommandAction::Menu(MenuAction::SetLanguage("system")),
+    ),
+    cmd(
+        "language-ja",
+        "cmd.language_ja",
+        "",
+        CommandAction::Menu(MenuAction::SetLanguage("ja")),
+    ),
+    cmd(
+        "language-en",
+        "cmd.language_en",
+        "",
+        CommandAction::Menu(MenuAction::SetLanguage("en")),
+    ),
+    cmd(
+        "language-zh-cn",
+        "cmd.language_zh",
+        "",
+        CommandAction::Menu(MenuAction::SetLanguage("zh-CN")),
+    ),
+    cmd(
+        "language-ko",
+        "cmd.language_ko",
+        "",
+        CommandAction::Menu(MenuAction::SetLanguage("ko")),
     ),
 ];
 
@@ -409,9 +453,12 @@ pub fn ranked_commands(query: &str, recent: &[String]) -> Vec<&'static CommandDe
         .iter()
         .enumerate()
         .filter_map(|(i, def)| {
-            // タイトルとIDの両方で検索できるようにする
-            let score = fuzzy_score(query, def.title)
-                .into_iter()
+            // 全言語のタイトルとIDのどれでも検索できるようにする
+            // （表示言語が英語でも「保存」で引ける等）
+            let score = sagaminote_i18n::Language::ALL
+                .iter()
+                .filter_map(|language| lookup_in(*language, def.title_key))
+                .filter_map(|title| fuzzy_score(query, title))
                 .chain(fuzzy_score(query, def.id))
                 .max()?;
             Some((score, i, def))
@@ -521,11 +568,11 @@ pub fn render_palette(
     let mut list = div().flex().flex_col().py_1();
     if total == 0 {
         let message = if state.files_loading {
-            "ファイルを走査中…"
+            t("palette.scanning_files")
         } else if is_command {
-            "一致するコマンドがありません"
+            t("palette.no_commands")
         } else {
-            "一致するファイルがありません"
+            t("palette.no_files")
         };
         list = list.child(
             div()
@@ -539,7 +586,7 @@ pub fn render_palette(
     for row in start..(start + MAX_ROWS).min(total) {
         let (title, hint) = if is_command {
             (
-                commands[row].title.to_string(),
+                commands[row].title().to_string(),
                 commands[row].hint.to_string(),
             )
         } else {
@@ -657,9 +704,9 @@ pub fn render_palette(
                                     .when(state.query.is_empty(), |el| {
                                         el.child(div().text_color(rgb(palette.muted)).child(
                                             if is_command {
-                                                "コマンドを入力"
+                                                t("palette.type_command")
                                             } else {
-                                                "ファイル名を入力"
+                                                t("palette.type_file_name")
                                             },
                                         ))
                                     })

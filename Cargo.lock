@@ -4623,6 +4623,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagaminote-i18n"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "sagaminote-md"
 version = "0.1.0"
 
@@ -4639,6 +4646,7 @@ dependencies = [
  "sagaminote-config",
  "sagaminote-core",
  "sagaminote-git",
+ "sagaminote-i18n",
  "sagaminote-md",
  "sagaminote-syntax",
  "windows 0.59.0",

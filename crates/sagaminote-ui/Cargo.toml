@@ -22,6 +22,7 @@ sagaminote-md = { path = "../sagaminote-md" }
 sagaminote-git = { path = "../sagaminote-git" }
 sagaminote-config = { path = "../sagaminote-config" }
 sagaminote-syntax = { path = "../sagaminote-syntax" }
+sagaminote-i18n = { path = "../sagaminote-i18n" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

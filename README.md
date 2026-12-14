@@ -1,6 +1,6 @@
 # SagamiNote（仮名）
 
-git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメモ帳風（タブバーとタイトルバーが一体、ファイル／編集／表示のメニューバー）で、git操作はVSCode風のソース管理パネル（左サイドバー）から行う。ダーク／ライト両対応。
+git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメモ帳風（タブバーとタイトルバーが一体、ファイル／編集／表示のメニューバー）で、git操作はVSCode風のソース管理パネル（左サイドバー）から行う。ダーク／ライト両対応。UIは日本語／英語／中国語（簡体字）／韓国語の4言語対応で、既定はシステム言語に自動で従う（設定画面・コマンドパレットで即時切替可）。
 
 ## 画面構成
 
@@ -28,7 +28,8 @@ git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメ
 - **コマンドパレット**（Ctrl+Shift+P）：全機能をあいまい検索して実行（最近使ったコマンドを上位表示）。**ファイル検索**（Ctrl+P）：エクスプローラーのルート配下を再帰走査（.gitignore対象は除外）してファイル名であいまい検索、Enterで開く
 - **アニメーション**（設定でON/OFF、既定ON）：パネルの開閉スライド、メニュー・ダイアログ・コマンドパレットのフェード、セグメント選択インジケーターとトグルつまみの移動、ボタンのホバーフェードなど、Windows 11 / Fluent風の滑らかな動き
 - **行操作**：行複製（Ctrl+Shift+D）、行移動（Alt+↑/↓）、コメント切り替え（Ctrl+/、拡張子で記号判定）、行削除（Ctrl+Shift+K）、下／上に行を挿入（Ctrl+Enter / Ctrl+Shift+Enter）。すべてUndo 1回で戻る
-- 設定：フォントサイズ、行番号、折り返し、ダーク/ライト、アニメーション、前回のタブを復元、自動保存、git自動コミット、ソース管理パネルの表示状態（次回起動時に復元）
+- 設定：言語（システムに従う／日本語／English／简体中文／한국어、即時切替）、フォントサイズ、行番号、折り返し、ダーク/ライト、アニメーション、前回のタブを復元、自動保存、git自動コミット、ソース管理パネルの表示状態（次回起動時に復元）
+- **多言語対応**：メニュー・設定・パネル・ダイアログ・ツールチップ・ステータスメッセージ・コマンドパレット等を4言語化。コマンドパレットは表示言語以外の言語名でも検索できる（英語表示でも「保存」で引ける）。無題タブ名・行/列・文字数・コミット日時も言語に合わせて表示。翻訳の仕組みは汎用クレート `sagaminote-i18n`（システム言語検出：Windowsは `GetUserDefaultLocaleName`、非Windowsは `LC_ALL` / `LC_MESSAGES` / `LANG`。繁体字ロケールは簡体字に寄せる）で、SagamiNote固有の文字列テーブルはUI側（`translations.rs`）に置く。エディタフォントのフォールバックに Microsoft YaHei / Malgun Gothic 等を追加し、中国語・韓国語も表示できる
 
 ## git連動（ソース管理パネル）
 
@@ -80,7 +81,7 @@ gitコマンドを呼び出す方式（libgit2は使わない）。開いたフ�
 
 ```sh
 cargo run -p sagaminote-ui   # バイナリ名は sagami-note
-cargo test -p sagaminote-core -p sagaminote-md -p sagaminote-git -p sagaminote-syntax
+cargo test -p sagaminote-core -p sagaminote-md -p sagaminote-git -p sagaminote-syntax -p sagaminote-i18n
 ```
 
 Cargoワークスペース構成：
@@ -90,10 +91,11 @@ Cargoワークスペース構成：
 - `crates/sagaminote-git` — git連携（gitコマンド呼び出し）
 - `crates/sagaminote-config` — 設定・履歴の永続化
 - `crates/sagaminote-syntax` — シンタックスハイライトのトークナイザ（汎用、他プロジェクトでも利用可）
+- `crates/sagaminote-i18n` — 多言語対応の汎用機構（言語検出・翻訳テーブル引き・パラメータ埋め込み、他プロジェクトでも利用可）
 - `crates/sagaminote-ui` — GPUIアプリ本体（バイナリ `sagami-note`、アイコンアセット含む）
 
-gpui依存はuiクレートだけに閉じてあり、core/md/git/config/syntaxはgpuiなしで単体テストが回る。
+gpui依存はuiクレートだけに閉じてあり、core/md/git/config/syntax/i18nはgpuiなしで単体テストが回る。
 
 ## ライセンス
 
-MIT。アイコンは Google Material Symbols（Apache-2.0）と自作の線画アイコン（branch / check / chevron_down / refresh / undo / diff）。
+MIT。アイコンは Google Material Symbols（Apache-2.0）と自作の線画アイコン（branch / check / chevron_down / refresh / undo / diff / language）。

@@ -1,11 +1,23 @@
-//! 編集コア: 行ベースのテキストバッファ、カーソル / 選択、Undo / Redo、検索・置換。
+//! 編集コア: rope バッファ、カーソル / 選択、Undo / Redo、検索・置換。
 //!
 //! - `Pos.col` はバイト位置ではなく文字インデックス。
 //! - バッファ内部の改行は常に `\n` に正規化される（行文字列に改行は含まない）。
-//! - Undo / Redo は `(text, cursor, anchor)` のスナップショット方式（上限 200 件）。
-//!   連続入力の結合は行わない。
+//! - 本文は「行境界で区切った複数行チャンク（目安 2KB）」をノードとする
+//!   rope（暗黙 treap）で保持する。各ノードは部分木の集計
+//!   （改行数・バイト数・文字数・UTF-16 長・最大行長）を持ち、
+//!   行アクセス・編集・各種オフセット変換は O(log n + チャンク内走査)。
+//!   チャンク境界が行境界なので `line(i)` はチャンク内スライスで返せる。
+//!   外部クレート（ropey 等）は使わない: 行境界チャンクと集計
+//!   （UTF-16・最大行長）を自前 API に合わせるためと、依存を増やさないため。
+//! - Undo / Redo は全文スナップショットではなく逆編集レコード方式
+//!   （範囲＋削除テキスト＋挿入テキスト＋前後のカーソル / 選択）。
+//!   上限は 200 件・合計 32MB。1 文字入力の履歴は数十バイトで済む。
 
-/// バッファ内の位置。`col` は文字インデックス（0 始まり）。
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::Arc;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Pos {
     pub line: usize,
@@ -67,33 +79,722 @@ pub fn comment_style_for_extension(ext: &str) -> Option<CommentStyle> {
     Some(style)
 }
 
-/// Undo / Redo 用スナップショット。
-#[derive(Clone, Debug)]
-struct Snapshot {
-    text: String,
-    cursor: Pos,
-    anchor: Option<Pos>,
+// ---------------------------------------------------------------------------
+// rope: 行境界チャンクの暗黙 treap
+// ---------------------------------------------------------------------------
+
+/// チャンクの目標バイト数。行境界で区切るので実際はこの前後になる。
+/// 1 行がこれより長い場合はその行単独のチャンクになる。
+const CHUNK_TARGET_BYTES: usize = 2048;
+/// チャンク数がこれを超え、かつ平均チャンクが小さい場合に再構築して
+/// 細分化を解消する（編集を繰り返した行だけが単独チャンク化するため）。
+const REBUILD_CHUNK_LIMIT: usize = 8192;
+const REBUILD_AVG_BYTES: usize = 512;
+
+/// 部分木の集計。チャンク境界が行境界なので、最大行長も集計できる。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Summary {
+    newlines: usize,
+    bytes: usize,
+    chars: usize,
+    utf16: usize,
+    max_line_chars: usize,
+    chunks: usize,
 }
 
-const UNDO_LIMIT: usize = 200;
-/// Undo/Redo スナップショットの合計バイト上限（大きなファイルで
-/// 200件×全文を保持してメモリを圧迫しないため）。
-const UNDO_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+impl Summary {
+    fn of_chunk(text: &str) -> Self {
+        let mut summary = Summary {
+            bytes: text.len(),
+            chunks: 1,
+            ..Summary::default()
+        };
+        let mut line_chars = 0usize;
+        // 有効な UTF-8 前提のバイト走査: 継続バイト以外が文字の先頭。
+        // 4 バイト文字だけ UTF-16 で 2 単位になる。
+        for &byte in text.as_bytes() {
+            if byte == b'\n' {
+                summary.newlines += 1;
+                summary.chars += 1;
+                summary.utf16 += 1;
+                summary.max_line_chars = summary.max_line_chars.max(line_chars);
+                line_chars = 0;
+            } else if byte & 0xC0 != 0x80 {
+                summary.chars += 1;
+                summary.utf16 += if byte >= 0xF0 { 2 } else { 1 };
+                line_chars += 1;
+            }
+        }
+        // 末尾が改行でないチャンク（文書末尾の行）の分。
+        // 改行で終わるチャンクでは line_chars == 0 なので影響しない。
+        summary.max_line_chars = summary.max_line_chars.max(line_chars);
+        summary
+    }
 
-/// 行ベースのテキストバッファ。
+    fn combine(self, other: Summary) -> Summary {
+        Summary {
+            newlines: self.newlines + other.newlines,
+            bytes: self.bytes + other.bytes,
+            chars: self.chars + other.chars,
+            utf16: self.utf16 + other.utf16,
+            max_line_chars: self.max_line_chars.max(other.max_line_chars),
+            chunks: self.chunks + other.chunks,
+        }
+    }
+}
+
+/// 行境界で区切られた複数行テキスト。末尾のチャンク以外は `\n` で終わる。
 #[derive(Clone, Debug)]
+struct Chunk {
+    text: String,
+    summary: Summary,
+}
+
+impl Chunk {
+    fn new(text: String) -> Self {
+        let summary = Summary::of_chunk(&text);
+        Self { text, summary }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    chunk: Chunk,
+    priority: u64,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>,
+    summary: Summary,
+}
+
+impl Node {
+    fn new(chunk: Chunk, priority: u64) -> Box<Self> {
+        let summary = chunk.summary;
+        Box::new(Self {
+            chunk,
+            priority,
+            left: None,
+            right: None,
+            summary,
+        })
+    }
+
+    fn update(&mut self) {
+        let left = self.left.as_ref().map_or(Summary::default(), |n| n.summary);
+        let right = self
+            .right
+            .as_ref()
+            .map_or(Summary::default(), |n| n.summary);
+        self.summary = left.combine(self.chunk.summary).combine(right);
+    }
+}
+
+fn summary_of(node: &Option<Box<Node>>) -> Summary {
+    node.as_ref().map_or(Summary::default(), |n| n.summary)
+}
+
+/// treap の merge（左の全要素が右より前）。優先度は小さい方が上。
+fn merge(left: Option<Box<Node>>, right: Option<Box<Node>>) -> Option<Box<Node>> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(mut left), Some(mut right)) => {
+            if left.priority < right.priority {
+                left.right = merge(left.right.take(), Some(right));
+                left.update();
+                Some(left)
+            } else {
+                right.left = merge(Some(left), right.left.take());
+                right.update();
+                Some(right)
+            }
+        }
+    }
+}
+
+/// 先頭 `newlines` 個の改行までを左に、それ以降を右に分ける。
+/// 分割点は行境界になるので、両側ともチャンク境界の不変条件を保つ。
+fn split(
+    root: Option<Box<Node>>,
+    newlines: usize,
+    rng: &mut u64,
+) -> (Option<Box<Node>>, Option<Box<Node>>) {
+    let Some(mut node) = root else {
+        return (None, None);
+    };
+    if newlines == 0 {
+        return (None, Some(node));
+    }
+    let left_newlines = summary_of(&node.left).newlines;
+    let chunk_newlines = node.chunk.summary.newlines;
+    if newlines <= left_newlines {
+        let (left, rest) = split(node.left.take(), newlines, rng);
+        node.left = rest;
+        node.update();
+        (left, Some(node))
+    } else if newlines > left_newlines + chunk_newlines
+        || (newlines == left_newlines + chunk_newlines && node.chunk.text.ends_with('\n'))
+    {
+        let (rest, right) = split(
+            node.right.take(),
+            newlines - left_newlines - chunk_newlines,
+            rng,
+        );
+        node.right = rest;
+        node.update();
+        (Some(node), right)
+    } else {
+        // チャンク内部の行境界で割る。チャンクが改行で終わらない場合
+        // （文書末尾の行を含む）は、最後の改行の直後で割って
+        // 末尾の部分行を右へ回す。
+        let in_chunk = newlines - left_newlines; // 1 <= in_chunk <= chunk_newlines
+        let byte = byte_after_nth_newline(&node.chunk.text, in_chunk);
+        let right_text = node.chunk.text.split_off(byte);
+        node.chunk.summary = Summary::of_chunk(&node.chunk.text);
+        let right_subtree = node.right.take();
+        node.update();
+        let right_node = Node::new(Chunk::new(right_text), next_priority(rng));
+        (Some(node), merge(Some(right_node), right_subtree))
+    }
+}
+
+/// `text` 中で `n` 個目（1 始まり）の `\n` の直後のバイト位置。
+fn byte_after_nth_newline(text: &str, n: usize) -> usize {
+    let mut start = 0usize;
+    for _ in 0..n {
+        match text[start..].find('\n') {
+            Some(pos) => start += pos + 1,
+            None => return text.len(),
+        }
+    }
+    start
+}
+
+/// 行境界で区切ったチャンク範囲。空文字列では空。
+fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut line_start = 0usize;
+    while line_start < text.len() {
+        let line_end = match text[line_start..].find('\n') {
+            Some(pos) => line_start + pos + 1,
+            None => text.len(),
+        };
+        if line_end - chunk_start >= CHUNK_TARGET_BYTES {
+            ranges.push(chunk_start..line_end);
+            chunk_start = line_end;
+        }
+        line_start = line_end;
+    }
+    if chunk_start < text.len() {
+        ranges.push(chunk_start..text.len());
+    }
+    ranges
+}
+
+/// 所有文字列をチャンク化して treap を作る。1 チャンクならコピーなし。
+fn build_owned(text: String, rng: &mut u64) -> Option<Box<Node>> {
+    let ranges = chunk_ranges(&text);
+    if ranges.len() <= 1 {
+        if text.is_empty() {
+            return None;
+        }
+        return Some(Node::new(Chunk::new(text), next_priority(rng)));
+    }
+    let mut root = None;
+    for range in ranges {
+        let node = Node::new(Chunk::new(text[range].to_owned()), next_priority(rng));
+        root = merge(root, Some(node));
+    }
+    root
+}
+
+fn next_priority(rng: &mut u64) -> u64 {
+    // splitmix64
+    *rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// チャンクの位置情報（行アクセス・オフセット変換用）。
+struct Located<'a> {
+    chunk: &'a Chunk,
+    /// チャンク先頭行の行番号。
+    base_line: usize,
+    base_bytes: usize,
+    base_chars: usize,
+    base_utf16: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Rope {
+    root: Option<Box<Node>>,
+    rng: u64,
+}
+
+impl Rope {
+    fn new() -> Self {
+        Self {
+            root: None,
+            rng: 0x853c_49e6_748f_ea9b,
+        }
+    }
+
+    fn from_str(text: &str) -> Self {
+        let mut rope = Self::new();
+        for range in chunk_ranges(text) {
+            rope.push_chunk(text[range].to_owned());
+        }
+        rope
+    }
+
+    /// 所有権を受け取る構築。1 チャンクに収まる場合はコピーなしで移す。
+    /// 複数チャンクの場合はチャンク単位にコピーし、元の文字列は解放される
+    /// （削除した部分のメモリが残らないよう共有はしない）。
+    fn from_owned(text: String) -> Self {
+        let mut rope = Self::new();
+        rope.root = build_owned(text, &mut rope.rng);
+        rope
+    }
+
+    fn push_chunk(&mut self, text: String) {
+        debug_assert!(!text.is_empty());
+        let node = Node::new(Chunk::new(text), next_priority(&mut self.rng));
+        self.root = merge(self.root.take(), Some(node));
+    }
+
+    fn summary(&self) -> Summary {
+        summary_of(&self.root)
+    }
+
+    fn line_count(&self) -> usize {
+        self.summary().newlines + 1
+    }
+
+    /// 行範囲 `[start_line, end_line]` を `segment` で置き換える。
+    /// `segment` は置換後のその行範囲のテキストで、`end_line` が最終行で
+    /// ない場合は末尾に `\n` を含むこと（呼び出し側が付ける）。
+    fn replace_line_range(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        segment: String,
+        total_lines: usize,
+    ) {
+        let (left, rest) = split(self.root.take(), start_line, &mut self.rng);
+        let right = if end_line + 1 < total_lines {
+            let (_, right) = split(rest, end_line - start_line + 1, &mut self.rng);
+            right
+        } else {
+            None // 残り（最終行まで）は捨てる
+        };
+        // 優先度は自分の乱数状態から取る（毎回同じ優先度だと treap が退化する）。
+        let segment_root = build_owned(segment, &mut self.rng);
+        self.root = merge(merge(left, segment_root), right);
+    }
+
+    fn locate_line(&self, line: usize) -> Option<Located<'_>> {
+        let mut node = self.root.as_deref()?;
+        let (mut base_line, mut base_bytes, mut base_chars, mut base_utf16) = (0, 0, 0, 0);
+        loop {
+            let left = summary_of(&node.left);
+            let chunk_line = base_line + left.newlines;
+            if line < chunk_line {
+                node = node.left.as_deref()?;
+                continue;
+            }
+            let chunk = &node.chunk;
+            if line < chunk_line + chunk.summary.newlines
+                || (line == chunk_line + chunk.summary.newlines && !chunk.text.ends_with('\n'))
+            {
+                return Some(Located {
+                    chunk,
+                    base_line: chunk_line,
+                    base_bytes: base_bytes + left.bytes,
+                    base_chars: base_chars + left.chars,
+                    base_utf16: base_utf16 + left.utf16,
+                });
+            }
+            // このチャンクより後ろの行。
+            base_line = chunk_line + chunk.summary.newlines;
+            base_bytes += left.bytes + chunk.summary.bytes;
+            base_chars += left.chars + chunk.summary.chars;
+            base_utf16 += left.utf16 + chunk.summary.utf16;
+            node = node.right.as_deref()?;
+        }
+    }
+
+    fn line(&self, line: usize) -> &str {
+        if line > self.summary().newlines {
+            return "";
+        }
+        match self.locate_line(line) {
+            Some(located) => chunk_line_text(&located.chunk.text, line - located.base_line),
+            // 文書が改行で終わる場合の最終空行。
+            None => "",
+        }
+    }
+
+    /// `pos`（クランプ済み前提）のバイトオフセット。
+    fn pos_to_byte(&self, pos: Pos) -> usize {
+        match self.locate_line(pos.line) {
+            None => self.summary().bytes,
+            Some(located) => {
+                let line_start =
+                    byte_after_nth_newline(&located.chunk.text, pos.line - located.base_line);
+                let line_text = chunk_line_text(&located.chunk.text, pos.line - located.base_line);
+                located.base_bytes + line_start + byte_index(line_text, pos.col)
+            }
+        }
+    }
+
+    fn pos_to_char_offset(&self, pos: Pos) -> usize {
+        match self.locate_line(pos.line) {
+            None => self.summary().chars,
+            Some(located) => {
+                let byte = self.pos_to_byte_in_chunk(&located, pos);
+                located.base_chars + located.chunk.text[..byte].chars().count()
+            }
+        }
+    }
+
+    fn pos_to_utf16_offset(&self, pos: Pos) -> usize {
+        match self.locate_line(pos.line) {
+            None => self.summary().utf16,
+            Some(located) => {
+                let byte = self.pos_to_byte_in_chunk(&located, pos);
+                located.base_utf16
+                    + located.chunk.text[..byte]
+                        .chars()
+                        .map(char::len_utf16)
+                        .sum::<usize>()
+            }
+        }
+    }
+
+    /// チャンク内での `pos` のバイト位置。
+    fn pos_to_byte_in_chunk(&self, located: &Located<'_>, pos: Pos) -> usize {
+        let line_offset = pos.line - located.base_line;
+        let line_start = byte_after_nth_newline(&located.chunk.text, line_offset);
+        let line_text = chunk_line_text(&located.chunk.text, line_offset);
+        line_start + byte_index(line_text, pos.col)
+    }
+
+    fn end_pos(&self) -> Pos {
+        let last = self.summary().newlines;
+        Pos::new(last, char_len(self.line(last)))
+    }
+
+    fn byte_to_pos(&self, offset: usize) -> Pos {
+        let total = self.summary().bytes;
+        if offset >= total {
+            return self.end_pos();
+        }
+        let mut node = self.root.as_deref().expect("offset < total implies root");
+        let mut base_line = 0usize;
+        let mut rest = offset;
+        loop {
+            let left = summary_of(&node.left);
+            if rest < left.bytes {
+                node = node.left.as_deref().expect("left subtree");
+                continue;
+            }
+            rest -= left.bytes;
+            let chunk_line = base_line + left.newlines;
+            if rest < node.chunk.summary.bytes {
+                return pos_in_chunk(&node.chunk.text, chunk_line, rest);
+            }
+            rest -= node.chunk.summary.bytes;
+            base_line = chunk_line + node.chunk.summary.newlines;
+            node = node.right.as_deref().expect("right subtree");
+        }
+    }
+
+    fn char_offset_to_pos(&self, offset: usize) -> Pos {
+        if offset >= self.summary().chars {
+            return self.end_pos();
+        }
+        let mut node = self.root.as_deref().expect("offset < total implies root");
+        let mut base_line = 0usize;
+        let mut rest = offset;
+        loop {
+            let left = summary_of(&node.left);
+            if rest < left.chars {
+                node = node.left.as_deref().expect("left subtree");
+                continue;
+            }
+            rest -= left.chars;
+            let chunk_line = base_line + left.newlines;
+            if rest < node.chunk.summary.chars {
+                let mut line = chunk_line;
+                let mut col = 0usize;
+                for (index, ch) in node.chunk.text.chars().enumerate() {
+                    if index == rest {
+                        return Pos::new(line, col);
+                    }
+                    if ch == '\n' {
+                        line += 1;
+                        col = 0;
+                    } else {
+                        col += 1;
+                    }
+                }
+                return Pos::new(line, col);
+            }
+            rest -= node.chunk.summary.chars;
+            base_line = chunk_line + node.chunk.summary.newlines;
+            node = node.right.as_deref().expect("right subtree");
+        }
+    }
+
+    /// UTF-16 オフセットを位置に変換する。サロゲートペアの途中を指す
+    /// オフセットは、その文字の直後に丸める（従来の IME 変換と同じ）。
+    fn utf16_offset_to_pos(&self, index: usize) -> Pos {
+        if index >= self.summary().utf16 {
+            return self.end_pos();
+        }
+        let mut node = self.root.as_deref().expect("index < total implies root");
+        let mut base_line = 0usize;
+        let mut rest = index;
+        loop {
+            let left = summary_of(&node.left);
+            if rest < left.utf16 {
+                node = node.left.as_deref().expect("left subtree");
+                continue;
+            }
+            rest -= left.utf16;
+            let chunk_line = base_line + left.newlines;
+            if rest < node.chunk.summary.utf16 {
+                let mut line = chunk_line;
+                let mut col = 0usize;
+                let mut count = 0usize;
+                for ch in node.chunk.text.chars() {
+                    if count >= rest {
+                        return Pos::new(line, col);
+                    }
+                    if ch == '\n' {
+                        line += 1;
+                        col = 0;
+                    } else {
+                        col += 1;
+                    }
+                    count += ch.len_utf16();
+                    if count > rest {
+                        // サロゲートペアの途中: 文字の直後へ。
+                        return Pos::new(line, col);
+                    }
+                }
+                return Pos::new(line, col);
+            }
+            rest -= node.chunk.summary.utf16;
+            base_line = chunk_line + node.chunk.summary.newlines;
+            node = node.right.as_deref().expect("right subtree");
+        }
+    }
+
+    /// UTF-16 オフセットをバイトオフセットに変換する（丸めは上と同じ）。
+    fn utf16_to_byte(&self, index: usize) -> usize {
+        let pos = self.utf16_offset_to_pos(index);
+        self.pos_to_byte(pos)
+    }
+
+    fn collect_all(&self, out: &mut String) {
+        fn walk(node: &Option<Box<Node>>, out: &mut String) {
+            if let Some(node) = node {
+                walk(&node.left, out);
+                out.push_str(&node.chunk.text);
+                walk(&node.right, out);
+            }
+        }
+        walk(&self.root, out);
+    }
+
+    /// バイト範囲 `[start, end)` のテキストを集める（全文コピーはしない）。
+    fn collect_range(&self, start: usize, end: usize) -> String {
+        let mut out = String::with_capacity(end.saturating_sub(start));
+        fn walk(node: &Option<Box<Node>>, base: usize, start: usize, end: usize, out: &mut String) {
+            let Some(node) = node else { return };
+            let left = summary_of(&node.left);
+            walk(&node.left, base, start, end, out);
+            let chunk_start = base + left.bytes;
+            let chunk_end = chunk_start + node.chunk.summary.bytes;
+            if chunk_start < end && start < chunk_end {
+                let from = start.max(chunk_start) - chunk_start;
+                let to = end.min(chunk_end) - chunk_start;
+                out.push_str(&node.chunk.text[from..to]);
+            }
+            walk(&node.right, chunk_end, start, end, out);
+        }
+        if start < end {
+            walk(&self.root, 0, start, end, &mut out);
+        }
+        out
+    }
+
+    /// チャンクを文書順に走査する。コールバックが `false` を返したら止める。
+    /// 引数は（チャンク, 先頭行番号, 先頭バイトオフセット）。
+    fn scan_chunks(&self, callback: &mut dyn FnMut(&Chunk, usize, usize) -> bool) {
+        fn walk(
+            node: &Option<Box<Node>>,
+            base_line: usize,
+            base_byte: usize,
+            callback: &mut dyn FnMut(&Chunk, usize, usize) -> bool,
+        ) -> bool {
+            let Some(node) = node else { return true };
+            if !walk(&node.left, base_line, base_byte, callback) {
+                return false;
+            }
+            let left = summary_of(&node.left);
+            let chunk_line = base_line + left.newlines;
+            let chunk_byte = base_byte + left.bytes;
+            if !callback(&node.chunk, chunk_line, chunk_byte) {
+                return false;
+            }
+            walk(
+                &node.right,
+                chunk_line + node.chunk.summary.newlines,
+                chunk_byte + node.chunk.summary.bytes,
+                callback,
+            )
+        }
+        walk(&self.root, 0, 0, callback);
+    }
+}
+
+/// チャンク内の `line_offset` 行目の文字列（改行を含まない）。
+fn chunk_line_text(text: &str, line_offset: usize) -> &str {
+    let start = byte_after_nth_newline(text, line_offset);
+    let rest = &text[start..];
+    match rest.find('\n') {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    }
+}
+
+/// チャンク内バイト位置 `byte` に対応する位置。改行自体の位置は行末を指す。
+fn pos_in_chunk(text: &str, base_line: usize, byte: usize) -> Pos {
+    let mut line = base_line;
+    let mut col = 0usize;
+    for (index, ch) in text.char_indices() {
+        if byte <= index {
+            return Pos::new(line, col);
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    Pos::new(line, col)
+}
+
+// ---------------------------------------------------------------------------
+// Undo / Redo: 逆編集レコード
+// ---------------------------------------------------------------------------
+
+const UNDO_LIMIT: usize = 200;
+/// Undo/Redo レコードの合計バイト上限（大きな置換を繰り返しても
+/// メモリを圧迫しないため）。件数上限と併用する。
+const UNDO_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+/// 最近の編集位置の保持件数（ハイライトキャッシュの無効化範囲判定用）。
+const RECENT_EDIT_LIMIT: usize = 128;
+
+/// 1 件の置換。`start_before` は編集前文書でのバイトオフセット、
+/// `start_after` は編集後文書でのバイトオフセット
+/// （複数編集レコードで前の編集によるずれを織り込んだもの）。
+/// 適用は文書の後ろから行うので、前の編集の位置は影響を受けない。
+#[derive(Clone, Debug)]
+struct Edit {
+    start_before: usize,
+    start_after: usize,
+    deleted: Arc<str>,
+    inserted: Arc<str>,
+}
+
+/// 1 回の Undo で戻す単位。`replace_all` のような複数箇所の置換も
+/// 1 レコードにまとまる（削除・挿入テキストは共有される）。
+#[derive(Clone, Debug)]
+struct EditRecord {
+    edits: Vec<Edit>,
+    cursor_before: Pos,
+    anchor_before: Option<Pos>,
+    cursor_after: Pos,
+    anchor_after: Option<Pos>,
+}
+
+impl EditRecord {
+    fn byte_len(&self) -> usize {
+        self.edits
+            .iter()
+            .map(|edit| edit.deleted.len() + edit.inserted.len() + 64)
+            .sum::<usize>()
+            + 64
+    }
+}
+
+fn push_capped(stack: &mut Vec<EditRecord>, record: EditRecord) {
+    stack.push(record);
+    // 件数と合計バイトの両方で古いものから捨てる（最低1件は残す）。
+    let mut total: usize = stack.iter().map(EditRecord::byte_len).sum();
+    while stack.len() > 1 && (stack.len() > UNDO_LIMIT || total > UNDO_BYTE_LIMIT) {
+        total -= stack[0].byte_len();
+        stack.remove(0);
+    }
+}
+
+/// rope ベースのテキストバッファ。
 pub struct Buffer {
-    lines: Vec<String>,
+    /// バッファ個体の一意な ID（UI キャッシュのキー用）。
+    /// 再読込で作り直されたバッファと取り違えないため。
+    id: u64,
+    rope: Rope,
     cursor: Pos,
     anchor: Option<Pos>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    undo_stack: Vec<EditRecord>,
+    redo_stack: Vec<EditRecord>,
     /// 上下移動で維持したい列。短い行を通っても元の列に戻れるようにする。
     goal_col: Option<usize>,
-    /// 全文字数キャッシュ（行間の `\n` 含む）。描画のたびに数え直さない。
-    char_count: usize,
     /// 内容が変わるたびに増える版番号（復旧・セッション書き出しの差分検出用）。
     version: u64,
+    /// 最近の編集（版番号, 影響を受けた最先行）。古い順。
+    recent_edits: VecDeque<(u64, usize)>,
+    /// 複数編集の適用中は rope 再構築を後回しにする。
+    defer_rebuild: bool,
+}
+
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Buffer")
+            .field("lines", &self.line_count())
+            .field("bytes", &self.byte_count())
+            .field("cursor", &self.cursor)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+impl Clone for Buffer {
+    fn clone(&self) -> Self {
+        Self {
+            id: next_buffer_id(),
+            rope: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
+            goal_col: self.goal_col,
+            version: self.version,
+            recent_edits: self.recent_edits.clone(),
+            defer_rebuild: false,
+        }
+    }
+}
+
+fn next_buffer_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for Buffer {
@@ -105,52 +806,184 @@ impl Default for Buffer {
 impl Buffer {
     pub fn new() -> Self {
         Self {
-            lines: vec![String::new()],
+            id: next_buffer_id(),
+            rope: Rope::new(),
             cursor: Pos::ZERO,
             anchor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
-            char_count: 0,
             version: 0,
+            recent_edits: VecDeque::new(),
+            defer_rebuild: false,
         }
     }
 
     /// テキストから作る。`\r\n` / `\r` は `\n` に正規化される。
     /// カーソルは先頭、Undo 履歴は空。
     pub fn from_text(text: &str) -> Self {
-        let normalized = normalize_newlines(text);
-        let char_count = normalized.chars().count();
-        let lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
-        Self {
-            // split は空文字列でも 1 要素を返すので lines は常に 1 行以上。
-            lines,
-            cursor: Pos::ZERO,
-            anchor: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            goal_col: None,
-            char_count,
-            version: 0,
-        }
+        let normalized = normalize_newlines_cow(text);
+        let mut buffer = Self::new();
+        buffer.rope = Rope::from_str(&normalized);
+        buffer
     }
 
-    /// 全文を `\n` 結合で返す。
+    /// 所有権を受け取って作る（ファイル読み込み用）。
+    /// 改行正規化が不要なら中間コピーを作らず、チャンク化の
+    /// コピー 1 回だけで済む（1 チャンクに収まる場合はコピーなし）。
+    pub fn from_string(text: String) -> Self {
+        let mut buffer = Self::new();
+        buffer.rope = if text.contains('\r') {
+            Rope::from_str(&normalize_newlines_cow(&text))
+        } else {
+            Rope::from_owned(text)
+        };
+        buffer
+    }
+
+    /// 全文を `\n` 結合で返す。全文コピーになるので必要時のみ呼ぶこと。
     pub fn text(&self) -> String {
-        self.lines.join("\n")
+        let mut out = String::with_capacity(self.rope.summary().bytes);
+        self.rope.collect_all(&mut out);
+        out
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.rope.line_count()
     }
 
     /// 指定行の文字列（改行を含まない）。範囲外なら空文字列。
     pub fn line(&self, i: usize) -> &str {
-        self.lines.get(i).map_or("", String::as_str)
+        self.rope.line(i)
+    }
+
+    /// `start..end` 行を文書順に走査する（ハイライトの状態計算など、
+    /// 多くの行を順に読む場合用。`line(i)` の繰り返しより速い）。
+    /// コールバックが `false` を返したら止める。
+    pub fn for_each_line(
+        &self,
+        start: usize,
+        end: usize,
+        callback: &mut dyn FnMut(usize, &str) -> bool,
+    ) {
+        let end = end.min(self.line_count());
+        if start >= end {
+            return;
+        }
+        if self.rope.root.is_none() {
+            callback(0, "");
+            return;
+        }
+        let total_lines = self.line_count();
+        self.rope.scan_chunks(&mut |chunk, base_line, _| {
+            let text = &chunk.text;
+            let mut line = base_line;
+            let mut line_start = 0usize;
+            loop {
+                if line >= end {
+                    return false;
+                }
+                if line_start >= text.len() {
+                    // 改行で終わる文書の最終空行。
+                    if line == total_lines - 1 && line >= start {
+                        return callback(line, "");
+                    }
+                    return true;
+                }
+                let line_end = match text[line_start..].find('\n') {
+                    Some(pos) => line_start + pos,
+                    None => text.len(),
+                };
+                if line >= start && !callback(line, &text[line_start..line_end]) {
+                    return false;
+                }
+                line += 1;
+                if line_end >= text.len() {
+                    return true;
+                }
+                line_start = line_end + 1;
+            }
+        });
+    }
+
+    fn line_char_len(&self, i: usize) -> usize {
+        char_len(self.rope.line(i))
     }
 
     pub fn cursor(&self) -> Pos {
         self.cursor
+    }
+
+    /// 全文字数（行間の `\n` を含む。`text().chars().count()` と同じ）。O(1)。
+    pub fn char_count(&self) -> usize {
+        self.rope.summary().chars
+    }
+
+    /// 全バイト数（`text().len()` と同じ）。O(1)。
+    pub fn byte_count(&self) -> usize {
+        self.rope.summary().bytes
+    }
+
+    /// 全文の UTF-16 長。O(1)。
+    pub fn utf16_len(&self) -> usize {
+        self.rope.summary().utf16
+    }
+
+    /// 最大行長（文字数）。横スクロールバーの計算用。O(1)。
+    pub fn max_line_chars(&self) -> usize {
+        self.rope.summary().max_line_chars
+    }
+
+    /// 内部チャンク数（診断・計測用）。
+    pub fn chunk_count(&self) -> usize {
+        self.rope.summary().chunks
+    }
+
+    /// 内容の版番号。編集・Undo・Redoで増える。
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// バッファ個体の一意な ID。キャッシュのキーに使う。
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// `since_version` 以降の編集で影響を受けた最先行。
+    /// その行の開始状態（ハイライト等）は変わっていないので、
+    /// キャッシュはその行まで有効。編集がなければ `None`。
+    /// 記録が残っていないほど古い版を指定した場合は `Some(0)`
+    /// （全無効化）を返す。
+    pub fn edited_line_floor(&self, since_version: u64) -> Option<usize> {
+        if since_version == self.version {
+            return None;
+        }
+        if since_version > self.version {
+            return Some(0);
+        }
+        match self.recent_edits.front() {
+            Some(&(oldest_version, _)) if oldest_version <= since_version + 1 => self
+                .recent_edits
+                .iter()
+                .filter(|&&(version, _)| version > since_version)
+                .map(|&(_, line)| line)
+                .min()
+                .or(Some(0)),
+            _ => Some(0),
+        }
+    }
+
+    fn note_edit(&mut self, min_line: usize) {
+        if let Some(back) = self.recent_edits.back_mut() {
+            if back.0 == self.version {
+                back.1 = back.1.min(min_line);
+                return;
+            }
+        }
+        self.recent_edits.push_back((self.version, min_line));
+        while self.recent_edits.len() > RECENT_EDIT_LIMIT {
+            self.recent_edits.pop_front();
+        }
     }
 
     /// 順序付きの選択範囲 `(start, end)`。選択が空なら `None`。
@@ -168,24 +1001,13 @@ impl Buffer {
     /// 選択中のテキスト（行跨ぎは `\n` 結合）。選択が空なら `None`。
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selection_range()?;
-        if start.line == end.line {
-            let line = &self.lines[start.line];
-            let s = byte_index(line, start.col);
-            let e = byte_index(line, end.col);
-            Some(line[s..e].to_owned())
-        } else {
-            let mut out = String::new();
-            let first = &self.lines[start.line];
-            out.push_str(&first[byte_index(first, start.col)..]);
-            for line in &self.lines[start.line + 1..end.line] {
-                out.push('\n');
-                out.push_str(line);
-            }
-            out.push('\n');
-            let last = &self.lines[end.line];
-            out.push_str(&last[..byte_index(last, end.col)]);
-            Some(out)
-        }
+        Some(self.range_text(start, end))
+    }
+
+    /// `[start, end)` のテキスト（クランプ済み前提の内部用）。
+    fn range_text(&self, start: Pos, end: Pos) -> String {
+        self.rope
+            .collect_range(self.rope.pos_to_byte(start), self.rope.pos_to_byte(end))
     }
 
     /// カーソルを移動する。範囲外はクランプされる。
@@ -230,68 +1052,101 @@ impl Buffer {
     /// `[start, end)` を `text` で置換し、カーソルを挿入末尾へ置いて選択を解除する。
     /// `start > end` なら入れ替える。範囲外はクランプされる。
     /// 空範囲へ空文字列を入れる場合は何もしない（Undo も記録しない）。
+    ///
+    /// `record_undo == false` で、直前の記録済み編集が挿入した範囲を
+    /// ちょうど置き換える場合は、そのレコードの挿入テキストを更新する
+    /// （IME 変換中文字列の差し替えを 1 回の Undo で戻せるようにするため）。
     pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str, record_undo: bool) {
         let (start, end) = if start <= end {
             (self.clamp_pos(start), self.clamp_pos(end))
         } else {
             (self.clamp_pos(end), self.clamp_pos(start))
         };
-        let normalized = normalize_newlines(text);
+        let normalized = normalize_newlines_cow(text);
         if start == end && normalized.is_empty() {
             return;
         }
+        let cursor_after = insertion_end(start, &normalized);
         if record_undo {
-            self.push_undo();
+            let start_byte = self.rope.pos_to_byte(start);
+            let deleted = self.range_text(start, end);
+            push_capped(
+                &mut self.undo_stack,
+                EditRecord {
+                    edits: vec![Edit {
+                        start_before: start_byte,
+                        start_after: start_byte,
+                        deleted: Arc::from(deleted),
+                        inserted: Arc::from(normalized.as_ref()),
+                    }],
+                    cursor_before: self.cursor,
+                    anchor_before: self.anchor,
+                    cursor_after,
+                    anchor_after: None,
+                },
+            );
+            self.redo_stack.clear();
+        } else {
+            // IME 変換中の差し替えなら直前レコードに吸収する。
+            let start_byte = self.rope.pos_to_byte(start);
+            let end_byte = self.rope.pos_to_byte(end);
+            if let Some(top) = self.undo_stack.last_mut() {
+                if top.edits.len() == 1 {
+                    let edit = &mut top.edits[0];
+                    if edit.start_before == start_byte
+                        && edit.start_before + edit.inserted.len() == end_byte
+                    {
+                        edit.inserted = Arc::from(normalized.as_ref());
+                        top.cursor_after = cursor_after;
+                        top.anchor_after = None;
+                    }
+                }
+            }
+            self.redo_stack.clear();
         }
-        self.cursor = self.replace_range_inner(start, end, &normalized);
+        self.replace_range_inner(start, end, &normalized);
+        self.cursor = cursor_after;
         self.anchor = None;
         self.goal_col = None;
+        self.note_edit(start.line);
     }
 
     /// 実際の置換を行い、挿入末尾の位置を返す。Undo 記録はしない。
+    /// `normalized` は改行正規化済みであること。
     fn replace_range_inner(&mut self, start: Pos, end: Pos, normalized: &str) -> Pos {
-        let prefix: String = {
-            let line = &self.lines[start.line];
-            line[..byte_index(line, start.col)].to_owned()
-        };
-        let suffix: String = {
-            let line = &self.lines[end.line];
-            line[byte_index(line, end.col)..].to_owned()
-        };
-
-        let inserted: Vec<&str> = normalized.split('\n').collect();
-        let mut new_lines: Vec<String> = Vec::with_capacity(inserted.len());
-        if inserted.len() == 1 {
-            new_lines.push(format!("{prefix}{}{suffix}", inserted[0]));
-        } else {
-            new_lines.push(format!("{prefix}{}", inserted[0]));
-            for mid in &inserted[1..inserted.len() - 1] {
-                new_lines.push((*mid).to_owned());
-            }
-            new_lines.push(format!("{}{suffix}", inserted[inserted.len() - 1]));
+        let total_lines = self.line_count();
+        // 対象行範囲の置換後テキスト（前後の行の残りを含む）を組み立てる。
+        let mut segment = String::with_capacity(normalized.len() + 64);
+        {
+            let line = self.rope.line(start.line);
+            segment.push_str(&line[..byte_index(line, start.col)]);
         }
-
-        let cursor = if inserted.len() == 1 {
-            Pos::new(start.line, start.col + char_len(inserted[0]))
-        } else {
-            Pos::new(
-                start.line + inserted.len() - 1,
-                char_len(inserted[inserted.len() - 1]),
-            )
-        };
-
-        // 全文字数キャッシュを差分更新する（置換範囲の行だけ数える）。
-        let removed: usize = self.lines[start.line..=end.line]
-            .iter()
-            .map(|l| char_len(l))
-            .sum::<usize>()
-            + (end.line - start.line);
-        let added: usize =
-            new_lines.iter().map(|l| char_len(l)).sum::<usize>() + new_lines.len() - 1;
-        self.char_count = self.char_count + added - removed;
-        self.lines.splice(start.line..=end.line, new_lines);
+        segment.push_str(normalized);
+        {
+            let line = self.rope.line(end.line);
+            segment.push_str(&line[byte_index(line, end.col)..]);
+        }
+        if end.line + 1 < total_lines {
+            segment.push('\n');
+        }
+        self.rope
+            .replace_line_range(start.line, end.line, segment, total_lines);
         self.version = self.version.wrapping_add(1);
-        cursor
+        self.maybe_rebuild();
+        insertion_end(start, normalized)
+    }
+
+    fn maybe_rebuild(&mut self) {
+        if self.defer_rebuild {
+            return;
+        }
+        let summary = self.rope.summary();
+        if summary.chunks > REBUILD_CHUNK_LIMIT
+            && summary.bytes / summary.chunks.max(1) < REBUILD_AVG_BYTES
+        {
+            let text = self.text();
+            self.rope = Rope::from_owned(text);
+        }
     }
 
     /// 選択があればそれを削除し、なければカーソル直前の 1 文字（行頭なら改行）を削除する。
@@ -307,7 +1162,7 @@ impl Buffer {
             Pos::new(self.cursor.line, self.cursor.col - 1)
         } else {
             let prev = self.cursor.line - 1;
-            Pos::new(prev, char_len(&self.lines[prev]))
+            Pos::new(prev, self.line_char_len(prev))
         };
         self.replace_range(target, self.cursor, "", true);
     }
@@ -321,7 +1176,7 @@ impl Buffer {
         if self.cursor == self.end_pos() {
             return;
         }
-        let target = if self.cursor.col < char_len(&self.lines[self.cursor.line]) {
+        let target = if self.cursor.col < self.line_char_len(self.cursor.line) {
             Pos::new(self.cursor.line, self.cursor.col + 1)
         } else {
             Pos::new(self.cursor.line + 1, 0)
@@ -343,7 +1198,7 @@ impl Buffer {
             Pos::new(self.cursor.line, self.cursor.col - 1)
         } else if self.cursor.line > 0 {
             let prev = self.cursor.line - 1;
-            Pos::new(prev, char_len(&self.lines[prev]))
+            Pos::new(prev, self.line_char_len(prev))
         } else {
             self.cursor
         };
@@ -360,9 +1215,9 @@ impl Buffer {
                 return;
             }
         }
-        let target = if self.cursor.col < char_len(&self.lines[self.cursor.line]) {
+        let target = if self.cursor.col < self.line_char_len(self.cursor.line) {
             Pos::new(self.cursor.line, self.cursor.col + 1)
-        } else if self.cursor.line + 1 < self.lines.len() {
+        } else if self.cursor.line + 1 < self.line_count() {
             Pos::new(self.cursor.line + 1, 0)
         } else {
             self.cursor
@@ -386,11 +1241,11 @@ impl Buffer {
         let target_line = self.cursor.line as isize + delta;
         let target = if target_line < 0 {
             Pos::new(0, 0)
-        } else if target_line as usize >= self.lines.len() {
+        } else if target_line as usize >= self.line_count() {
             self.end_pos()
         } else {
             let line = target_line as usize;
-            Pos::new(line, goal.min(char_len(&self.lines[line])))
+            Pos::new(line, goal.min(self.line_char_len(line)))
         };
         self.move_cursor_to(target, extend);
         // move_cursor_to が消した目標列を復元する（先頭/末尾へ飛んだ場合も保持）。
@@ -403,15 +1258,15 @@ impl Buffer {
 
     pub fn move_end(&mut self, extend: bool) {
         let line = self.cursor.line;
-        self.move_cursor_to(Pos::new(line, char_len(&self.lines[line])), extend);
+        self.move_cursor_to(Pos::new(line, self.line_char_len(line)), extend);
     }
 
     /// `delta_lines` 行だけ上下へ（正で下、負で上）。列は維持される。
     pub fn move_page(&mut self, extend: bool, delta_lines: isize) {
         let goal = self.goal_col.unwrap_or(self.cursor.col);
         let target_line = (self.cursor.line as isize + delta_lines)
-            .clamp(0, self.lines.len() as isize - 1) as usize;
-        let target = Pos::new(target_line, goal.min(char_len(&self.lines[target_line])));
+            .clamp(0, self.line_count() as isize - 1) as usize;
+        let target = Pos::new(target_line, goal.min(self.line_char_len(target_line)));
         self.move_cursor_to(target, extend);
         self.goal_col = Some(goal);
     }
@@ -429,56 +1284,59 @@ impl Buffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.undo_stack.pop() else {
+        let Some(record) = self.undo_stack.pop() else {
             return false;
         };
-        let current = self.snapshot();
-        push_capped(&mut self.redo_stack, current);
-        self.apply_snapshot(snapshot);
+        let min_line = record
+            .edits
+            .first()
+            .map(|edit| self.rope.byte_to_pos(edit.start_after).line)
+            .unwrap_or(0);
+        self.apply_record(&record, true);
+        self.cursor = self.clamp_pos(record.cursor_before);
+        self.anchor = record.anchor_before.map(|pos| self.clamp_pos(pos));
+        self.goal_col = None;
+        push_capped(&mut self.redo_stack, record);
+        self.note_edit(min_line);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = self.redo_stack.pop() else {
+        let Some(record) = self.redo_stack.pop() else {
             return false;
         };
-        let current = self.snapshot();
-        push_capped(&mut self.undo_stack, current);
-        self.apply_snapshot(snapshot);
+        let min_line = record
+            .edits
+            .first()
+            .map(|edit| self.rope.byte_to_pos(edit.start_before).line)
+            .unwrap_or(0);
+        self.apply_record(&record, false);
+        self.cursor = self.clamp_pos(record.cursor_after);
+        self.anchor = record.anchor_after.map(|pos| self.clamp_pos(pos));
+        self.goal_col = None;
+        push_capped(&mut self.undo_stack, record);
+        self.note_edit(min_line);
         true
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            text: self.text(),
-            cursor: self.cursor,
-            anchor: self.anchor,
+    /// レコードを適用する（`inverse` なら Undo 方向）。
+    /// 編集は文書の後ろから適用するので位置はずれない。
+    fn apply_record(&mut self, record: &EditRecord, inverse: bool) {
+        let version = self.version;
+        self.defer_rebuild = true;
+        for edit in record.edits.iter().rev() {
+            let (offset, remove_len, text) = if inverse {
+                (edit.start_after, edit.inserted.len(), &edit.deleted)
+            } else {
+                (edit.start_before, edit.deleted.len(), &edit.inserted)
+            };
+            let start = self.rope.byte_to_pos(offset);
+            let end = self.rope.byte_to_pos(offset + remove_len);
+            self.replace_range_inner(start, end, text);
         }
-    }
-
-    fn apply_snapshot(&mut self, snapshot: Snapshot) {
-        self.char_count = snapshot.text.chars().count();
-        self.lines = snapshot.text.split('\n').map(str::to_owned).collect();
-        self.version = self.version.wrapping_add(1);
-        self.cursor = self.clamp_pos(snapshot.cursor);
-        self.anchor = snapshot.anchor.map(|p| self.clamp_pos(p));
-        self.goal_col = None;
-    }
-
-    fn push_undo(&mut self) {
-        let snapshot = self.snapshot();
-        push_capped(&mut self.undo_stack, snapshot);
-        self.redo_stack.clear();
-    }
-
-    /// 全文字数（行間の `\n` を含む。`text().chars().count()` と同じ）。O(1)。
-    pub fn char_count(&self) -> usize {
-        self.char_count
-    }
-
-    /// 内容の版番号。編集・Undo・Redoで増える。
-    pub fn version(&self) -> u64 {
-        self.version
+        self.defer_rebuild = false;
+        self.version = version.wrapping_add(1);
+        self.maybe_rebuild();
     }
 
     /// `from` 以降で最初に一致する範囲を返す。末尾までなければ先頭へ回り込む。
@@ -486,44 +1344,139 @@ impl Buffer {
     /// 一致範囲は `(開始, 終了)` で、終了は一致文字列の直後。
     pub fn find_next(&self, query: &str, case_sensitive: bool, from: Pos) -> Option<(Pos, Pos)> {
         let from = self.clamp_pos(from);
-        let matches = self.find_all(query, case_sensitive);
-        matches
-            .iter()
-            .find(|(start, _)| *start >= from)
-            .or_else(|| matches.first())
-            .copied()
+        let mut first = None;
+        let mut found = None;
+        self.scan_matches(query, case_sensitive, &mut |start, end, _, _| {
+            if first.is_none() {
+                first = Some((start, end));
+            }
+            if start >= from {
+                found = Some((start, end));
+                return false; // 見つけたら走査を止める
+            }
+            true
+        });
+        found.or(first)
     }
 
     /// `from` より前で最後に一致する範囲を返す。先頭までなければ末尾へ回り込む。
     /// クエリの制約は `find_next` と同じ。
     pub fn find_prev(&self, query: &str, case_sensitive: bool, from: Pos) -> Option<(Pos, Pos)> {
         let from = self.clamp_pos(from);
-        let matches = self.find_all(query, case_sensitive);
-        matches
-            .iter()
-            .rev()
-            .find(|(start, _)| *start < from)
-            .or_else(|| matches.last())
-            .copied()
+        let mut last_before = None;
+        let mut last = None;
+        self.scan_matches(query, case_sensitive, &mut |start, end, _, _| {
+            if start < from {
+                last_before = Some((start, end));
+            }
+            last = Some((start, end));
+            true
+        });
+        last_before.or(last)
     }
 
-    /// 全ての一致（重ならないもの）を文書順に返す。
-    fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<(Pos, Pos)> {
-        let mut out = Vec::new();
+    /// 全ての一致（重ならないもの）を文書順にコールバックへ渡す。
+    /// 引数は（開始, 終了, 開始バイトオフセット, 一致テキスト）。
+    /// コールバックが `false` を返したら走査を止める。
+    fn scan_matches(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        callback: &mut dyn FnMut(Pos, Pos, usize, &str) -> bool,
+    ) {
         if query.is_empty() || query.contains(['\n', '\r']) {
-            return out;
+            return;
         }
         let query_chars: Vec<char> = query.chars().collect();
-        for (line_idx, line) in self.lines.iter().enumerate() {
-            let line_chars: Vec<char> = line.chars().collect();
-            for start in match_starts(&line_chars, &query_chars, case_sensitive) {
-                out.push((
-                    Pos::new(line_idx, start),
-                    Pos::new(line_idx, start + query_chars.len()),
-                ));
-            }
+        if case_sensitive {
+            // クエリに改行がないので一致がチャンクを跨ぐことはない。
+            // チャンク単位の文字列検索（memchr 系）で高速に探す。
+            self.rope.scan_chunks(&mut |chunk, base_line, base_byte| {
+                let text = &chunk.text;
+                let mut search_from = 0usize;
+                // 行・列の追跡は前回位置から進める（チャンク内を 1 回だけ走査）。
+                let mut scanned = 0usize;
+                let mut line = base_line;
+                let mut line_start = 0usize;
+                while let Some(found) = text[search_from..].find(query) {
+                    let byte = search_from + found;
+                    for (index, ch) in text[scanned..byte].char_indices() {
+                        if ch == '\n' {
+                            line += 1;
+                            line_start = scanned + index + 1;
+                        }
+                    }
+                    scanned = byte;
+                    let col = text[line_start..byte].chars().count();
+                    let start = Pos::new(line, col);
+                    let end = Pos::new(line, col + query_chars.len());
+                    if !callback(
+                        start,
+                        end,
+                        base_byte + byte,
+                        &text[byte..byte + query.len()],
+                    ) {
+                        return false;
+                    }
+                    search_from = byte + query.len();
+                }
+                true
+            });
+        } else {
+            // 大文字小文字を区別しない場合は行単位で文字を照合する。
+            let mut window: VecDeque<char> = VecDeque::with_capacity(query_chars.len());
+            let mut keep_going = true;
+            self.rope.scan_chunks(&mut |chunk, base_line, base_byte| {
+                if !keep_going {
+                    return false;
+                }
+                let text = &chunk.text;
+                let mut line = base_line;
+                let mut line_start = 0usize;
+                loop {
+                    let line_end = match text[line_start..].find('\n') {
+                        Some(pos) => line_start + pos,
+                        None => text.len(),
+                    };
+                    let line_text = &text[line_start..line_end];
+                    window.clear();
+                    for (col, ch) in line_text.chars().enumerate() {
+                        window.push_back(ch);
+                        if window.len() > query_chars.len() {
+                            window.pop_front();
+                        }
+                        if window.len() == query_chars.len()
+                            && window
+                                .iter()
+                                .zip(query_chars.iter())
+                                .all(|(&a, &b)| chars_equal(a, b, false))
+                        {
+                            let start_col = col + 1 - query_chars.len();
+                            let byte_in_line = byte_index(line_text, start_col);
+                            let matched = &line_text[byte_in_line..byte_index(line_text, col + 1)];
+                            let start = Pos::new(line, start_col);
+                            let end = Pos::new(line, col + 1);
+                            if !callback(start, end, base_byte + line_start + byte_in_line, matched)
+                            {
+                                keep_going = false;
+                                return false;
+                            }
+                            // 重ならない一致だけを数える。
+                            window.clear();
+                        }
+                    }
+                    if line_end >= text.len() {
+                        break;
+                    }
+                    line += 1;
+                    line_start = line_end + 1;
+                    if line_start >= text.len() {
+                        break;
+                    }
+                }
+                true
+            });
         }
-        out
     }
 
     /// 全ての一致を置換し、置換件数を返す。1 回の Undo でまとめて戻せる。
@@ -534,49 +1487,65 @@ impl Buffer {
         if query.is_empty() || query.contains(['\n', '\r']) {
             return 0;
         }
-        let query_chars: Vec<char> = query.chars().collect();
-        let replacement = normalize_newlines(replacement);
-
-        // 先に件数を数え、0 件なら Undo 履歴に触れない。
-        let mut per_line: Vec<Vec<usize>> = Vec::with_capacity(self.lines.len());
-        let mut total = 0usize;
-        for line in &self.lines {
-            let line_chars: Vec<char> = line.chars().collect();
-            let starts = match_starts(&line_chars, &query_chars, case_sensitive);
-            total += starts.len();
-            per_line.push(starts);
-        }
-        if total == 0 {
+        let replacement = normalize_newlines_cow(replacement);
+        // (開始, 終了, 開始バイト, 一致テキスト)
+        let mut matches: Vec<(Pos, Pos, usize, Arc<str>)> = Vec::new();
+        // 大文字小文字を区別する場合は一致テキストが全て同じなので共有する。
+        let shared_deleted: Option<Arc<str>> = case_sensitive.then(|| Arc::from(query));
+        self.scan_matches(query, case_sensitive, &mut |start, end, byte, matched| {
+            let deleted = match &shared_deleted {
+                Some(shared) => Arc::clone(shared),
+                None => Arc::from(matched),
+            };
+            matches.push((start, end, byte, deleted));
+            true
+        });
+        if matches.is_empty() {
             return 0;
         }
+        let total = matches.len();
+        let first_line = matches[0].0.line;
+        let cursor_before = self.cursor;
+        let anchor_before = self.anchor;
+        let inserted: Arc<str> = Arc::from(replacement.as_ref());
 
-        self.push_undo();
-
-        let mut new_lines: Vec<String> = Vec::with_capacity(self.lines.len());
-        for (line, starts) in self.lines.iter().zip(per_line.iter()) {
-            if starts.is_empty() {
-                new_lines.push(line.clone());
-                continue;
-            }
-            let line_chars: Vec<char> = line.chars().collect();
-            let mut rebuilt = String::new();
-            let mut pos = 0usize;
-            for &start in starts {
-                rebuilt.extend(&line_chars[pos..start]);
-                rebuilt.push_str(&replacement);
-                pos = start + query_chars.len();
-            }
-            rebuilt.extend(&line_chars[pos..]);
-            // 置換文字列に改行が含まれうるので行に分割し直す。
-            new_lines.extend(rebuilt.split('\n').map(str::to_owned));
+        let mut edits = Vec::with_capacity(total);
+        let mut delta: isize = 0;
+        for (_, _, byte, deleted) in &matches {
+            edits.push(Edit {
+                start_before: *byte,
+                start_after: (*byte as isize + delta) as usize,
+                deleted: Arc::clone(deleted),
+                inserted: Arc::clone(&inserted),
+            });
+            delta += replacement.len() as isize - deleted.len() as isize;
         }
-        self.char_count =
-            new_lines.iter().map(|l| char_len(l)).sum::<usize>() + new_lines.len() - 1;
-        self.lines = new_lines;
-        self.version = self.version.wrapping_add(1);
-        self.cursor = self.clamp_pos(self.cursor);
+
+        // 後ろから適用すれば前の一致位置はずれない。
+        let version = self.version;
+        self.defer_rebuild = true;
+        for (start, end, _, _) in matches.iter().rev() {
+            self.replace_range_inner(*start, *end, &replacement);
+        }
+        self.defer_rebuild = false;
+        self.version = version.wrapping_add(1);
+        self.maybe_rebuild();
+
+        self.cursor = self.clamp_pos(cursor_before);
         self.anchor = None;
         self.goal_col = None;
+        push_capped(
+            &mut self.undo_stack,
+            EditRecord {
+                edits,
+                cursor_before,
+                anchor_before,
+                cursor_after: self.cursor,
+                anchor_after: None,
+            },
+        );
+        self.redo_stack.clear();
+        self.note_edit(first_line);
         total
     }
 
@@ -598,7 +1567,7 @@ impl Buffer {
     }
 
     /// 行操作共通の適用: 1 回の Undo で戻せるように記録し、
-    /// `replace_range_inner` 経由で `char_count` / `version` を更新したうえで
+    /// `replace_range_inner` 経由で版番号を更新したうえで
     /// カーソル・選択を操作後の位置へ置く。
     fn apply_line_edit(
         &mut self,
@@ -608,11 +1577,31 @@ impl Buffer {
         cursor: Pos,
         anchor: Option<Pos>,
     ) {
-        self.push_undo();
+        let start_byte = self.rope.pos_to_byte(start);
+        let deleted = self.range_text(start, end);
+        let cursor_before = self.cursor;
+        let anchor_before = self.anchor;
         self.replace_range_inner(start, end, text);
         self.cursor = self.clamp_pos(cursor);
-        self.anchor = anchor.map(|p| self.clamp_pos(p));
+        self.anchor = anchor.map(|pos| self.clamp_pos(pos));
         self.goal_col = None;
+        push_capped(
+            &mut self.undo_stack,
+            EditRecord {
+                edits: vec![Edit {
+                    start_before: start_byte,
+                    start_after: start_byte,
+                    deleted: Arc::from(deleted),
+                    inserted: Arc::from(text),
+                }],
+                cursor_before,
+                anchor_before,
+                cursor_after: self.cursor,
+                anchor_after: self.anchor,
+            },
+        );
+        self.redo_stack.clear();
+        self.note_edit(start.line);
     }
 
     /// 現在行、または選択範囲に含まれる行全体を下に複製する。
@@ -620,8 +1609,8 @@ impl Buffer {
     pub fn duplicate_lines(&mut self) {
         let (first, last) = self.selected_line_range();
         let count = last - first + 1;
-        let block = self.lines[first..=last].join("\n");
-        let insert_at = Pos::new(last, char_len(&self.lines[last]));
+        let block = self.range_text(Pos::new(first, 0), Pos::new(last, self.line_char_len(last)));
+        let insert_at = Pos::new(last, self.line_char_len(last));
         let shift = |pos: Pos| Pos::new(pos.line + count, pos.col);
         let cursor = shift(self.cursor);
         let anchor = self.anchor.map(shift);
@@ -637,32 +1626,26 @@ impl Buffer {
             return;
         }
         let (first, last) = self.selected_line_range();
-        let max_down = (self.lines.len() - 1 - last) as isize;
+        let max_down = (self.line_count() - 1 - last) as isize;
         let actual = delta.clamp(-(first as isize), max_down);
         if actual == 0 {
             return;
         }
         let (range_first, range_last, new_text) = if actual < 0 {
             let top = (first as isize + actual) as usize;
-            let mut rows: Vec<&str> = self.lines[first..=last]
-                .iter()
-                .map(String::as_str)
-                .collect();
-            rows.extend(self.lines[top..first].iter().map(String::as_str));
+            let mut rows: Vec<&str> = (first..=last).map(|i| self.rope.line(i)).collect();
+            rows.extend((top..first).map(|i| self.rope.line(i)));
             (top, last, rows.join("\n"))
         } else {
             let bottom = (last as isize + actual) as usize;
-            let mut rows: Vec<&str> = self.lines[last + 1..=bottom]
-                .iter()
-                .map(String::as_str)
-                .collect();
-            rows.extend(self.lines[first..=last].iter().map(String::as_str));
+            let mut rows: Vec<&str> = (last + 1..=bottom).map(|i| self.rope.line(i)).collect();
+            rows.extend((first..=last).map(|i| self.rope.line(i)));
             (first, bottom, rows.join("\n"))
         };
         let shift = |pos: Pos| Pos::new((pos.line as isize + actual) as usize, pos.col);
         let cursor = shift(self.cursor);
         let anchor = self.anchor.map(shift);
-        let end = Pos::new(range_last, char_len(&self.lines[range_last]));
+        let end = Pos::new(range_last, self.line_char_len(range_last));
         self.apply_line_edit(Pos::new(range_first, 0), end, &new_text, cursor, anchor);
     }
 
@@ -682,8 +1665,11 @@ impl Buffer {
         }
 
         let (first, last) = self.selected_line_range();
+        let lines: Vec<String> = (first..=last)
+            .map(|i| self.rope.line(i).to_owned())
+            .collect();
         let is_blank = |line: &str| line.trim().is_empty();
-        if self.lines[first..=last].iter().all(|l| is_blank(l)) {
+        if lines.iter().all(|l| is_blank(l)) {
             return;
         }
 
@@ -717,20 +1703,20 @@ impl Buffer {
                 _ => unreachable!(),
             }
         };
-        let all_commented = self.lines[first..=last]
+        let all_commented = lines
             .iter()
             .filter(|l| !is_blank(l))
             .all(|l| is_commented(l));
-        let min_indent = self.lines[first..=last]
+        let min_indent = lines
             .iter()
             .filter(|l| !is_blank(l))
             .map(|l| indent_char_len(l))
             .min()
             .unwrap_or(0);
 
-        let mut new_lines: Vec<String> = Vec::with_capacity(last - first + 1);
-        let mut shifts: Vec<Option<Shift>> = Vec::with_capacity(last - first + 1);
-        for line in &self.lines[first..=last] {
+        let mut new_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut shifts: Vec<Option<Shift>> = Vec::with_capacity(lines.len());
+        for line in &lines {
             if is_blank(line) {
                 new_lines.push(line.clone());
                 shifts.push(None);
@@ -808,7 +1794,7 @@ impl Buffer {
         };
         let cursor = map_pos(self.cursor);
         let anchor = self.anchor.map(map_pos);
-        let end = Pos::new(last, char_len(&self.lines[last]));
+        let end = Pos::new(last, self.line_char_len(last));
         self.apply_line_edit(
             Pos::new(first, 0),
             end,
@@ -822,15 +1808,15 @@ impl Buffer {
     /// カーソルは同じ行位置の次行へ（最終行を消した場合は前行へ）移り、
     /// 列は可能な範囲で維持される。選択は解除される。
     pub fn delete_lines(&mut self) {
-        if self.lines.len() == 1 && self.lines[0].is_empty() {
+        if self.line_count() == 1 && self.rope.line(0).is_empty() {
             return;
         }
         let (first, last) = self.selected_line_range();
         let col = self.cursor.col;
-        if first == 0 && last == self.lines.len() - 1 {
+        if first == 0 && last == self.line_count() - 1 {
             let end = self.end_pos();
             self.apply_line_edit(Pos::ZERO, end, "", Pos::ZERO, None);
-        } else if last + 1 < self.lines.len() {
+        } else if last + 1 < self.line_count() {
             // 次行の行頭まで消すことで改行ごと取り除く。
             self.apply_line_edit(
                 Pos::new(first, 0),
@@ -842,7 +1828,7 @@ impl Buffer {
         } else {
             // 最終行まで消す場合は前行末からの改行ごと取り除く。
             let prev = first - 1;
-            let start = Pos::new(prev, char_len(&self.lines[prev]));
+            let start = Pos::new(prev, self.line_char_len(prev));
             let end = self.end_pos();
             self.apply_line_edit(start, end, "", Pos::new(prev, col), None);
         }
@@ -852,8 +1838,8 @@ impl Buffer {
     /// インデントは現在行に合わせる。選択は解除される。
     pub fn insert_line_below(&mut self) {
         let line = self.cursor.line;
-        let indent = leading_indent(&self.lines[line]);
-        let at = Pos::new(line, char_len(&self.lines[line]));
+        let indent = leading_indent(self.rope.line(line));
+        let at = Pos::new(line, self.line_char_len(line));
         let cursor = Pos::new(line + 1, char_len(&indent));
         self.apply_line_edit(at, at, &format!("\n{indent}"), cursor, None);
     }
@@ -862,63 +1848,73 @@ impl Buffer {
     /// インデントは現在行に合わせる。選択は解除される。
     pub fn insert_line_above(&mut self) {
         let line = self.cursor.line;
-        let indent = leading_indent(&self.lines[line]);
+        let indent = leading_indent(self.rope.line(line));
         let at = Pos::new(line, 0);
         let cursor = Pos::new(line, char_len(&indent));
         self.apply_line_edit(at, at, &format!("{indent}\n"), cursor, None);
     }
 
     /// 位置を文字オフセット（文書先頭からの文字数、行間の `\n` を含む）に変換する。
-    /// 範囲外の位置はクランプされる。
+    /// 範囲外の位置はクランプされる。O(log n + チャンク内走査)。
     pub fn pos_to_offset(&self, pos: Pos) -> usize {
-        let pos = self.clamp_pos(pos);
-        self.lines[..pos.line]
-            .iter()
-            .map(|l| char_len(l) + 1)
-            .sum::<usize>()
-            + pos.col
+        self.rope.pos_to_char_offset(self.clamp_pos(pos))
     }
 
     /// 文字オフセットを位置に変換する。範囲外は文書末尾にクランプされる。
     /// 改行文字自体のオフセットはその行の行末を指す。
     pub fn offset_to_pos(&self, offset: usize) -> Pos {
-        let mut remaining = offset;
-        for (i, line) in self.lines.iter().enumerate() {
-            let len = char_len(line);
-            if remaining <= len {
-                return Pos::new(i, remaining);
-            }
-            remaining -= len + 1;
-        }
-        self.end_pos()
+        self.rope.char_offset_to_pos(offset)
+    }
+
+    /// 位置を UTF-16 オフセット（IME 用）に変換する。全文コピーはしない。
+    pub fn pos_to_utf16_offset(&self, pos: Pos) -> usize {
+        self.rope.pos_to_utf16_offset(self.clamp_pos(pos))
+    }
+
+    /// UTF-16 オフセットを位置に変換する。サロゲートペアの途中は
+    /// その文字の直後に丸める。全文コピーはしない。
+    pub fn utf16_offset_to_pos(&self, index: usize) -> Pos {
+        self.rope.utf16_offset_to_pos(index)
+    }
+
+    /// UTF-16 範囲のテキストと、クランプ済みの範囲を返す（IME の
+    /// `text_for_range` 用）。範囲外は全文長にクランプされ、
+    /// サロゲートペアの途中は文字の直後に丸めて切り取る。
+    pub fn utf16_range_text(&self, range: Range<usize>) -> (String, Range<usize>) {
+        let len = self.utf16_len();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        let byte_start = self.rope.utf16_to_byte(start);
+        let byte_end = self.rope.utf16_to_byte(end).max(byte_start);
+        (self.rope.collect_range(byte_start, byte_end), start..end)
     }
 
     fn end_pos(&self) -> Pos {
-        let last = self.lines.len() - 1;
-        Pos::new(last, char_len(&self.lines[last]))
+        self.rope.end_pos()
     }
 
     fn clamp_pos(&self, pos: Pos) -> Pos {
-        let line = pos.line.min(self.lines.len() - 1);
-        Pos::new(line, pos.col.min(char_len(&self.lines[line])))
+        let line = pos.line.min(self.line_count() - 1);
+        Pos::new(line, pos.col.min(self.line_char_len(line)))
     }
 }
 
-fn push_capped(stack: &mut Vec<Snapshot>, snapshot: Snapshot) {
-    stack.push(snapshot);
-    // 件数と合計バイトの両方で古いものから捨てる（最低1件は残す）。
-    let mut total: usize = stack.iter().map(|s| s.text.len()).sum();
-    while stack.len() > 1 && (stack.len() > UNDO_LIMIT || total > UNDO_BYTE_LIMIT) {
-        total -= stack[0].text.len();
-        stack.remove(0);
+/// `start` に `text`（正規化済み）を挿入したときの挿入末尾位置。
+fn insertion_end(start: Pos, text: &str) -> Pos {
+    match text.rfind('\n') {
+        None => Pos::new(start.line, start.col + char_len(text)),
+        Some(last_newline) => Pos::new(
+            start.line + text.matches('\n').count(),
+            char_len(&text[last_newline + 1..]),
+        ),
     }
 }
 
-fn normalize_newlines(text: &str) -> String {
+fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 fn char_len(s: &str) -> usize {
@@ -943,32 +1939,12 @@ fn byte_index(s: &str, col: usize) -> usize {
 fn chars_equal(a: char, b: char, case_sensitive: bool) -> bool {
     if case_sensitive {
         a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
     } else {
         // 小文字化して比較する（日本語などケースのない文字はそのまま一致）。
         a.to_lowercase().eq(b.to_lowercase())
     }
-}
-
-/// `line` 内で `query` に一致する開始位置（文字インデックス、重ならないもの）を返す。
-fn match_starts(line: &[char], query: &[char], case_sensitive: bool) -> Vec<usize> {
-    let mut starts = Vec::new();
-    if query.is_empty() || query.len() > line.len() {
-        return starts;
-    }
-    let mut i = 0usize;
-    while i + query.len() <= line.len() {
-        if line[i..i + query.len()]
-            .iter()
-            .zip(query.iter())
-            .all(|(&a, &b)| chars_equal(a, b, case_sensitive))
-        {
-            starts.push(i);
-            i += query.len();
-        } else {
-            i += 1;
-        }
-    }
-    starts
 }
 
 #[cfg(test)]
@@ -1706,5 +2682,508 @@ mod tests {
         for offset in 0..=buf.char_count() {
             assert_eq!(buf.pos_to_offset(buf.offset_to_pos(offset)), offset);
         }
+    }
+
+    // ---- rope バッファ追加テスト ----
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+
+        fn pos(&mut self, buf: &Buffer) -> Pos {
+            let line = self.below(buf.line_count());
+            let col = self.below(buf.line(line).chars().count() + 1);
+            Pos::new(line, col)
+        }
+    }
+
+    fn model_splice(model: &str, start: Pos, end: Pos, text: &str) -> String {
+        let to_offset = |pos: Pos| -> usize {
+            model
+                .split('\n')
+                .take(pos.line)
+                .map(|line| line.chars().count() + 1)
+                .sum::<usize>()
+                + pos.col
+        };
+        let chars: Vec<char> = model.chars().collect();
+        let mut out: String = chars[..to_offset(start)].iter().collect();
+        out.push_str(text);
+        out.extend(&chars[to_offset(end)..]);
+        out
+    }
+
+    #[test]
+    fn random_edits_match_string_model() {
+        // 複数チャンクになる大きさの初期文書（日本語・絵文字混じり）。
+        let mut initial = String::new();
+        for i in 0..300 {
+            initial.push_str(&format!("行{i} 日本語テキスト 😀 value_{i}\n"));
+        }
+        let mut buf = Buffer::from_string(initial.clone());
+        assert!(buf.chunk_count() > 1);
+        let mut model = initial;
+        let mut history: Vec<String> = vec![model.clone()];
+        let mut history_index = 0usize;
+        let pieces = [
+            "a",
+            "bc",
+            "日本語",
+            "😀🎉",
+            "\n",
+            "x\ny\nz",
+            "  indent",
+            "東京タワー",
+            "e\u{301}",
+            "長いテキストです。長いテキストです。長いテキストです。長いテキストです。長いテキストです。",
+        ];
+        let mut rng = TestRng(0x1234_5678_9abc_def0);
+
+        for step in 0..2000 {
+            // 文書が膨らみすぎたら全削除して続ける。
+            if model.len() > 60_000 {
+                buf.select_all();
+                buf.insert_text("");
+                model = String::new();
+                history.truncate(history_index + 1);
+                history.push(model.clone());
+                history_index += 1;
+                while history.len() > UNDO_LIMIT + 1 {
+                    history.remove(0);
+                    history_index -= 1;
+                }
+            }
+            match rng.below(10) {
+                0..=5 => {
+                    // 置換（挿入・削除を含む）
+                    let a = rng.pos(&buf);
+                    let b = rng.pos(&buf);
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    let text = pieces[rng.below(pieces.len())];
+                    if start == end && text.is_empty() {
+                        continue;
+                    }
+                    buf.replace_range(start, end, text, true);
+                    model = model_splice(&model, start, end, text);
+                    history.truncate(history_index + 1);
+                    history.push(model.clone());
+                    history_index += 1;
+                    while history.len() > UNDO_LIMIT + 1 {
+                        history.remove(0);
+                        history_index -= 1;
+                    }
+                }
+                6 => {
+                    let expected = history_index > 0;
+                    assert_eq!(buf.undo(), expected, "step {step}");
+                    if expected {
+                        history_index -= 1;
+                        model = history[history_index].clone();
+                    }
+                }
+                7 => {
+                    let expected = history_index + 1 < history.len();
+                    assert_eq!(buf.redo(), expected, "step {step}");
+                    if expected {
+                        history_index += 1;
+                        model = history[history_index].clone();
+                    }
+                }
+                8 => {
+                    // 検索が素朴なモデルと一致するか。
+                    let query = ["日本", "value_1", "😀", "存在しない"][rng.below(4)];
+                    let from = rng.pos(&buf);
+                    let mut matches = Vec::new();
+                    for (line_index, line) in model.split('\n').enumerate() {
+                        let chars: Vec<char> = line.chars().collect();
+                        let query_chars: Vec<char> = query.chars().collect();
+                        let mut i = 0;
+                        while i + query_chars.len() <= chars.len() {
+                            if chars[i..i + query_chars.len()] == query_chars[..] {
+                                matches.push((
+                                    Pos::new(line_index, i),
+                                    Pos::new(line_index, i + query_chars.len()),
+                                ));
+                                i += query_chars.len();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    let expected_next = matches
+                        .iter()
+                        .find(|(start, _)| *start >= from)
+                        .or_else(|| matches.first())
+                        .copied();
+                    assert_eq!(
+                        buf.find_next(query, true, from),
+                        expected_next,
+                        "step {step}"
+                    );
+                    let expected_prev = matches
+                        .iter()
+                        .rev()
+                        .find(|(start, _)| *start < from)
+                        .or_else(|| matches.last())
+                        .copied();
+                    assert_eq!(
+                        buf.find_prev(query, true, from),
+                        expected_prev,
+                        "step {step}"
+                    );
+                }
+                _ => {
+                    // 行操作（モデルは行単位で追う）
+                    let line = rng.below(buf.line_count());
+                    buf.set_cursor(Pos::new(line, 0), false);
+                    match rng.below(3) {
+                        0 => {
+                            buf.duplicate_lines();
+                            let mut lines: Vec<&str> = model.split('\n').collect();
+                            let duplicated = lines[line];
+                            lines.insert(line + 1, duplicated);
+                            model = lines.join("\n");
+                        }
+                        1 => {
+                            buf.delete_lines();
+                            let mut lines: Vec<&str> = model.split('\n').collect();
+                            if lines.len() == 1 && lines[0].is_empty() {
+                                continue;
+                            }
+                            lines.remove(line);
+                            if lines.is_empty() {
+                                lines.push("");
+                            }
+                            model = lines.join("\n");
+                        }
+                        _ => {
+                            buf.insert_line_below();
+                            let indent: String = model
+                                .split('\n')
+                                .nth(line)
+                                .unwrap_or("")
+                                .chars()
+                                .take_while(|c| *c == ' ' || *c == '\t')
+                                .collect();
+                            let mut lines: Vec<String> =
+                                model.split('\n').map(str::to_owned).collect();
+                            lines.insert(line + 1, indent);
+                            model = lines.join("\n");
+                        }
+                    }
+                    history.truncate(history_index + 1);
+                    history.push(model.clone());
+                    history_index += 1;
+                    while history.len() > UNDO_LIMIT + 1 {
+                        history.remove(0);
+                        history_index -= 1;
+                    }
+                }
+            }
+
+            assert_eq!(buf.text(), model, "step {step}");
+            assert_eq!(buf.char_count(), model.chars().count(), "step {step}");
+            assert_eq!(buf.byte_count(), model.len(), "step {step}");
+            assert_eq!(
+                buf.utf16_len(),
+                model.chars().map(char::len_utf16).sum::<usize>(),
+                "step {step}"
+            );
+            assert_eq!(buf.line_count(), model.split('\n').count(), "step {step}");
+            assert_eq!(
+                buf.max_line_chars(),
+                model
+                    .split('\n')
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(0),
+                "step {step}"
+            );
+            let line_index = rng.below(buf.line_count());
+            assert_eq!(
+                buf.line(line_index),
+                model.split('\n').nth(line_index).unwrap(),
+                "step {step}"
+            );
+            let offset = rng.below(buf.char_count() + 1);
+            assert_eq!(
+                buf.pos_to_offset(buf.offset_to_pos(offset)),
+                offset,
+                "step {step}"
+            );
+            let pos = rng.pos(&buf);
+            assert_eq!(
+                buf.utf16_offset_to_pos(buf.pos_to_utf16_offset(pos)),
+                pos,
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_string_matches_from_text_and_normalizes() {
+        let text = "a\r\nb\rc\n日本語😀\n".repeat(500);
+        let from_string = Buffer::from_string(text.clone());
+        let from_text = Buffer::from_text(&text);
+        assert_eq!(from_string.text(), from_text.text());
+        assert_eq!(from_string.line_count(), from_text.line_count());
+        assert!(!from_string.text().contains('\r'));
+
+        let small = Buffer::from_string("短い".to_string());
+        assert_eq!(small.text(), "短い");
+        assert_eq!(Buffer::from_string(String::new()).line_count(), 1);
+        assert_eq!(Buffer::from_string(String::new()).text(), "");
+    }
+
+    #[test]
+    fn large_document_line_access_and_edits() {
+        let mut text = String::new();
+        for i in 0..50_000 {
+            text.push_str(&format!("line {i} 日本語\n"));
+        }
+        let mut buf = Buffer::from_string(text);
+        assert_eq!(buf.line_count(), 50_001);
+        assert_eq!(buf.line(0), "line 0 日本語");
+        assert_eq!(buf.line(49_999), "line 49999 日本語");
+        assert_eq!(buf.line(50_000), "");
+        // チャンク化されている（行数よりずっと少ない）。
+        assert!(buf.chunk_count() > 10);
+        assert!(buf.chunk_count() < 5_000);
+
+        buf.set_cursor(Pos::new(25_000, 5), false);
+        buf.insert_text("挿入");
+        assert_eq!(buf.line(25_000), "line 挿入25000 日本語");
+        assert!(buf.undo());
+        assert_eq!(buf.line(25_000), "line 25000 日本語");
+
+        // チャンクを跨ぐ範囲削除と Undo。
+        buf.replace_range(Pos::new(10, 0), Pos::new(40_000, 0), "", true);
+        assert_eq!(buf.line_count(), 10_011);
+        assert_eq!(buf.line(10), "line 40000 日本語");
+        assert!(buf.undo());
+        assert_eq!(buf.line_count(), 50_001);
+        assert_eq!(buf.line(40_000), "line 40000 日本語");
+        assert!(buf.redo());
+        assert_eq!(buf.line_count(), 10_011);
+    }
+
+    #[test]
+    fn undo_history_is_not_byte_capped_for_small_edits() {
+        // 大きな文書への 1 文字入力は、全文スナップショット時代と違い
+        // バイト上限で履歴が切り捨てられない（200 件まで戻れる）。
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("let value_{i} = compute(); // コメント\n"));
+        }
+        let mut buf = Buffer::from_string(text);
+        buf.set_cursor(Pos::new(10_000, 0), false);
+        for _ in 0..250 {
+            buf.insert_text("x");
+        }
+        let mut undone = 0;
+        while buf.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, UNDO_LIMIT);
+    }
+
+    #[test]
+    fn ime_marked_text_amends_undo_record() {
+        let mut buf = Buffer::from_text("hello");
+        buf.set_cursor(Pos::new(0, 5), false);
+        // 変換開始（記録あり）→ 変換中差し替え（記録なし）→ 確定（記録なし）
+        buf.replace_range(Pos::new(0, 5), Pos::new(0, 5), "か", true);
+        buf.replace_range(Pos::new(0, 5), Pos::new(0, 6), "漢字", false);
+        buf.replace_range(Pos::new(0, 5), Pos::new(0, 7), "漢字変換", false);
+        assert_eq!(buf.text(), "hello漢字変換");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.cursor(), Pos::new(0, 5));
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello漢字変換");
+
+        // 変換を空にして確定した場合も 1 回で戻れる。
+        let mut buf = Buffer::from_text("ab");
+        buf.set_cursor(Pos::new(0, 2), false);
+        buf.replace_range(Pos::new(0, 2), Pos::new(0, 2), "か", true);
+        buf.replace_range(Pos::new(0, 2), Pos::new(0, 3), "", false);
+        assert_eq!(buf.text(), "ab");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ab");
+        assert!(!buf.undo());
+    }
+
+    #[test]
+    fn replace_all_many_matches_single_undo() {
+        let mut text = String::new();
+        for i in 0..5_000 {
+            text.push_str(&format!("Foo foo FOO {i}\n"));
+        }
+        let original = text.clone();
+        let mut buf = Buffer::from_string(text);
+        assert_eq!(buf.replace_all("foo", "bar\nbaz", false), 15_000);
+        assert_eq!(buf.line_count(), 20_001);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), original);
+        assert!(buf.redo());
+        assert_eq!(buf.line(0), "bar");
+        assert_eq!(buf.line(1), "baz bar");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), original);
+        assert!(!buf.undo());
+    }
+
+    #[test]
+    fn utf16_conversions_with_emoji() {
+        let buf = Buffer::from_text("a😀b\n日本語🎉c");
+        // a(1) 😀(2) b(1) \n(1) 日 本 語 🎉(2) c
+        assert_eq!(buf.utf16_len(), 1 + 2 + 1 + 1 + 3 + 2 + 1);
+        assert_eq!(buf.pos_to_utf16_offset(Pos::ZERO), 0);
+        assert_eq!(buf.pos_to_utf16_offset(Pos::new(0, 1)), 1);
+        assert_eq!(buf.pos_to_utf16_offset(Pos::new(0, 2)), 3);
+        assert_eq!(buf.pos_to_utf16_offset(Pos::new(1, 0)), 5);
+        assert_eq!(buf.pos_to_utf16_offset(Pos::new(1, 4)), 10);
+        assert_eq!(buf.utf16_offset_to_pos(0), Pos::ZERO);
+        assert_eq!(buf.utf16_offset_to_pos(1), Pos::new(0, 1));
+        // サロゲートペアの途中は文字の直後に丸める。
+        assert_eq!(buf.utf16_offset_to_pos(2), Pos::new(0, 2));
+        assert_eq!(buf.utf16_offset_to_pos(3), Pos::new(0, 2));
+        assert_eq!(buf.utf16_offset_to_pos(9), Pos::new(1, 4));
+        assert_eq!(buf.utf16_offset_to_pos(999), Pos::new(1, 5));
+        // 全位置で往復する。
+        for line in 0..buf.line_count() {
+            for col in 0..=buf.line(line).chars().count() {
+                let pos = Pos::new(line, col);
+                assert_eq!(buf.utf16_offset_to_pos(buf.pos_to_utf16_offset(pos)), pos);
+            }
+        }
+        let (text, range) = buf.utf16_range_text(1..4);
+        assert_eq!(text, "😀b");
+        assert_eq!(range, 1..4);
+        let (text, range) = buf.utf16_range_text(2..999);
+        assert_eq!(text, "b\n日本語🎉c");
+        assert_eq!(range, 2..buf.utf16_len());
+        let (text, _) = buf.utf16_range_text(3..3);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn max_line_chars_tracks_edits() {
+        let mut buf = Buffer::from_text("abc\n日本語日本語\nx");
+        assert_eq!(buf.max_line_chars(), 6);
+        buf.set_cursor(Pos::new(1, 0), false);
+        buf.delete_lines();
+        assert_eq!(buf.max_line_chars(), 3);
+        assert!(buf.undo());
+        assert_eq!(buf.max_line_chars(), 6);
+        buf.set_cursor(Pos::new(2, 1), false);
+        buf.insert_text("12345678");
+        assert_eq!(buf.max_line_chars(), 9);
+    }
+
+    #[test]
+    fn edited_line_floor_reports_min_line() {
+        let mut buf = Buffer::from_text("a\nb\nc\nd\ne");
+        let v0 = buf.version();
+        assert_eq!(buf.edited_line_floor(v0), None);
+        buf.set_cursor(Pos::new(3, 0), false);
+        buf.insert_text("x");
+        let v1 = buf.version();
+        assert_eq!(buf.edited_line_floor(v0), Some(3));
+        buf.set_cursor(Pos::new(1, 0), false);
+        buf.insert_text("y");
+        assert_eq!(buf.edited_line_floor(v0), Some(1));
+        assert_eq!(buf.edited_line_floor(v1), Some(1));
+        assert_eq!(buf.edited_line_floor(buf.version()), None);
+        // Undo も編集として記録される。
+        let v2 = buf.version();
+        assert!(buf.undo());
+        assert_eq!(buf.edited_line_floor(v2), Some(1));
+        // 未来の版（別バッファ等）は全無効化。
+        assert_eq!(buf.edited_line_floor(buf.version() + 10), Some(0));
+
+        // 記録が溢れるほど編集すると古い版は全無効化になる。
+        let mut buf = Buffer::from_text("x");
+        let v0 = buf.version();
+        for _ in 0..(RECENT_EDIT_LIMIT + 10) {
+            buf.set_cursor(Pos::new(0, buf.char_count()), false);
+            buf.insert_text("y");
+        }
+        assert_eq!(buf.edited_line_floor(v0), Some(0));
+    }
+
+    #[test]
+    fn long_single_line() {
+        let line = "あ".repeat(100_000);
+        let mut buf = Buffer::from_string(format!("{line}\nshort"));
+        assert_eq!(buf.line(0).chars().count(), 100_000);
+        assert_eq!(buf.max_line_chars(), 100_000);
+        buf.set_cursor(Pos::new(0, 50_000), false);
+        buf.insert_text("挿");
+        assert_eq!(buf.line(0).chars().count(), 100_001);
+        assert!(buf.undo());
+        assert_eq!(buf.line(0).chars().count(), 100_000);
+        assert_eq!(
+            buf.find_next("short", true, Pos::ZERO),
+            Some((Pos::new(1, 0), Pos::new(1, 5)))
+        );
+    }
+
+    #[test]
+    fn empty_and_trailing_newline_edges() {
+        let mut buf = Buffer::new();
+        assert_eq!(buf.chunk_count(), 0);
+        buf.insert_text("\n\n");
+        assert_eq!(buf.line_count(), 3);
+        assert_eq!(buf.line(2), "");
+        assert_eq!(buf.pos_to_offset(Pos::new(2, 0)), 2);
+        assert_eq!(buf.offset_to_pos(2), Pos::new(2, 0));
+        buf.select_all();
+        buf.backspace();
+        assert_eq!(buf.text(), "");
+        assert_eq!(buf.line_count(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "\n\n");
+    }
+
+    #[test]
+    fn for_each_line_matches_line_access() {
+        for text in ["", "a", "a\n", "a\nb\nc", "\n\n", "日本語\n😀\n"] {
+            let buf = Buffer::from_text(text);
+            let mut seen = Vec::new();
+            buf.for_each_line(0, buf.line_count(), &mut |index, line| {
+                seen.push((index, line.to_owned()));
+                true
+            });
+            let expected: Vec<(usize, String)> = (0..buf.line_count())
+                .map(|i| (i, buf.line(i).to_owned()))
+                .collect();
+            assert_eq!(seen, expected, "text={text:?}");
+        }
+        // 大きな文書の部分範囲と早期終了。
+        let mut text = String::new();
+        for i in 0..10_000 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        let buf = Buffer::from_string(text);
+        let mut seen = Vec::new();
+        buf.for_each_line(9_990, 20_000, &mut |index, line| {
+            seen.push((index, line.to_owned()));
+            seen.len() < 5
+        });
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0], (9_990, "line 9990".to_string()));
+        assert_eq!(seen[4], (9_994, "line 9994".to_string()));
     }
 }

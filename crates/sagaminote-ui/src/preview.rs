@@ -4,6 +4,7 @@
 //! キャッシュし、カーソル点滅などの再描画で再パースしない。
 
 use crate::scrollbar::{self, ScrollTarget};
+use crate::translations::{t, tf};
 use crate::{NoteApp, Palette, editor_font, icon_colored};
 use gpui::{
     Context, ElementId, FontStyle, FontWeight, InteractiveText, IntoElement, ParentElement,
@@ -47,7 +48,7 @@ pub fn render_preview(
                 .flex_shrink_0()
                 .text_sm()
                 .text_color(rgb(palette.muted))
-                .child("（空のドキュメント）"),
+                .child(t("preview.empty_document")),
         );
     }
     for block in blocks.iter() {
@@ -88,6 +89,7 @@ pub fn render_preview(
 fn cached_blocks(app: &NoteApp) -> Rc<Vec<Block>> {
     let tab = app.tab();
     let key = (
+        tab.buffer.id(),
         tab.buffer.version(),
         tab.path
             .as_ref()
@@ -237,7 +239,13 @@ fn render_alert(
     base_dir: Option<&Path>,
     cx: &mut Context<NoteApp>,
 ) -> gpui::AnyElement {
-    let title = kind.title();
+    let title = match kind {
+        AlertKind::Note => t("preview.alert_note"),
+        AlertKind::Tip => t("preview.alert_tip"),
+        AlertKind::Important => t("preview.alert_important"),
+        AlertKind::Warning => t("preview.alert_warning"),
+        AlertKind::Caution => t("preview.alert_caution"),
+    };
     let (icon_name, color) = match (kind, light) {
         (AlertKind::Note, false) => ("info", 0x4493f8),
         (AlertKind::Note, true) => ("info", 0x0969da),
@@ -502,7 +510,10 @@ fn render_image(
             .border_color(rgb(palette.border))
             .text_sm()
             .text_color(rgb(palette.muted))
-            .child(format!("画像: {}", if alt.is_empty() { src } else { alt }))
+            .child(tf(
+                "preview.image",
+                &[("alt", if alt.is_empty() { src } else { alt })],
+            ))
             .into_any_element(),
     }
 }
@@ -525,13 +536,16 @@ fn build_span_text(
     for span in spans {
         let (span_text, is_image) = if let Some(src) = &span.image {
             (
-                format!(
-                    "画像: {}",
-                    if span.text.is_empty() {
-                        src
-                    } else {
-                        &span.text
-                    }
+                tf(
+                    "preview.image",
+                    &[(
+                        "alt",
+                        if span.text.is_empty() {
+                            src
+                        } else {
+                            &span.text
+                        },
+                    )],
                 ),
                 true,
             )
@@ -640,7 +654,7 @@ fn render_spans(
                         if path.is_file() {
                             this.open_path(path, cx);
                         } else {
-                            this.status = format!("リンク先が見つかりません: {url}");
+                            this.status = tf("preview.link_not_found", &[("url", &url)]);
                         }
                     }
                     cx.notify();

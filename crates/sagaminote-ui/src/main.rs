@@ -10,6 +10,7 @@ mod preview;
 mod scrollbar;
 mod titlebar;
 mod tooltip;
+mod translations;
 mod ui;
 
 use sagaminote_config as config;
@@ -41,6 +42,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use textio::{Encoding, Newline};
+use translations::{apply_language_pref, format_commit_date, localize_git_message, t, tf};
 
 // ---------- アイコン（SVG） ----------
 //
@@ -115,6 +117,7 @@ const ICONS: &[(&str, &[u8])] = &[
     ("undo", include_bytes!("../assets/icons/undo.svg")),
     ("diff", include_bytes!("../assets/icons/diff.svg")),
     ("folder", include_bytes!("../assets/icons/folder.svg")),
+    ("language", include_bytes!("../assets/icons/language.svg")),
     (
         "chevron_right",
         include_bytes!("../assets/icons/chevron_right.svg"),
@@ -198,11 +201,25 @@ fn icon_colored(name: &str, color: u32, size_px: f32) -> impl IntoElement {
 /// エディタ本文（プレビュー・差分表示含む）のフォント。
 pub(crate) fn editor_font() -> Font {
     #[cfg(target_os = "windows")]
-    let (family, fallbacks) = ("Consolas", vec!["Meiryo", "Courier New"]);
+    let (family, fallbacks) = (
+        "Consolas",
+        vec!["Meiryo", "Microsoft YaHei", "Malgun Gothic", "Courier New"],
+    );
     #[cfg(target_os = "macos")]
-    let (family, fallbacks) = ("Menlo", vec!["Hiragino Sans"]);
+    let (family, fallbacks) = (
+        "Menlo",
+        vec!["Hiragino Sans", "PingFang SC", "Apple SD Gothic Neo"],
+    );
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (family, fallbacks) = ("DejaVu Sans Mono", vec!["Noto Sans CJK JP", "monospace"]);
+    let (family, fallbacks) = (
+        "DejaVu Sans Mono",
+        vec![
+            "Noto Sans CJK JP",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK KR",
+            "monospace",
+        ],
+    );
     let mut font = gpui::font(family);
     font.fallbacks = Some(FontFallbacks::from_fonts(
         fallbacks.into_iter().map(str::to_string).collect(),
@@ -314,6 +331,8 @@ struct Tab {
     buffer: Buffer,
     path: Option<PathBuf>,
     title: String,
+    /// 無題タブの番号（表示名は現在の言語で組み立てる。ファイルタブは None）
+    untitled_number: Option<usize>,
     encoding: Encoding,
     newline: Newline,
     dirty: bool,
@@ -356,7 +375,8 @@ impl Tab {
         Self {
             buffer: Buffer::new(),
             path: None,
-            title: format!("無題 {number}"),
+            title: tf("common.untitled", &[("number", &number.to_string())]),
+            untitled_number: Some(number),
             encoding,
             newline: Newline::Lf,
             dirty: false,
@@ -372,6 +392,23 @@ impl Tab {
             deleted_notified: false,
             reload_seq: 0,
         }
+    }
+
+    /// 表示用タイトル（無題タブは現在の言語で組み立てるので、
+    /// 言語を切り替えると既存タブの名前も追従する）。
+    fn display_title(&self) -> String {
+        if let Some(number) = self.untitled_number {
+            return tf("common.untitled", &[("number", &number.to_string())]);
+        }
+        // クラッシュ復旧で作られた「復旧したメモ」タブも言語に追従させる
+        if self.path.is_none()
+            && sagaminote_i18n::Language::ALL.iter().any(|lang| {
+                translations::lookup_in(*lang, "msg.recovered_note") == Some(&self.title)
+            })
+        {
+            return t("msg.recovered_note").to_string();
+        }
+        self.title.clone()
     }
 
     /// Markdownファイルか（拡張子判定）。
@@ -448,6 +485,8 @@ enum MenuAction {
     ToggleAnimations,
     CommandPalette,
     FilePalette,
+    /// 言語切替（設定値: "system" / "ja" / "en" / "zh-CN" / "ko"）
+    SetLanguage(&'static str),
 }
 
 /// ソース管理パネルの表示用スナップショット。
@@ -491,6 +530,135 @@ struct CommitPreview {
     hash: String,
 }
 
+/// ハイライトの行開始状態キャッシュ。
+/// 全行分は保持せず、256 行ごとのチェックポイントと直近表示範囲の
+/// ウィンドウだけを持つ（10 万行でも数百件）。遠くへスクロールしたら
+/// 最寄りのチェックポイント（またはウィンドウ末尾）から再計算し、
+/// 途中のチェックポイントを埋める。
+struct HighlightCache {
+    /// （バッファ ID, 言語）。再読込・タブ切替で作り直す。
+    key: (u64, sagaminote_syntax::Language),
+    version: u64,
+    /// `checkpoints[i]` は `i * HIGHLIGHT_CHECKPOINT_LINES` 行目の開始状態。
+    checkpoints: Vec<sagaminote_syntax::State>,
+    window_start: usize,
+    /// `window_start` 行目からの開始状態。末尾に次行の分を 1 件含む。
+    window: Vec<sagaminote_syntax::State>,
+}
+
+const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
+
+impl HighlightCache {
+    fn new(key: (u64, sagaminote_syntax::Language), version: u64) -> Self {
+        Self {
+            key,
+            version,
+            checkpoints: vec![sagaminote_syntax::State::normal()],
+            window_start: 0,
+            window: Vec::new(),
+        }
+    }
+
+    /// `from_line` 行目以降の状態を捨てる（その行の開始状態自体は
+    /// 編集で変わらないので残す）。
+    fn invalidate_from(&mut self, from_line: usize) {
+        self.checkpoints
+            .truncate(from_line / HIGHLIGHT_CHECKPOINT_LINES + 1);
+        if self.window_start > from_line {
+            self.window.clear();
+            self.window_start = 0;
+        } else {
+            self.window.truncate(from_line - self.window_start + 1);
+            if self.window.is_empty() {
+                self.window_start = 0;
+            }
+        }
+    }
+
+    fn store_checkpoint(&mut self, line: usize, state: &sagaminote_syntax::State) {
+        if line % HIGHLIGHT_CHECKPOINT_LINES != 0 {
+            return;
+        }
+        let index = line / HIGHLIGHT_CHECKPOINT_LINES;
+        if index == self.checkpoints.len() {
+            self.checkpoints.push(state.clone());
+        } else if index < self.checkpoints.len() {
+            self.checkpoints[index] = state.clone();
+        }
+        // index が先にある場合は間が空くので保存しない
+        // （次回は手前のチェックポイントから計算し直す）。
+    }
+
+    /// `start..end` 行の開始状態を返す。
+    fn states_for(
+        &mut self,
+        buffer: &Buffer,
+        language: sagaminote_syntax::Language,
+        start: usize,
+        end: usize,
+    ) -> Vec<sagaminote_syntax::State> {
+        if start >= end {
+            return Vec::new();
+        }
+        // ウィンドウで足りる場合。
+        if !self.window.is_empty()
+            && self.window_start <= start
+            && end <= self.window_start + self.window.len()
+        {
+            return self.window[start - self.window_start..end - self.window_start].to_vec();
+        }
+        // ウィンドウの続きから伸ばせる場合（通常のスクロール）。
+        if !self.window.is_empty()
+            && self.window_start <= start
+            && start < self.window_start + self.window.len()
+        {
+            let line = self.window_start + self.window.len() - 1;
+            let mut state = self.window.last().unwrap().clone();
+            buffer.for_each_line(line, end, &mut |line_index, text| {
+                self.store_checkpoint(line_index, &state);
+                let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
+                state = next;
+                self.window.push(state.clone());
+                true
+            });
+            // ウィンドウが育ちすぎたら前を捨てる（表示範囲は残す）。
+            if self.window.len() > 2048 {
+                let drop = (self.window.len() - 1024).min(start - self.window_start);
+                self.window.drain(..drop);
+                self.window_start += drop;
+            }
+            return self.window[start - self.window_start..end - self.window_start].to_vec();
+        }
+        // 最寄りのチェックポイント（またはウィンドウ末尾）から再計算する。
+        let checkpoint_index = (start / HIGHLIGHT_CHECKPOINT_LINES).min(self.checkpoints.len() - 1);
+        let checkpoint_line = checkpoint_index * HIGHLIGHT_CHECKPOINT_LINES;
+        let (line, mut state) = if !self.window.is_empty() {
+            let window_end_line = self.window_start + self.window.len() - 1;
+            if window_end_line <= start && window_end_line > checkpoint_line {
+                (window_end_line, self.window.last().unwrap().clone())
+            } else {
+                (checkpoint_line, self.checkpoints[checkpoint_index].clone())
+            }
+        } else {
+            (checkpoint_line, self.checkpoints[checkpoint_index].clone())
+        };
+        let mut window = Vec::with_capacity(end - start + 1);
+        buffer.for_each_line(line, end, &mut |line_index, text| {
+            self.store_checkpoint(line_index, &state);
+            if line_index >= start {
+                window.push(state.clone());
+            }
+            let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
+            state = next;
+            true
+        });
+        window.push(state);
+        self.window_start = start;
+        self.window = window;
+        self.window[..end - start].to_vec()
+    }
+}
+
 struct NoteApp {
     config: Config,
     tabs: Vec<Tab>,
@@ -527,12 +695,13 @@ struct NoteApp {
     diff_scroll: gpui::ScrollHandle,
     /// スクロールバーのつまみをドラッグ中か
     scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
-    /// エディタ横スクロールバー用の最大行長（文字数）キャッシュ
-    /// （タブindex・版番号・パス・タイトルで判定）
-    editor_max_cols_cache: std::cell::RefCell<Option<((usize, u64, String, String), usize)>>,
-    /// Markdownパース結果キャッシュ（版番号・パス・タイトルで判定）
-    md_cache:
-        std::cell::RefCell<Option<((u64, String, String), std::rc::Rc<Vec<markdown::Block>>)>>,
+    /// Markdownパース結果キャッシュ（バッファID・版番号・パス・タイトルで判定）
+    md_cache: std::cell::RefCell<
+        Option<(
+            (u64, u64, String, String),
+            std::rc::Rc<Vec<markdown::Block>>,
+        )>,
+    >,
     /// ソース管理パネルのスナップショット（None=リポジトリなし／未取得）
     scm: Option<ScmState>,
     scm_loading: bool,
@@ -611,20 +780,15 @@ struct NoteApp {
     toggle_anims: HashMap<&'static str, anim::Tween>,
     /// アニメーション用ティッカーが動いているか
     anim_ticker_running: bool,
-    /// ハイライトの行開始状態キャッシュ
-    /// （キー: パス・タイトル・言語、版番号、行ごとの開始状態）
-    highlight_cache: std::cell::RefCell<
-        Option<(
-            (String, String, sagaminote_syntax::Language),
-            u64,
-            Vec<sagaminote_syntax::State>,
-        )>,
-    >,
+    /// ハイライトの行開始状態キャッシュ（チェックポイント＋表示ウィンドウ）
+    highlight_cache: std::cell::RefCell<Option<HighlightCache>>,
 }
 
 impl NoteApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let config = config::load();
+        // 設定の言語（既定はシステム言語に従う）を最初に適用する
+        apply_language_pref(&config.language);
         let show_scm = config.show_source_control && !config.show_explorer;
         let show_explorer = config.show_explorer;
         let encoding = Encoding::from_name(&config.save_encoding).unwrap_or(Encoding::Utf8);
@@ -651,7 +815,6 @@ impl NoteApp {
             commit_preview_scroll: gpui::ScrollHandle::new(),
             diff_scroll: gpui::ScrollHandle::new(),
             scrollbar_drag: None,
-            editor_max_cols_cache: std::cell::RefCell::new(None),
             md_cache: std::cell::RefCell::new(None),
             scm: None,
             scm_loading: false,
@@ -755,9 +918,19 @@ impl NoteApp {
         (((self.viewport_height - chrome) / self.line_height()) as usize).max(5)
     }
 
+    /// UI言語を切り替える（即時反映・設定に永続化）。
+    fn set_language(&mut self, pref: &'static str) {
+        self.config.language = pref.to_string();
+        apply_language_pref(pref);
+        // トグル等のラベル依存アニメーションは言語が変わるとキーがずれるので捨てる
+        self.toggle_anims.clear();
+        self.hover_anims.clear();
+        self.save_config();
+    }
+
     fn save_config(&mut self) {
         if let Err(e) = config::save(&self.config) {
-            self.status = format!("設定を保存できませんでした: {e}");
+            self.status = tf("msg.settings_save_failed", &[("error", &e.to_string())]);
         }
     }
 
@@ -968,7 +1141,7 @@ impl NoteApp {
     /// `was` は切替前の値。
     fn note_toggle_anim(&mut self, label: &'static str, was: bool) {
         // 「アニメーション」自身のトグルは、オンにした瞬間も動かす
-        if !self.animations_enabled() && label != "アニメーション" {
+        if !self.animations_enabled() && label != t("common.animations") {
             self.toggle_anims.remove(label);
             return;
         }
@@ -1260,7 +1433,7 @@ impl NoteApp {
             self.tab_mut().md_mode = mode;
             self.target = FocusTarget::Editor;
         } else {
-            self.status = "Markdownプレビューは .md ファイルで使えます".to_string();
+            self.status = t("msg.markdown_preview_md_only").to_string();
         }
     }
 
@@ -1298,7 +1471,7 @@ impl NoteApp {
                 match editor::comment_style_for_extension(&ext) {
                     Some(style) => tab.buffer.toggle_comment(style),
                     None => {
-                        self.status = "この拡張子ではコメント記号が分かりません".to_string();
+                        self.status = t("msg.comment_unknown").to_string();
                         return;
                     }
                 }
@@ -1380,7 +1553,7 @@ impl NoteApp {
                 }
             }
             if saved > 0 {
-                self.status = format!("自動保存しました（{saved}件）");
+                self.status = tf("msg.autosaved", &[("count", &saved.to_string())]);
                 if self.show_scm {
                     self.refresh_scm(cx);
                 }
@@ -1450,7 +1623,12 @@ impl NoteApp {
     /// ファイルを非同期で開く。タブは即座に作り（読み込み中表示）、
     /// 読み込み・デコード・バッファ構築とgit取得はバックグラウンドで行う。
     /// 大きなファイルやgitリポジトリ内でもUIを塞がない。
-    fn open_path_opts(&mut self, path: PathBuf, opts: OpenOpts, cx: &mut Context<Self>) -> bool {
+    fn open_path_opts(
+        &mut self,
+        path: PathBuf,
+        mut opts: OpenOpts,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(index) = self
             .tabs
             .iter()
@@ -1470,6 +1648,7 @@ impl NoteApp {
             buffer: Buffer::new(),
             path: Some(path.clone()),
             title,
+            untitled_number: None,
             encoding,
             newline: opts.newline.unwrap_or(Newline::Lf),
             dirty: false,
@@ -1485,9 +1664,10 @@ impl NoteApp {
             deleted_notified: false,
             reload_seq: 0,
         };
-        if let Some(text) = &opts.dirty_text {
+        let has_dirty_text = opts.dirty_text.is_some();
+        if let Some(text) = opts.dirty_text.take() {
             // セッション復元の未保存内容（ファイルは読まない）
-            tab.buffer = Buffer::from_text(text);
+            tab.buffer = Buffer::from_string(text);
             tab.buffer.set_cursor(opts.cursor, false);
             tab.dirty = true;
         }
@@ -1505,21 +1685,28 @@ impl NoteApp {
         self.save_config();
         self.target = FocusTarget::Editor;
         self.scm_stale = true;
-        if opts.dirty_text.is_some() {
-            self.status = format!("開きました: {}", path.display());
+        if has_dirty_text {
+            self.status = tf("msg.opened", &[("path", &path.display().to_string())]);
             self.refresh_tab_git(index, cx);
             return true;
         }
-        self.status = format!("読み込み中…: {}", path.display());
+        self.status = tf("msg.loading_path", &[("path", &path.display().to_string())]);
         let load_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = std::fs::read(&load_path)
-                        .map_err(|e| format!("開けませんでした: {} ({e})", load_path.display()))?;
-                    let decoded = textio::decode(&bytes);
-                    let buffer = Buffer::from_text(&decoded.text);
+                    let bytes = std::fs::read(&load_path).map_err(|e| {
+                        tf(
+                            "msg.open_failed",
+                            &[
+                                ("path", &load_path.display().to_string()),
+                                ("error", &e.to_string()),
+                            ],
+                        )
+                    })?;
+                    let decoded = textio::decode_owned(bytes);
+                    let buffer = Buffer::from_string(decoded.text);
                     Ok::<_, String>((buffer, decoded.encoding, decoded.newline))
                 })
                 .await;
@@ -1541,7 +1728,7 @@ impl NoteApp {
                         tab.loading = false;
                         tab.disk_stamp = file_stamp(&path);
                         tab.deleted_notified = false;
-                        this.status = format!("開きました: {}", path.display());
+                        this.status = tf("msg.opened", &[("path", &path.display().to_string())]);
                         this.refresh_tab_git(index, cx);
                         if this.show_scm {
                             this.refresh_scm(cx);
@@ -1631,7 +1818,7 @@ impl NoteApp {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("ファイルを開く".into()),
+                prompt: Some(t("common.open_file").into()),
             });
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(Some(paths))) = receiver.await {
@@ -1651,7 +1838,7 @@ impl NoteApp {
     /// （自動コミットとgit状態更新はバックグラウンド）。
     fn save_tab(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) -> bool {
         if self.tabs[index].loading {
-            self.status = "読み込み中です。完了してから保存してください".to_string();
+            self.status = t("msg.loading_wait_save").to_string();
             return false;
         }
         let Some(path) = self.tabs[index].path.clone() else {
@@ -1663,14 +1850,14 @@ impl NoteApp {
             self.tabs[index].newline,
         );
         if let Err(e) = std::fs::write(&path, bytes) {
-            self.status = format!("保存できませんでした: {e}");
+            self.status = tf("msg.save_failed", &[("error", &e.to_string())]);
             return false;
         }
         self.tabs[index].dirty = false;
         self.tabs[index].disk_stamp = file_stamp(&path);
         self.tabs[index].external_ack_stamp = None;
         self.tabs[index].deleted_notified = false;
-        self.status = format!("保存しました: {}", path.display());
+        self.status = tf("msg.saved", &[("path", &path.display().to_string())]);
         self.scm_stale = true;
         // .gitignore の変更や自動コミットで追跡状態が変わると
         // エクスプローラーの灰色表示も変わるため、再判定させる。
@@ -1690,10 +1877,19 @@ impl NoteApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(message) => {
-                            this.status = format!("保存しました: {} / {message}", path.display());
+                            this.status = tf(
+                                "msg.saved_with_message",
+                                &[
+                                    ("path", &path.display().to_string()),
+                                    ("message", &localize_git_message(&message)),
+                                ],
+                            );
                         }
                         Err(e) => {
-                            this.status = format!("保存しました（gitコミット失敗: {e}）");
+                            this.status = tf(
+                                "msg.saved_commit_failed",
+                                &[("error", &localize_git_message(&e))],
+                            );
                         }
                     }
                     if let Some(index) = this
@@ -1735,10 +1931,8 @@ impl NoteApp {
                     if tab.disk_stamp.is_some() && !tab.deleted_notified {
                         self.tabs[index].deleted_notified = true;
                         self.tabs[index].disk_stamp = None;
-                        self.status = format!(
-                            "ファイルが削除されました: {}（保存すると再作成されます）",
-                            path.display()
-                        );
+                        self.status =
+                            tf("msg.file_deleted", &[("path", &path.display().to_string())]);
                         cx.notify();
                     }
                 }
@@ -1788,11 +1982,17 @@ impl NoteApp {
                 .spawn(async move {
                     let stamp = file_stamp(&load_path);
                     let bytes = std::fs::read(&load_path).map_err(|e| {
-                        format!("再読込できませんでした: {} ({e})", load_path.display())
+                        tf(
+                            "msg.reload_failed",
+                            &[
+                                ("path", &load_path.display().to_string()),
+                                ("error", &e.to_string()),
+                            ],
+                        )
                     })?;
-                    let decoded = textio::decode(&bytes);
+                    let decoded = textio::decode_owned(bytes);
                     Ok::<_, String>((
-                        Buffer::from_text(&decoded.text),
+                        Buffer::from_string(decoded.text),
                         decoded.encoding,
                         decoded.newline,
                         stamp,
@@ -1820,7 +2020,10 @@ impl NoteApp {
                         tab.scroll_line =
                             scroll_line.min(tab.buffer.line_count().saturating_sub(1));
                         tab.scroll_col = scroll_col;
-                        this.status = format!("外部変更を再読込しました: {}", path.display());
+                        this.status = tf(
+                            "msg.external_reloaded",
+                            &[("path", &path.display().to_string())],
+                        );
                         this.scm_stale = true;
                         this.explorer.ignore_dirty = true;
                         if let Some(index) = this
@@ -1859,7 +2062,7 @@ impl NoteApp {
                 self.tabs[index].external_ack_stamp = stamp;
                 self.tabs[index].disk_stamp = stamp;
             }
-            self.status = "自分の変更を保持します（保存で上書きされます）".to_string();
+            self.status = t("msg.keep_own_changes").to_string();
         }
         cx.notify();
     }
@@ -2009,11 +2212,17 @@ impl NoteApp {
             CA::ToggleHighlight => {
                 self.config.syntax_highlight = !self.config.syntax_highlight;
                 self.save_config();
-                self.status = if self.config.syntax_highlight {
-                    "シンタックスハイライト: ON".to_string()
-                } else {
-                    "シンタックスハイライト: OFF".to_string()
-                };
+                self.status = tf(
+                    "msg.syntax_highlight_state",
+                    &[(
+                        "state",
+                        if self.config.syntax_highlight {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                    )],
+                );
             }
             CA::CloseTab => {
                 let index = self.active;
@@ -2051,9 +2260,9 @@ impl NoteApp {
     fn save_active_as(&mut self, cx: &mut Context<Self>) {
         let index = self.active;
         let default_name = {
-            let title = &self.tabs[index].title;
+            let title = self.tabs[index].display_title();
             if title.contains('.') {
-                title.clone()
+                title
             } else {
                 format!("{title}.txt")
             }
@@ -2104,6 +2313,7 @@ impl NoteApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.tabs[index].untitled_number = None;
         self.tabs[index].path = Some(path.clone());
         self.config.push_recent(&path.to_string_lossy());
         self.save_config();
@@ -2198,11 +2408,11 @@ impl NoteApp {
             Some((start, end)) => {
                 tab.buffer.set_cursor(start, false);
                 tab.buffer.set_cursor(end, true);
-                self.status = format!("見つかりました: {}行目", start.line + 1);
+                self.status = tf("msg.found_line", &[("line", &(start.line + 1).to_string())]);
                 self.ensure_cursor_visible();
             }
             None => {
-                self.status = format!("見つかりません: {query}");
+                self.status = tf("msg.not_found", &[("query", &query)]);
             }
         }
     }
@@ -2244,17 +2454,17 @@ impl NoteApp {
         if count > 0 {
             self.mark_dirty();
         }
-        self.status = format!("{count}件置換しました");
+        self.status = tf("msg.replaced_count", &[("count", &count.to_string())]);
     }
 
     // ---------- git ----------
 
     fn open_history(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.tab().path.clone() else {
-            self.status = "ファイルを開いてから履歴を見てください".to_string();
+            self.status = t("msg.open_file_for_history").to_string();
             return;
         };
-        self.status = "履歴を取得中…".to_string();
+        self.status = t("msg.fetching_history").to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2264,7 +2474,7 @@ impl NoteApp {
                 match result {
                     Ok(commits) => {
                         if commits.is_empty() {
-                            this.status = "コミット履歴がありません".to_string();
+                            this.status = t("msg.no_commit_history").to_string();
                         } else {
                             let was_open = this.history.is_some();
                             let current = if this.history_closing.is_some() {
@@ -2290,7 +2500,10 @@ impl NoteApp {
                         }
                     }
                     Err(e) => {
-                        this.status = format!("履歴を取得できませんでした: {e}");
+                        this.status = tf(
+                            "msg.history_failed",
+                            &[("error", &localize_git_message(&e))],
+                        );
                     }
                 }
                 cx.notify();
@@ -2307,7 +2520,11 @@ impl NoteApp {
         let hash = commit.hash.clone();
         // ハッシュは短縮表示（フルだとダイアログからはみ出す）
         let short = &hash[..hash.len().min(7)];
-        let title = format!("{short} {} {}", commit.date, commit.subject);
+        let title = format!(
+            "{short} {} {}",
+            format_commit_date(&commit.date),
+            commit.subject
+        );
         if let Some(panel) = &mut self.history {
             panel.selected = Some(index);
         }
@@ -2317,13 +2534,13 @@ impl NoteApp {
     /// 現在のファイルを指定コミット時点の内容でプレビューする（復元付き、非同期）。
     fn preview_at(&mut self, hash: &str, title: String, cx: &mut Context<Self>) {
         let Some(path) = self.tab().path.clone() else {
-            self.status = "ファイルを開いてからプレビューしてください".to_string();
+            self.status = t("msg.open_file_for_preview").to_string();
             return;
         };
         self.preview_generation += 1;
         let generation = self.preview_generation;
         let hash = hash.to_string();
-        self.status = "過去版を取得中…".to_string();
+        self.status = t("msg.fetching_old_version").to_string();
         cx.spawn(async move |this, cx| {
             let show_path = path.clone();
             let show_hash = hash.clone();
@@ -2341,7 +2558,10 @@ impl NoteApp {
                         this.status = "SagamiNote".to_string();
                     }
                     Err(e) => {
-                        this.status = format!("過去版を取得できませんでした: {e}");
+                        this.status = tf(
+                            "msg.old_version_failed",
+                            &[("error", &localize_git_message(&e))],
+                        );
                     }
                 }
                 cx.notify();
@@ -2359,9 +2579,9 @@ impl NoteApp {
         tab.buffer.select_all();
         tab.buffer.insert_text(&text);
         self.mark_dirty();
-        self.status = format!(
-            "{} の版に戻しました（未保存）",
-            &preview.hash[..preview.hash.len().min(7)]
+        self.status = tf(
+            "msg.restored_version",
+            &[("version", &preview.hash[..preview.hash.len().min(7)])],
         );
         self.close_history();
     }
@@ -2442,11 +2662,11 @@ impl NoteApp {
             return;
         }
         let Some(path) = self.tab().path.clone() else {
-            self.status = "ファイルを開いてから実行してください".to_string();
+            self.status = t("msg.open_file_first").to_string();
             return;
         };
         self.git_busy = Some(label);
-        self.status = format!("{label}実行中…");
+        self.status = tf("msg.running", &[("label", label)]);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2456,11 +2676,11 @@ impl NoteApp {
                 this.git_busy = None;
                 match result {
                     Ok(message) => {
-                        let first = message.lines().next().unwrap_or("完了");
+                        let first = message.lines().next().unwrap_or(t("msg.done"));
                         this.status = if first.is_empty() {
-                            format!("{label}完了")
+                            tf("msg.label_done", &[("label", label)])
                         } else {
-                            format!("{label}: {first}")
+                            format!("{label}: {}", localize_git_message(first))
                         };
                         match after {
                             AfterGitOp::ClearCommitMessage => this.commit_message.clear(),
@@ -2470,9 +2690,17 @@ impl NoteApp {
                         }
                     }
                     Err(e) => {
-                        this.status = format!(
-                            "{label}失敗: {}",
-                            e.lines().next().unwrap_or("不明なエラー")
+                        this.status = tf(
+                            "msg.label_failed",
+                            &[
+                                ("label", label),
+                                (
+                                    "error",
+                                    &localize_git_message(
+                                        e.lines().next().unwrap_or(t("msg.unknown_error")),
+                                    ),
+                                ),
+                            ],
                         );
                     }
                 }
@@ -2502,7 +2730,7 @@ impl NoteApp {
     }
 
     fn git_sync(&mut self, cx: &mut Context<Self>) {
-        self.run_git_op("同期", AfterGitOp::ReloadActive, cx, |path| {
+        self.run_git_op(t("common.sync"), AfterGitOp::ReloadActive, cx, |path| {
             git::sync(path)
         });
     }
@@ -2512,7 +2740,7 @@ impl NoteApp {
         self.commit_menu_open = false;
         let message = self.commit_message.trim().to_string();
         if message.is_empty() {
-            self.status = "コミットメッセージを入力してください".to_string();
+            self.status = t("msg.enter_commit_message").to_string();
             self.target = FocusTarget::Commit;
             return;
         }
@@ -2520,24 +2748,46 @@ impl NoteApp {
         // （commit_changes のVSCode式既定挙動に任せる）
         if let Some(scm) = &self.scm {
             if scm.status.changes.is_empty() {
-                self.status = "コミットする変更がありません".to_string();
+                self.status = t("msg.no_changes_to_commit").to_string();
                 return;
             }
         }
         self.run_git_op(
-            "コミット",
+            t("common.commit"),
             AfterGitOp::ClearCommitMessage,
             cx,
             move |path| {
                 let committed = git::commit_changes(path, &message)?;
                 match mode {
                     1 => match git::push(path) {
-                        Ok(pushed) => Ok(format!("{committed} / push: {pushed}")),
-                        Err(e) => Ok(format!("{committed}（push失敗: {e}）")),
+                        Ok(pushed) => Ok(format!(
+                            "{} / push: {}",
+                            localize_git_message(&committed),
+                            localize_git_message(&pushed)
+                        )),
+                        Err(e) => Ok(tf(
+                            "msg.committed_push_failed",
+                            &[
+                                ("committed", &localize_git_message(&committed)),
+                                ("error", &localize_git_message(&e)),
+                            ],
+                        )),
                     },
                     2 => match git::sync(path) {
-                        Ok(synced) => Ok(format!("{committed} / 同期: {synced}")),
-                        Err(e) => Ok(format!("{committed}（同期失敗: {e}）")),
+                        Ok(synced) => Ok(tf(
+                            "msg.committed_synced",
+                            &[
+                                ("committed", &localize_git_message(&committed)),
+                                ("synced", &localize_git_message(&synced)),
+                            ],
+                        )),
+                        Err(e) => Ok(tf(
+                            "msg.committed_sync_failed",
+                            &[
+                                ("committed", &localize_git_message(&committed)),
+                                ("error", &localize_git_message(&e)),
+                            ],
+                        )),
                     },
                     _ => Ok(committed),
                 }
@@ -2547,11 +2797,11 @@ impl NoteApp {
 
     fn git_stage(&mut self, rel_path: String, stage: bool, cx: &mut Context<Self>) {
         if stage {
-            self.run_git_op("ステージ", AfterGitOp::None, cx, move |path| {
+            self.run_git_op(t("msg.stage"), AfterGitOp::None, cx, move |path| {
                 git::stage_file(path, &rel_path)
             });
         } else {
-            self.run_git_op("ステージ解除", AfterGitOp::None, cx, move |path| {
+            self.run_git_op(t("msg.unstage"), AfterGitOp::None, cx, move |path| {
                 git::unstage_file(path, &rel_path)
             });
         }
@@ -2560,7 +2810,7 @@ impl NoteApp {
     fn git_discard(&mut self, rel_path: String, cx: &mut Context<Self>) {
         self.discard_confirm = None;
         self.run_git_op(
-            "変更の破棄",
+            t("msg.discard_changes"),
             AfterGitOp::ReloadActive,
             cx,
             move |path| git::discard_file(path, &rel_path),
@@ -2571,7 +2821,7 @@ impl NoteApp {
     fn open_diff(&mut self, rel_path: String, cx: &mut Context<Self>) {
         let Some(scm) = &self.scm else { return };
         let path = scm.status.root.join(&rel_path);
-        self.status = "差分を取得中…".to_string();
+        self.status = t("msg.fetching_diff").to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2581,16 +2831,17 @@ impl NoteApp {
                 match result {
                     Ok(text) => {
                         this.diff_view = Some(DiffView {
-                            title: format!("差分: {rel_path}"),
+                            title: tf("msg.diff_title", &[("path", &rel_path)]),
                             text: if text.trim().is_empty() {
-                                "（差分はありません）".to_string()
+                                t("msg.no_diff").to_string()
                             } else {
                                 text
                             },
                         });
                     }
                     Err(e) => {
-                        this.status = format!("差分を取得できませんでした: {e}");
+                        this.status =
+                            tf("msg.diff_failed", &[("error", &localize_git_message(&e))]);
                     }
                 }
                 cx.notify();
@@ -2606,7 +2857,7 @@ impl NoteApp {
         if path.is_file() {
             self.open_path(path, cx);
         } else {
-            self.status = format!("ファイルがありません（削除済み）: {rel_path}");
+            self.status = tf("msg.file_missing_deleted", &[("path", &rel_path)]);
         }
     }
 
@@ -2625,9 +2876,9 @@ impl NoteApp {
                 .background_executor()
                 .spawn(async move {
                     let bytes = std::fs::read(&load_path).ok()?;
-                    let decoded = textio::decode(&bytes);
+                    let decoded = textio::decode_owned(bytes);
                     Some((
-                        Buffer::from_text(&decoded.text),
+                        Buffer::from_string(decoded.text),
                         decoded.encoding,
                         decoded.newline,
                     ))
@@ -2696,7 +2947,7 @@ impl NoteApp {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                tab.title,
+                tab.display_title(),
                 cursor.line,
                 cursor.col,
                 tab.scroll_line,
@@ -2724,7 +2975,7 @@ impl NoteApp {
             }
             tabs.push(SessionTab {
                 path: tab.path.clone(),
-                title: tab.title.clone(),
+                title: tab.display_title(),
                 cursor: tab.buffer.cursor(),
                 scroll_line: tab.scroll_line,
                 scroll_col: tab.scroll_col,
@@ -2772,12 +3023,18 @@ impl NoteApp {
                 }
                 None => {
                     // 未保存の無題タブ
-                    let mut buffer = Buffer::from_text(tab.dirty_text.as_deref().unwrap_or(""));
+                    let mut buffer =
+                        Buffer::from_string(tab.dirty_text.clone().unwrap_or_default());
                     buffer.set_cursor(tab.cursor, false);
                     let new_tab = Tab {
                         buffer,
                         path: None,
-                        title: tab.title,
+                        title: tab.title.clone(),
+                        untitled_number: tab
+                            .title
+                            .rsplit(char::is_whitespace)
+                            .next()
+                            .and_then(|n| n.parse::<usize>().ok()),
                         encoding: tab.encoding,
                         newline: tab.newline,
                         dirty: true,
@@ -2803,7 +3060,7 @@ impl NoteApp {
             }
         }
         self.active = active.min(self.tabs.len().saturating_sub(1));
-        self.status = "前回のタブを復元しました".to_string();
+        self.status = t("msg.session_restored").to_string();
     }
 
     // ---------- クラッシュ復旧 ----------
@@ -2898,11 +3155,12 @@ impl NoteApp {
             let title = path
                 .as_ref()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "復旧したメモ".to_string());
+                .unwrap_or_else(|| t("msg.recovered_note").to_string());
             self.tabs.push(Tab {
                 buffer: Buffer::from_text(text),
                 path,
                 title,
+                untitled_number: None,
                 encoding: Encoding::from_name(parts[1]).unwrap_or(Encoding::Utf8),
                 newline: if parts[2] == "CRLF" {
                     Newline::CrLf
@@ -2930,7 +3188,7 @@ impl NoteApp {
             if self.tabs.len() > restored
                 && self.tabs[0].path.is_none()
                 && !self.tabs[0].dirty
-                && self.tabs[0].buffer.text().is_empty()
+                && self.tabs[0].buffer.byte_count() == 0
             {
                 self.tabs.remove(0);
             }
@@ -2938,7 +3196,7 @@ impl NoteApp {
             for index in 0..self.tabs.len() {
                 self.refresh_tab_git(index, cx);
             }
-            self.status = format!("{restored}件の未保存メモを復旧しました");
+            self.status = tf("msg.recovered_notes", &[("count", &restored.to_string())]);
         }
         self.cleanup_recovery();
     }
@@ -3081,22 +3339,14 @@ fn utf16_to_byte(s: &str, utf16_index: usize) -> usize {
 }
 
 /// バッファ全体テキスト中のUTF-16オフセットをPosに変換する。
+/// rope の集計で変換するので全文コピー・全走査はしない。
 fn utf16_offset_to_pos(buffer: &Buffer, utf16_index: usize) -> Pos {
-    let text = buffer.text();
-    let byte = utf16_to_byte(&text, utf16_index);
-    let char_offset = text[..byte].chars().count();
-    buffer.offset_to_pos(char_offset)
+    buffer.utf16_offset_to_pos(utf16_index)
 }
 
 /// Posをバッファ全体テキスト中のUTF-16オフセットに変換する。
 fn pos_to_utf16_offset(buffer: &Buffer, pos: Pos) -> usize {
-    let char_offset = buffer.pos_to_offset(pos);
-    buffer
-        .text()
-        .chars()
-        .take(char_offset)
-        .map(|c| c.len_utf16())
-        .sum()
+    buffer.pos_to_utf16_offset(pos)
 }
 
 impl NoteApp {
@@ -3206,14 +3456,14 @@ impl NoteApp {
             MenuAction::ToggleAnimations => {
                 self.config.animations = !self.config.animations;
                 self.save_config();
-                self.status = if self.config.animations {
-                    "アニメーション: ON".to_string()
-                } else {
-                    "アニメーション: OFF".to_string()
-                };
+                self.status = tf(
+                    "msg.animations_state",
+                    &[("state", if self.config.animations { "ON" } else { "OFF" })],
+                );
             }
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
+            MenuAction::SetLanguage(pref) => self.set_language(pref),
         }
         cx.notify();
     }
@@ -3792,6 +4042,12 @@ impl EntityInputHandler for NoteApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.target == FocusTarget::Editor {
+            // 全文コピーをせず、要求範囲だけを rope から取り出す。
+            let (text, adjusted) = self.tab().buffer.utf16_range_text(range);
+            *adjusted_range = Some(adjusted);
+            return Some(text);
+        }
         let text = self.ime_text();
         let len = utf16_len(&text);
         let start = range.start.min(len);
@@ -4051,9 +4307,9 @@ impl NoteApp {
         };
 
         let menus = [
-            (MenuKind::File, "ファイル"),
-            (MenuKind::Edit, "編集"),
-            (MenuKind::View, "表示"),
+            (MenuKind::File, t("menu.file")),
+            (MenuKind::Edit, t("menu.edit")),
+            (MenuKind::View, t("menu.view")),
         ];
         let mut bar = div()
             .h(px(36.0))
@@ -4170,21 +4426,21 @@ impl NoteApp {
                     "md-mode-edit",
                     "edit",
                     MdMode::Edit,
-                    "編集 (Ctrl+Shift+V で切替)",
+                    t("md.edit_tip"),
                     cx,
                 ))
                 .child(mode_button(
                     "md-mode-split",
                     "split_screen",
                     MdMode::Split,
-                    "分割表示 (Ctrl+Shift+V で切替)",
+                    t("md.split_tip"),
                     cx,
                 ))
                 .child(mode_button(
                     "md-mode-preview",
                     "visibility",
                     MdMode::Preview,
-                    "プレビュー (Ctrl+Shift+V で切替)",
+                    t("md.preview_tip"),
                     cx,
                 ));
         }
@@ -4331,10 +4587,10 @@ impl NoteApp {
                         "panel-explorer",
                         0,
                         "folder_open",
-                        "フォルダ",
+                        t("panel.folder"),
                         self.show_explorer && !self.left_panel_closing,
                         0,
-                        "ファイルエクスプローラー (Ctrl+Shift+E)",
+                        t("panel.explorer_tip"),
                         |this, _| this.toggle_explorer(),
                         cx,
                     ))
@@ -4342,10 +4598,10 @@ impl NoteApp {
                         "panel-scm",
                         1,
                         "branch",
-                        "ソース管理",
+                        t("common.source_control"),
                         self.show_scm && !self.left_panel_closing,
                         change_count,
-                        "ソース管理 (Ctrl+Shift+G)",
+                        t("panel.source_control_tip"),
                         |this, cx| this.toggle_scm(cx),
                         cx,
                     ))
@@ -4353,10 +4609,10 @@ impl NoteApp {
                         "panel-history",
                         2,
                         "history",
-                        "履歴",
+                        t("panel.history"),
                         self.history.is_some(),
                         0,
-                        "現在のファイルのコミット履歴",
+                        t("panel.history_tip"),
                         |this, cx| {
                             if this.history.is_some() {
                                 this.close_history();
@@ -4370,7 +4626,7 @@ impl NoteApp {
             .child(
                 div()
                     .id("menu-settings")
-                    .tooltip(tooltip::text_tooltip("設定", palette))
+                    .tooltip(tooltip::text_tooltip(t("common.settings"), palette))
                     .p_1()
                     .flex_shrink_0()
                     .rounded_full()
@@ -4410,7 +4666,7 @@ impl NoteApp {
                     16.0,
                     WindowControlArea::Min,
                     false,
-                    "最小化",
+                    t("titlebar.minimize"),
                     cx,
                 ))
                 .child(window_button(
@@ -4423,9 +4679,9 @@ impl NoteApp {
                     WindowControlArea::Max,
                     false,
                     if maximized {
-                        "元のサイズに戻す"
+                        t("titlebar.restore")
                     } else {
-                        "最大化"
+                        t("titlebar.maximize")
                     },
                     cx,
                 ))
@@ -4434,7 +4690,7 @@ impl NoteApp {
                     16.0,
                     WindowControlArea::Close,
                     true,
-                    "閉じる",
+                    t("common.close"),
                     cx,
                 )),
         )
@@ -4463,7 +4719,7 @@ impl NoteApp {
                 .path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| tab.title.clone());
+                .unwrap_or_else(|| tab.display_title());
             // 切替時は背景色をフェードさせる（切替先は現れ、切替元は退く）
             let tab_bg = match &self.tab_anim {
                 Some((_, to, tween)) if *to == index && selected => rgb(anim::blend_rgb(
@@ -4524,7 +4780,13 @@ impl NoteApp {
                             cx.notify();
                         }),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(tab.display_title()),
+                    )
                     .when(tab.dirty, |el| {
                         el.child(
                             div()
@@ -4538,7 +4800,7 @@ impl NoteApp {
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!("tab-close-{index}")))
-                            .tooltip(tooltip::text_tooltip("タブを閉じる (Ctrl+W)", palette))
+                            .tooltip(tooltip::text_tooltip(t("titlebar.close_tab"), palette))
                             .p(px(2.0))
                             .flex_shrink_0()
                             .rounded_sm()
@@ -4571,7 +4833,7 @@ impl NoteApp {
         tabs = tabs.child(
             div()
                 .id("tab-new")
-                .tooltip(tooltip::text_tooltip("新規タブ (Ctrl+N)", palette))
+                .tooltip(tooltip::text_tooltip(t("titlebar.new_tab"), palette))
                 .mb(px(4.0))
                 .p_1()
                 .flex_shrink_0()
@@ -4617,57 +4879,77 @@ impl NoteApp {
         type Item = Option<(&'static str, &'static str, bool, MenuAction)>;
         let items: Vec<Item> = match kind {
             MenuKind::File => vec![
-                Some(("新規タブ", "Ctrl+N", false, MenuAction::NewTab)),
-                Some(("開く", "Ctrl+O", false, MenuAction::Open)),
-                Some(("保存", "Ctrl+S", false, MenuAction::Save)),
+                Some((t("common.new_tab"), "Ctrl+N", false, MenuAction::NewTab)),
+                Some((t("common.open"), "Ctrl+O", false, MenuAction::Open)),
+                Some((t("common.save"), "Ctrl+S", false, MenuAction::Save)),
                 Some((
-                    "名前を付けて保存",
+                    t("common.save_as"),
                     "Ctrl+Shift+S",
                     false,
                     MenuAction::SaveAs,
                 )),
                 None,
-                Some(("最近使ったファイル", "", false, MenuAction::Recent)),
+                Some((t("common.recent_files"), "", false, MenuAction::Recent)),
                 None,
-                Some(("終了", "", false, MenuAction::Quit)),
+                Some((t("common.quit"), "", false, MenuAction::Quit)),
             ],
             MenuKind::Edit => vec![
-                Some(("元に戻す", "Ctrl+Z", false, MenuAction::Undo)),
-                Some(("やり直し", "Ctrl+Y", false, MenuAction::Redo)),
+                Some((t("common.undo"), "Ctrl+Z", false, MenuAction::Undo)),
+                Some((t("common.redo"), "Ctrl+Y", false, MenuAction::Redo)),
                 None,
-                Some(("切り取り", "Ctrl+X", false, MenuAction::Cut)),
-                Some(("コピー", "Ctrl+C", false, MenuAction::Copy)),
-                Some(("貼り付け", "Ctrl+V", false, MenuAction::Paste)),
-                Some(("削除", "Del", false, MenuAction::Delete)),
-                None,
-                Some(("すべて選択", "Ctrl+A", false, MenuAction::SelectAll)),
-                None,
-                Some(("検索", "Ctrl+F", false, MenuAction::Find)),
-                Some(("置換", "Ctrl+H", false, MenuAction::Replace)),
+                Some((t("common.cut"), "Ctrl+X", false, MenuAction::Cut)),
+                Some((t("common.copy"), "Ctrl+C", false, MenuAction::Copy)),
+                Some((t("common.paste"), "Ctrl+V", false, MenuAction::Paste)),
+                Some((t("common.delete"), "Del", false, MenuAction::Delete)),
                 None,
                 Some((
-                    "行を複製",
+                    t("common.select_all"),
+                    "Ctrl+A",
+                    false,
+                    MenuAction::SelectAll,
+                )),
+                None,
+                Some((t("common.find"), "Ctrl+F", false, MenuAction::Find)),
+                Some((t("common.replace"), "Ctrl+H", false, MenuAction::Replace)),
+                None,
+                Some((
+                    t("edit.duplicate_lines"),
                     "Ctrl+Shift+D",
                     false,
                     MenuAction::DuplicateLines,
                 )),
-                Some(("行を上へ移動", "Alt+↑", false, MenuAction::MoveLineUp)),
-                Some(("行を下へ移動", "Alt+↓", false, MenuAction::MoveLineDown)),
                 Some((
-                    "コメントの切り替え",
+                    t("edit.move_line_up"),
+                    "Alt+↑",
+                    false,
+                    MenuAction::MoveLineUp,
+                )),
+                Some((
+                    t("edit.move_line_down"),
+                    "Alt+↓",
+                    false,
+                    MenuAction::MoveLineDown,
+                )),
+                Some((
+                    t("edit.toggle_comment"),
                     "Ctrl+/",
                     false,
                     MenuAction::ToggleComment,
                 )),
-                Some(("行を削除", "Ctrl+Shift+K", false, MenuAction::DeleteLines)),
                 Some((
-                    "下に行を挿入",
+                    t("edit.delete_lines"),
+                    "Ctrl+Shift+K",
+                    false,
+                    MenuAction::DeleteLines,
+                )),
+                Some((
+                    t("edit.insert_line_below"),
                     "Ctrl+Enter",
                     false,
                     MenuAction::InsertLineBelow,
                 )),
                 Some((
-                    "上に行を挿入",
+                    t("edit.insert_line_above"),
                     "Ctrl+Shift+Enter",
                     false,
                     MenuAction::InsertLineAbove,
@@ -4675,84 +4957,107 @@ impl NoteApp {
             ],
             MenuKind::View => vec![
                 Some((
-                    "行番号",
+                    t("common.line_numbers"),
                     "",
                     self.config.show_line_numbers,
                     MenuAction::ToggleLineNumbers,
                 )),
                 Some((
-                    "折り返し",
+                    t("common.word_wrap"),
                     "",
                     self.config.word_wrap,
                     MenuAction::ToggleWordWrap,
                 )),
                 Some((
-                    "アニメーション",
+                    t("common.animations"),
                     "",
                     self.config.animations,
                     MenuAction::ToggleAnimations,
                 )),
                 Some((
-                    "シンタックスハイライト",
+                    t("common.syntax_highlight"),
                     "",
                     self.config.syntax_highlight,
                     MenuAction::ToggleHighlight,
                 )),
                 None,
                 Some((
-                    "コマンドパレット",
+                    t("common.command_palette"),
                     "Ctrl+Shift+P",
                     false,
                     MenuAction::CommandPalette,
                 )),
-                Some(("ファイル検索", "Ctrl+P", false, MenuAction::FilePalette)),
-                None,
-                Some(("拡大", "Ctrl++", false, MenuAction::ZoomIn)),
-                Some(("縮小", "Ctrl+-", false, MenuAction::ZoomOut)),
-                Some(("ズームを既定に戻す", "Ctrl+0", false, MenuAction::ZoomReset)),
-                None,
-                Some(("ダークテーマ", "", self.config.dark, MenuAction::ToggleDark)),
                 Some((
-                    "エクスプローラー",
+                    t("common.file_search"),
+                    "Ctrl+P",
+                    false,
+                    MenuAction::FilePalette,
+                )),
+                None,
+                Some((t("view.zoom_in"), "Ctrl++", false, MenuAction::ZoomIn)),
+                Some((t("view.zoom_out"), "Ctrl+-", false, MenuAction::ZoomOut)),
+                Some((
+                    t("view.zoom_reset_menu"),
+                    "Ctrl+0",
+                    false,
+                    MenuAction::ZoomReset,
+                )),
+                None,
+                Some((
+                    t("common.dark_theme"),
+                    "",
+                    self.config.dark,
+                    MenuAction::ToggleDark,
+                )),
+                Some((
+                    t("common.explorer"),
                     "Ctrl+Shift+E",
                     self.show_explorer,
                     MenuAction::ToggleExplorer,
                 )),
                 Some((
-                    "ソース管理パネル",
+                    t("view.source_control_panel"),
                     "Ctrl+Shift+G",
                     self.show_scm,
                     MenuAction::ToggleSourceControl,
                 )),
                 None,
                 Some((
-                    "Markdown: 編集",
+                    t("view.markdown_edit"),
                     "",
                     self.tab().md_mode == MdMode::Edit,
                     MenuAction::MdEdit,
                 )),
                 Some((
-                    "Markdown: プレビュー",
+                    t("view.markdown_preview"),
                     "Ctrl+Shift+V",
                     self.tab().md_mode == MdMode::Preview,
                     MenuAction::MdPreview,
                 )),
                 Some((
-                    "Markdown: 分割表示",
+                    t("view.markdown_split"),
                     "",
                     self.tab().md_mode == MdMode::Split,
                     MenuAction::MdSplit,
                 )),
-                Some(("ファイル履歴", "", false, MenuAction::FileHistory)),
+                Some((t("common.file_history"), "", false, MenuAction::FileHistory)),
                 None,
-                Some(("設定", "", false, MenuAction::Settings)),
+                Some((t("common.settings"), "", false, MenuAction::Settings)),
             ],
         };
-        // メニューバーは全幅なので、項目位置の概算だけ
+        // メニューバーは全幅なので、項目位置はラベル幅からの概算
+        // （言語でラベル幅が変わるため、全角14px・半角7pxで見積もる）
+        let label_width = |label: &str| {
+            label
+                .chars()
+                .map(|c| if c.is_ascii() { 7.0 } else { 14.0 })
+                .sum::<f32>()
+                + 28.0 // px_3 の左右パディング + gap
+        };
         let menu_x = match kind {
             MenuKind::File => 40.0,
-            MenuKind::Edit => 124.0,
-            MenuKind::View => 180.0,
+            MenuKind::Edit => 40.0 + label_width(t("menu.file")),
+            MenuKind::View => 40.0 + label_width(t("menu.file")) + label_width(t("menu.edit")),
         };
         let mut menu = div()
             .absolute()
@@ -5003,23 +5308,28 @@ impl NoteApp {
                         .items_center()
                         .gap_2()
                         .child(icon("search", light, 16.0))
-                        .child(field("検索", &self.search_query, FocusTarget::Search, cx))
+                        .child(field(
+                            t("common.find"),
+                            &self.search_query,
+                            FocusTarget::Search,
+                            cx,
+                        ))
                         .child(small_button(
-                            "次へ",
-                            "次の一致へ (Enter)",
+                            t("find.next"),
+                            t("find.next_tip"),
                             |this| this.find_next(true),
                             cx,
                         ))
                         .child(small_button(
-                            "前へ",
-                            "前の一致へ (Shift+Enter)",
+                            t("find.previous"),
+                            t("find.previous_tip"),
                             |this| this.find_next(false),
                             cx,
                         ))
                         .child(
                             div()
                                 .id("case-toggle")
-                                .tooltip(tooltip::text_tooltip("大文字と小文字を区別する", palette))
+                                .tooltip(tooltip::text_tooltip(t("find.case_sensitive"), palette))
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -5048,7 +5358,7 @@ impl NoteApp {
                         .child(
                             div()
                                 .id("find-close")
-                                .tooltip(tooltip::text_tooltip("検索バーを閉じる (Esc)", palette))
+                                .tooltip(tooltip::text_tooltip(t("find.close_tip"), palette))
                                 .p_1()
                                 .rounded_md()
                                 .cursor_pointer()
@@ -5078,16 +5388,21 @@ impl NoteApp {
                             .items_center()
                             .gap_2()
                             .child(icon("find_replace", light, 16.0))
-                            .child(field("置換", &self.replace_query, FocusTarget::Replace, cx))
+                            .child(field(
+                                t("common.replace"),
+                                &self.replace_query,
+                                FocusTarget::Replace,
+                                cx,
+                            ))
                             .child(small_button(
-                                "置換",
-                                "現在の一致を置換して次へ",
+                                t("common.replace"),
+                                t("find.replace_next_tip"),
                                 |this| this.replace_one(),
                                 cx,
                             ))
                             .child(small_button(
-                                "すべて置換",
-                                "一致する箇所をすべて置換",
+                                t("find.replace_all"),
+                                t("find.replace_all_tip"),
                                 |this| this.replace_all(),
                                 cx,
                             )),
@@ -5103,33 +5418,9 @@ impl NoteApp {
     }
 
     /// 現在タブの最大行長（文字数）。横スクロールバーのつまみ計算用。
-    /// 描画のたびに全行を数え直さないよう版番号等でキャッシュする。
+    /// rope の集計から O(1) で取る（全行走査はしない）。
     fn editor_max_cols(&self) -> usize {
-        let tab = self.tab();
-        let key = (
-            self.active,
-            tab.buffer.version(),
-            tab.path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            tab.title.clone(),
-        );
-        if let Some((cached_key, max_cols)) = &*self.editor_max_cols_cache.borrow() {
-            if *cached_key == key {
-                return *max_cols;
-            }
-        }
-        let mut max_cols = 0usize;
-        for index in 0..tab.buffer.line_count() {
-            let line = tab.buffer.line(index);
-            // 文字数 <= バイト数なので、バイト数が既存最大以下なら数えない
-            if line.len() > max_cols {
-                max_cols = max_cols.max(line.chars().count());
-            }
-        }
-        *self.editor_max_cols_cache.borrow_mut() = Some((key, max_cols));
-        max_cols
+        self.tab().buffer.max_line_chars()
     }
 
     /// エディタの縦／横スクロールバーのジオメトリ。
@@ -5184,8 +5475,9 @@ impl NoteApp {
     }
 
     /// 表示行の文字ごとのハイライト色を返す（行ごと、文字単位）。
-    /// 行をまたぐ状態（複数行コメント等）はキャッシュし、編集時は
-    /// カーソル行以降だけ再計算する。巨大ファイルでも表示分だけ処理する。
+    /// 行をまたぐ状態（複数行コメント等）はチェックポイント＋表示
+    /// ウィンドウでキャッシュし、全行分の状態は保持しない。
+    /// 編集時は影響を受けた最先行以降だけ無効化する。
     fn highlight_colors(
         &self,
         start_line: usize,
@@ -5209,59 +5501,28 @@ impl NoteApp {
         if language == sagaminote_syntax::Language::PlainText {
             return plain;
         }
-        let key = (
-            tab.path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            tab.title.clone(),
-            language,
-        );
+        let key = (tab.buffer.id(), language);
         let version = tab.buffer.version();
-        let cursor_line = tab.buffer.cursor().line;
-        let mut cache = self.highlight_cache.borrow_mut();
-        let entry = cache.get_or_insert_with(|| (key.clone(), version, Vec::new()));
-        if entry.0 != key {
-            *entry = (key.clone(), version, Vec::new());
-        }
-        if entry.1 != version {
-            // 編集行（カーソル行）より前の状態は変わらない前提で切り詰める。
-            // Undo等で離れた行が変わった場合は次の編集・スクロールで追いつく。
-            entry.2.truncate(cursor_line);
-            entry.1 = version;
-        }
-        // 必要な行までの開始状態を用意する
-        while entry.2.len() < end_line {
-            let line_index = entry.2.len();
-            if line_index >= tab.buffer.line_count() {
-                break;
+        let states = {
+            let mut cache = self.highlight_cache.borrow_mut();
+            let entry = cache.get_or_insert_with(|| HighlightCache::new(key, version));
+            if entry.key != key {
+                *entry = HighlightCache::new(key, version);
             }
-            let state = if line_index == 0 {
-                sagaminote_syntax::State::normal()
-            } else {
-                // entry.2[i] は i 行目の開始状態。次行の開始状態は
-                // 前行をトークナイズして得る（下でまとめて計算する）。
-                entry.2[line_index - 1].clone()
-            };
-            if line_index == 0 {
-                entry.2.push(state);
-            } else {
-                let (_, next) = sagaminote_syntax::highlight_line(
-                    language,
-                    tab.buffer.line(line_index - 1),
-                    &state,
-                );
-                entry.2.push(next);
+            if entry.version != version {
+                let from_line = tab.buffer.edited_line_floor(entry.version).unwrap_or(0);
+                entry.invalidate_from(from_line);
+                entry.version = version;
             }
-        }
+            entry.states_for(&tab.buffer, language, start_line, end_line)
+        };
         let dark = self.config.dark;
         (start_line..end_line)
             .map(|line_index| {
                 let text = tab.buffer.line(line_index);
                 let mut colors = vec![palette.text; text.chars().count()];
-                let state = entry
-                    .2
-                    .get(line_index)
+                let state = states
+                    .get(line_index - start_line)
                     .cloned()
                     .unwrap_or_else(sagaminote_syntax::State::normal);
                 let (tokens, _) = sagaminote_syntax::highlight_line(language, text, &state);
@@ -5518,7 +5779,7 @@ impl NoteApp {
                         .py_2()
                         .text_sm()
                         .text_color(rgb(palette.muted))
-                        .child("読み込み中…"),
+                        .child(t("common.loading")),
                 )
             })
             .when(!tab.loading, |el| el.child(lines))
@@ -5557,7 +5818,7 @@ impl NoteApp {
                 "{}{}",
                 git.branch,
                 if git.untracked {
-                    " (未追跡)"
+                    t("status.untracked")
                 } else if git.dirty {
                     " ●"
                 } else {
@@ -5588,7 +5849,7 @@ impl NoteApp {
                     div()
                         .id("status-branch")
                         .tooltip(tooltip::text_tooltip(
-                            "ソース管理パネルを開く／閉じる (Ctrl+Shift+G)",
+                            t("status.source_control_tip"),
                             palette,
                         ))
                         .flex()
@@ -5652,16 +5913,17 @@ impl NoteApp {
                 3.0,
                 0.0,
             ))
-            .child(div().flex_shrink_0().child(format!(
-                "{}行、{}列",
-                cursor.line + 1,
-                cursor.col + 1
+            .child(div().flex_shrink_0().child(tf(
+                "status.line_col",
+                &[
+                    ("line", &(cursor.line + 1).to_string()),
+                    ("col", &(cursor.col + 1).to_string()),
+                ],
             )))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .child(format!("{}文字", tab.buffer.char_count())),
-            )
+            .child(div().flex_shrink_0().child(tf(
+                "status.char_count",
+                &[("count", &tab.buffer.char_count().to_string())],
+            )))
             .child(
                 div()
                     .flex_shrink_0()

@@ -7,6 +7,7 @@ members = [
     "crates/sagaminote-config",
     "crates/sagaminote-ui",
     "crates/sagaminote-syntax",
+    "crates/sagaminote-i18n",
 ]
 
 [workspace.package]

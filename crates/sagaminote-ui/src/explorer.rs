@@ -11,6 +11,7 @@ use crate::anim;
 use crate::file_dialog;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::text_tooltip;
+use crate::translations::{t, tf};
 use crate::{FocusTarget, NoteApp, Palette, git, icon, icon_colored, utf16_to_byte};
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
@@ -44,9 +45,9 @@ pub enum InputKind {
 impl InputKind {
     fn label(&self) -> &'static str {
         match self {
-            InputKind::NewFile { .. } => "新しいファイル名",
-            InputKind::NewFolder { .. } => "新しいフォルダ名",
-            InputKind::Rename { .. } => "新しい名前",
+            InputKind::NewFile { .. } => t("explorer.new_file_name"),
+            InputKind::NewFolder { .. } => t("explorer.new_folder_name"),
+            InputKind::Rename { .. } => t("explorer.new_name"),
         }
     }
 }
@@ -275,7 +276,7 @@ impl NoteApp {
                 files: false,
                 directories: true,
                 multiple: false,
-                prompt: Some("フォルダを開く".into()),
+                prompt: Some(t("common.open_folder").into()),
             });
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(Some(paths))) = receiver.await {
@@ -295,7 +296,7 @@ impl NoteApp {
         self.config.explorer_root = root.to_string_lossy().into_owned();
         self.save_config();
         self.explorer.set_root(root);
-        self.status = "エクスプローラーのルートを変更しました".to_string();
+        self.status = t("explorer.root_changed").to_string();
     }
 
     /// `.gitignore` 判定が必要ならバックグラウンドで実行する。
@@ -347,7 +348,7 @@ impl NoteApp {
         self.explorer.input.clear();
         self.target = FocusTarget::Editor;
         if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-            self.status = "名前が不正です".to_string();
+            self.status = t("explorer.invalid_name").to_string();
             return;
         }
         match kind {
@@ -358,7 +359,9 @@ impl NoteApp {
                         self.explorer.refresh_dir(&dir);
                         self.open_path(path, cx);
                     }
-                    Err(e) => self.status = format!("作成できませんでした: {e}"),
+                    Err(e) => {
+                        self.status = tf("explorer.create_failed", &[("error", &e.to_string())])
+                    }
                 }
             }
             InputKind::NewFolder { dir } => {
@@ -366,9 +369,11 @@ impl NoteApp {
                 match std::fs::create_dir(&path) {
                     Ok(()) => {
                         self.explorer.refresh_dir(&dir);
-                        self.status = format!("フォルダを作成しました: {name}");
+                        self.status = tf("explorer.folder_created", &[("name", &name)]);
                     }
-                    Err(e) => self.status = format!("作成できませんでした: {e}"),
+                    Err(e) => {
+                        self.status = tf("explorer.create_failed", &[("error", &e.to_string())])
+                    }
                 }
             }
             InputKind::Rename { path } => {
@@ -395,9 +400,11 @@ impl NoteApp {
                             }
                         }
                         self.explorer.refresh_dir(&parent);
-                        self.status = format!("名前を変更しました: {name}");
+                        self.status = tf("explorer.renamed", &[("name", &name)]);
                     }
-                    Err(e) => self.status = format!("名前を変更できませんでした: {e}"),
+                    Err(e) => {
+                        self.status = tf("explorer.rename_failed", &[("error", &e.to_string())])
+                    }
                 }
             }
         }
@@ -429,9 +436,9 @@ impl NoteApp {
                     let parent = parent.to_path_buf();
                     self.explorer.refresh_dir(&parent);
                 }
-                self.status = format!("削除しました: {}", path.display());
+                self.status = tf("explorer.deleted", &[("name", &path.display().to_string())]);
             }
-            Err(e) => self.status = format!("削除できませんでした: {e}"),
+            Err(e) => self.status = tf("explorer.delete_failed", &[("error", &e.to_string())]),
         }
     }
 }
@@ -469,7 +476,7 @@ pub fn render_panel(
         .as_ref()
         .and_then(|r| r.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "エクスプローラー".to_string());
+        .unwrap_or_else(|| t("common.explorer").to_string());
     let current_path = app.tab().path.clone();
 
     let mut panel = div()
@@ -504,7 +511,7 @@ pub fn render_panel(
                     app,
                     "explorer-new-file",
                     "note_add",
-                    "ルートに新しいファイルを作成",
+                    t("explorer.new_file_at_root"),
                     light,
                     palette,
                     cx,
@@ -521,7 +528,7 @@ pub fn render_panel(
                     app,
                     "explorer-new-folder",
                     "folder_open",
-                    "ルートに新しいフォルダを作成",
+                    t("explorer.new_folder_at_root"),
                     light,
                     palette,
                     cx,
@@ -538,7 +545,7 @@ pub fn render_panel(
                     app,
                     "explorer-refresh",
                     "refresh",
-                    "最新の状態に更新",
+                    t("common.refresh"),
                     light,
                     palette,
                     cx,
@@ -552,7 +559,7 @@ pub fn render_panel(
                     app,
                     "explorer-open-folder",
                     "folder",
-                    "別のフォルダを開く",
+                    t("explorer.open_another_folder"),
                     light,
                     palette,
                     cx,
@@ -583,7 +590,7 @@ pub fn render_panel(
                     div()
                         .text_sm()
                         .text_color(rgb(palette.muted))
-                        .child("フォルダを開くと、ファイルツリーを表示します。"),
+                        .child(t("explorer.open_folder_hint")),
                 )
                 .child(
                     div()
@@ -603,7 +610,7 @@ pub fn render_panel(
                                 cx.notify();
                             }),
                         )
-                        .child("フォルダを開く"),
+                        .child(t("common.open_folder")),
                 ),
         );
     };
@@ -707,7 +714,10 @@ pub fn render_panel(
                 .py_1()
                 .text_xs()
                 .text_color(rgb(palette.muted))
-                .child(format!("先頭{MAX_ENTRIES}件のみ表示しています")),
+                .child(tf(
+                    "explorer.truncated",
+                    &[("count", &MAX_ENTRIES.to_string())],
+                )),
         );
     }
     // 空き領域の右クリックでルートに対するメニュー
@@ -814,7 +824,7 @@ fn render_input_row(
             div()
                 .text_xs()
                 .text_color(rgb(palette.muted))
-                .child(format!("{label}（Enterで確定、Escで取消）")),
+                .child(tf("explorer.input_hint", &[("label", label)])),
         )
         .child(
             div()
@@ -868,35 +878,32 @@ pub fn render_context_menu(
     );
     let mut items: Vec<Item> = Vec::new();
     if !is_dir {
-        items.push(("開く", |this, path, _, cx| {
+        items.push((t("common.open"), |this, path, _, cx| {
             this.open_path(path, cx);
         }));
     }
     if is_dir {
-        items.push(("新しいファイル", |this, path, _, _| {
+        items.push((t("explorer.new_file"), |this, path, _, _| {
             this.explorer_start_input(InputKind::NewFile { dir: path }, String::new());
         }));
-        items.push(("新しいフォルダ", |this, path, _, _| {
+        items.push((t("explorer.new_folder"), |this, path, _, _| {
             this.explorer_start_input(InputKind::NewFolder { dir: path }, String::new());
         }));
-        items.push((
-            "このフォルダをルートにする",
-            |this, path, _, _| {
-                this.explorer_set_root(path);
-            },
-        ));
+        items.push((t("explorer.make_root"), |this, path, _, _| {
+            this.explorer_set_root(path);
+        }));
     }
-    items.push(("エクスプローラーで表示", |_, path, _, _| {
+    items.push((t("explorer.reveal"), |_, path, _, _| {
         reveal_in_file_manager(&path);
     }));
-    items.push(("名前の変更", |this, path, _, _| {
+    items.push((t("explorer.rename"), |this, path, _, _| {
         let initial = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         this.explorer_start_input(InputKind::Rename { path }, initial);
     }));
-    items.push(("削除", |this, path, _, _| {
+    items.push((t("common.delete"), |this, path, _, _| {
         this.explorer.delete_confirm = Some(path);
     }));
 
@@ -1033,16 +1040,16 @@ pub fn render_delete_confirm(
                             .text_base()
                             .text_color(rgb(palette.text))
                             .child(if is_dir {
-                                "フォルダを削除しますか？"
+                                t("explorer.delete_folder_q")
                             } else {
-                                "ファイルを削除しますか？"
+                                t("explorer.delete_file_q")
                             }),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(rgb(palette.muted))
-                            .child(format!("「{name}」を完全に削除します。元に戻せません。")),
+                            .child(tf("explorer.delete_confirm", &[("name", &name)])),
                     )
                     .child(
                         div()
@@ -1076,7 +1083,7 @@ pub fn render_delete_confirm(
                                             cx.notify();
                                         }),
                                     )
-                                    .child("キャンセル"),
+                                    .child(t("common.cancel")),
                             )
                             .child(
                                 div()
@@ -1105,7 +1112,7 @@ pub fn render_delete_confirm(
                                             cx.notify();
                                         }),
                                     )
-                                    .child("削除"),
+                                    .child(t("common.delete")),
                             ),
                     ),
                 "explorer-delete-card-anim",

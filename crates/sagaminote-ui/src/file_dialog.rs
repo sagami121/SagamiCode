@@ -52,6 +52,7 @@ pub fn pick_folder_blocking() -> Option<Option<PathBuf>> {
 
 #[cfg(windows)]
 mod windows_impl {
+    use crate::translations::t;
     use std::path::{Path, PathBuf};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -104,16 +105,16 @@ mod windows_impl {
 
         let (_strings, filters) = make_filters(&[
             (
-                "テキストファイル (*.txt; *.md; *.log; *.csv; *.json; *.toml; *.rs; *.py; *.ini; *.xml; *.html; *.css; *.js; *.ts)",
+                t("dialog_filter.text_files"),
                 "*.txt;*.md;*.log;*.csv;*.json;*.toml;*.rs;*.py;*.ini;*.xml;*.html;*.css;*.js;*.ts",
             ),
-            ("すべてのファイル (*.*)", "*.*"),
+            (t("dialog_filter.all_files"), "*.*"),
         ]);
         // SAFETY: filters とその文字列は呼び出し中生存する。
         unsafe { dialog.SetFileTypes(&filters) }.ok()?;
         // SAFETY: dialog は有効な IFileOpenDialog。
         let _ = unsafe { dialog.SetFileTypeIndex(1) };
-        let title = wide("テキストファイルを開く");
+        let title = wide(t("dialog_filter.open_text"));
         // SAFETY: title は呼び出し中生存するヌル終端文字列。
         let _ = unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) };
 
@@ -142,7 +143,7 @@ mod windows_impl {
         let options = unsafe { dialog.GetOptions() }.ok()?;
         // SAFETY: dialog は有効な IFileOpenDialog。
         unsafe { dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM) }.ok()?;
-        let title = wide("フォルダを開く");
+        let title = wide(t("common.open_folder"));
         // SAFETY: title は呼び出し中生存するヌル終端文字列。
         let _ = unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) };
         // キャンセルは Err になる
@@ -168,9 +169,9 @@ mod windows_impl {
             unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
 
         let (_strings, filters) = make_filters(&[
-            ("テキストファイル (*.txt)", "*.txt"),
+            (t("dialog_filter.text_txt"), "*.txt"),
             ("Markdown (*.md)", "*.md"),
-            ("すべてのファイル (*.*)", "*.*"),
+            (t("dialog_filter.all_files"), "*.*"),
         ]);
         // SAFETY: filters とその文字列は呼び出し中生存する。
         unsafe { dialog.SetFileTypes(&filters) }.ok()?;
@@ -181,7 +182,7 @@ mod windows_impl {
             // SAFETY: default_name_wide は呼び出し中生存するヌル終端文字列。
             let _ = unsafe { dialog.SetFileName(PCWSTR(default_name_wide.as_ptr())) };
         }
-        let title = wide("名前を付けて保存");
+        let title = wide(t("common.save_as"));
         // SAFETY: title は呼び出し中生存するヌル終端文字列。
         let _ = unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) };
 
