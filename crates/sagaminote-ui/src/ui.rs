@@ -2,6 +2,7 @@
 //! 設定画面はWindows 11 Fluent風、ソース管理はカード型のFluent寄り。
 
 use crate::scrollbar::{self, ScrollTarget};
+use crate::tooltip::text_tooltip;
 use crate::{Confirm, FocusTarget, NoteApp, Palette, editor_font, icon, utf16_to_byte};
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, Window, div, prelude::*, px,
@@ -384,6 +385,7 @@ pub fn render_history(
             .child(
                 div()
                     .id("history-close")
+                    .tooltip(text_tooltip("履歴パネルを閉じる", palette))
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -521,6 +523,7 @@ pub fn render_preview(
                     .child(
                         div()
                             .id("preview-close")
+                            .tooltip(text_tooltip("プレビューを閉じる", palette))
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
@@ -626,6 +629,7 @@ pub fn render_settings(
             .child(
                 div()
                     .id(label)
+                    .tooltip(text_tooltip(description, palette))
                     .flex_shrink_0()
                     .w(px(44.0))
                     .h(px(24.0))
@@ -664,6 +668,7 @@ pub fn render_settings(
                 cx: &mut Context<NoteApp>| {
         div()
             .id(label)
+            .tooltip(text_tooltip(format!("{label} に設定"), palette))
             .flex_shrink_0()
             .px_3()
             .py_1()
@@ -947,6 +952,14 @@ pub fn render_settings(
                         let selected = tab == i;
                         div()
                             .id(label)
+                            .tooltip(text_tooltip(
+                                match label {
+                                    "一般" => "テーマ・フォント・保存などの設定",
+                                    "git連動" => "自動コミットなどの設定",
+                                    _ => "アプリ情報",
+                                },
+                                palette,
+                            ))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1006,6 +1019,7 @@ pub fn render_settings(
                                             .child(
                                                 div()
                                                     .id("settings-close")
+                                                    .tooltip(text_tooltip("設定を閉じる", palette))
                                                     .p_1()
                                                     .rounded_md()
                                                     .cursor_pointer()
@@ -1040,6 +1054,7 @@ pub fn render_settings(
 fn scm_icon_button(
     id: String,
     icon_name: &'static str,
+    tip: &'static str,
     light: bool,
     palette: Palette,
     disabled: bool,
@@ -1048,6 +1063,7 @@ fn scm_icon_button(
 ) -> impl IntoElement {
     div()
         .id(gpui::SharedString::from(id))
+        .tooltip(text_tooltip(tip, palette))
         .p_1()
         .flex_shrink_0()
         .rounded_md()
@@ -1159,6 +1175,7 @@ fn change_row(
                 .child(scm_icon_button(
                     format!("diff-{staged}-{rel_path}"),
                     "diff",
+                    "差分を表示",
                     light,
                     palette,
                     busy,
@@ -1168,6 +1185,7 @@ fn change_row(
                 .child(scm_icon_button(
                     format!("discard-{staged}-{rel_path}"),
                     "undo",
+                    "変更を破棄",
                     light,
                     palette,
                     busy,
@@ -1177,6 +1195,11 @@ fn change_row(
                 .child(scm_icon_button(
                     format!("stage-{staged}-{rel_path}"),
                     if staged { "remove" } else { "add" },
+                    if staged {
+                        "ステージを取り消す"
+                    } else {
+                        "変更をステージ"
+                    },
                     light,
                     palette,
                     busy,
@@ -1283,6 +1306,7 @@ pub fn render_scm_panel(
                 .child(scm_icon_button(
                     "scm-refresh".to_string(),
                     "refresh",
+                    "最新の状態に更新",
                     light,
                     palette,
                     busy,
@@ -1425,6 +1449,10 @@ pub fn render_scm_panel(
         .child(
             div()
                 .id("commit-button")
+                .tooltip(text_tooltip(
+                    "ステージ済みの変更をコミット (Ctrl+Enter)",
+                    palette,
+                ))
                 .flex_1()
                 .h(px(30.0))
                 .flex()
@@ -1455,6 +1483,7 @@ pub fn render_scm_panel(
         .child(
             div()
                 .id("commit-menu-button")
+                .tooltip(text_tooltip("コミットしてプッシュ／同期", palette))
                 .w(px(28.0))
                 .h(px(30.0))
                 .flex()
@@ -1629,6 +1658,7 @@ pub fn render_scm_panel(
             .child(scm_icon_button(
                 "graph-sync".to_string(),
                 "sync",
+                "同期（pull してから push）",
                 light,
                 palette,
                 busy,
@@ -1638,6 +1668,7 @@ pub fn render_scm_panel(
             .child(scm_icon_button(
                 "graph-pull".to_string(),
                 "south",
+                "プル（リモートの変更を取り込む）",
                 light,
                 palette,
                 busy,
@@ -1647,6 +1678,7 @@ pub fn render_scm_panel(
             .child(scm_icon_button(
                 "graph-push".to_string(),
                 "north",
+                "プッシュ（コミットをリモートへ送る）",
                 light,
                 palette,
                 busy,
@@ -1656,6 +1688,7 @@ pub fn render_scm_panel(
             .child(scm_icon_button(
                 "graph-refresh".to_string(),
                 "refresh",
+                "最新の状態に更新",
                 light,
                 palette,
                 busy,
@@ -1678,12 +1711,22 @@ pub fn render_scm_panel(
         let selected = app.selected_commit == Some(index);
         let hash = entry.hash.clone();
         let subject = entry.subject.clone();
-        let mut subject_row = div().flex().flex_row().items_center().gap_1().min_w_0();
-        for reference in &entry.refs {
+        // バッジが多いときは最大4件＋「+n」に省略し、行は折り返して
+        // パネル幅内に収める（バッジ自体も長ければ省略表示）。
+        // 全件は「+n」のツールチップで確認できる。
+        const MAX_BADGES: usize = 4;
+        let mut subject_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0();
+        for reference in entry.refs.iter().take(MAX_BADGES) {
             subject_row = subject_row.child(
                 div()
                     .flex_shrink_0()
-                    .max_w(px(110.0))
+                    .max_w(px(100.0))
                     .truncate()
                     .px_2()
                     .rounded_full()
@@ -1693,10 +1736,24 @@ pub fn render_scm_panel(
                     .child(reference.clone()),
             );
         }
+        if entry.refs.len() > MAX_BADGES {
+            subject_row = subject_row.child(
+                div()
+                    .id(gpui::SharedString::from(format!("graph-refs-{index}")))
+                    .tooltip(text_tooltip(entry.refs.join("\n"), palette))
+                    .flex_shrink_0()
+                    .px_2()
+                    .rounded_full()
+                    .bg(gpui::rgba((palette.accent << 8) | 0x26))
+                    .text_xs()
+                    .text_color(rgb(palette.accent))
+                    .child(format!("+{}", entry.refs.len() - MAX_BADGES)),
+            );
+        }
         subject_row = subject_row.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(70.0))
                 .truncate()
                 .text_sm()
                 .text_color(rgb(palette.text))
@@ -1763,6 +1820,8 @@ pub fn render_scm_panel(
                         .child(subject_row)
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .truncate()
                                 .text_xs()
                                 .text_color(rgb(palette.muted))
@@ -1794,6 +1853,11 @@ pub fn render_scm_panel(
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!("graph-preview-{index}")))
+                            .tooltip(text_tooltip(
+                                "現在のファイルをこのコミットの内容でプレビュー",
+                                palette,
+                            ))
+                            .truncate()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -2014,6 +2078,7 @@ pub fn render_diff_view(
                     .child(
                         div()
                             .id("diff-close")
+                            .tooltip(text_tooltip("差分表示を閉じる", palette))
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()

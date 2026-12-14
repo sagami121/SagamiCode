@@ -8,6 +8,7 @@ mod palette;
 mod preview;
 mod scrollbar;
 mod titlebar;
+mod tooltip;
 mod ui;
 
 use sagaminote_config as config;
@@ -3593,9 +3594,11 @@ impl NoteApp {
                              icon_size: f32,
                              area: WindowControlArea,
                              close: bool,
+                             tip: &'static str,
                              cx: &mut Context<NoteApp>| {
             div()
                 .id(icon_name)
+                .tooltip(tooltip::text_tooltip(tip, palette))
                 .w(px(46.0))
                 .h(px(36.0))
                 .flex_shrink_0()
@@ -3701,10 +3704,12 @@ impl NoteApp {
             let mode_button = |id: &'static str,
                                icon_name: &'static str,
                                mode: MdMode,
+                               tip: &'static str,
                                cx: &mut Context<NoteApp>| {
                 let active = self.tab().md_mode == mode;
                 div()
                     .id(id)
+                    .tooltip(tooltip::text_tooltip(tip, palette))
                     .p_1()
                     .flex_shrink_0()
                     .rounded_md()
@@ -3722,17 +3727,25 @@ impl NoteApp {
                     .child(icon(icon_name, light, 18.0))
             };
             bar = bar
-                .child(mode_button("md-mode-edit", "edit", MdMode::Edit, cx))
+                .child(mode_button(
+                    "md-mode-edit",
+                    "edit",
+                    MdMode::Edit,
+                    "編集 (Ctrl+Shift+V で切替)",
+                    cx,
+                ))
                 .child(mode_button(
                     "md-mode-split",
                     "split_screen",
                     MdMode::Split,
+                    "分割表示 (Ctrl+Shift+V で切替)",
                     cx,
                 ))
                 .child(mode_button(
                     "md-mode-preview",
                     "visibility",
                     MdMode::Preview,
+                    "プレビュー (Ctrl+Shift+V で切替)",
                     cx,
                 ));
         }
@@ -3748,10 +3761,12 @@ impl NoteApp {
                        label: &'static str,
                        active: bool,
                        badge: usize,
+                       tip: &'static str,
                        action: fn(&mut NoteApp, &mut Context<NoteApp>),
                        cx: &mut Context<NoteApp>| {
             div()
                 .id(id)
+                .tooltip(tooltip::text_tooltip(tip, palette))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -3818,6 +3833,7 @@ impl NoteApp {
                         "フォルダ",
                         self.show_explorer,
                         0,
+                        "ファイルエクスプローラー (Ctrl+Shift+E)",
                         |this, _| this.toggle_explorer(),
                         cx,
                     ))
@@ -3827,6 +3843,7 @@ impl NoteApp {
                         "ソース管理",
                         self.show_scm,
                         change_count,
+                        "ソース管理 (Ctrl+Shift+G)",
                         |this, cx| this.toggle_scm(cx),
                         cx,
                     ))
@@ -3836,6 +3853,7 @@ impl NoteApp {
                         "履歴",
                         self.history.is_some(),
                         0,
+                        "現在のファイルのコミット履歴",
                         |this, cx| {
                             if this.history.is_some() {
                                 this.history = None;
@@ -3849,6 +3867,7 @@ impl NoteApp {
             .child(
                 div()
                     .id("menu-settings")
+                    .tooltip(tooltip::text_tooltip("設定", palette))
                     .p_1()
                     .flex_shrink_0()
                     .rounded_full()
@@ -3876,6 +3895,7 @@ impl NoteApp {
                     16.0,
                     WindowControlArea::Min,
                     false,
+                    "最小化",
                     cx,
                 ))
                 .child(window_button(
@@ -3887,6 +3907,11 @@ impl NoteApp {
                     14.0,
                     WindowControlArea::Max,
                     false,
+                    if maximized {
+                        "元のサイズに戻す"
+                    } else {
+                        "最大化"
+                    },
                     cx,
                 ))
                 .child(window_button(
@@ -3894,6 +3919,7 @@ impl NoteApp {
                     16.0,
                     WindowControlArea::Close,
                     true,
+                    "閉じる",
                     cx,
                 )),
         )
@@ -3918,9 +3944,15 @@ impl NoteApp {
             .overflow_hidden();
         for (index, tab) in self.tabs.iter().enumerate() {
             let selected = index == self.active;
+            let tab_tip = tab
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.title.clone());
             tabs = tabs.child(
                 div()
                     .id(gpui::SharedString::from(format!("tab-{index}")))
+                    .tooltip(tooltip::text_tooltip(tab_tip, palette))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3972,6 +4004,7 @@ impl NoteApp {
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!("tab-close-{index}")))
+                            .tooltip(tooltip::text_tooltip("タブを閉じる (Ctrl+W)", palette))
                             .p(px(2.0))
                             .flex_shrink_0()
                             .rounded_sm()
@@ -3992,6 +4025,7 @@ impl NoteApp {
         tabs = tabs.child(
             div()
                 .id("tab-new")
+                .tooltip(tooltip::text_tooltip("新規タブ (Ctrl+N)", palette))
                 .mb(px(4.0))
                 .p_1()
                 .flex_shrink_0()
@@ -4347,26 +4381,29 @@ impl NoteApp {
                 )
                 .when_some(ime, |el, ime| el.child(ime))
         };
-        let small_button =
-            |label: &'static str, action: fn(&mut NoteApp), cx: &mut Context<NoteApp>| {
-                div()
-                    .id(label)
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
-                    .text_color(rgb(palette.text))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette.hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            action(this);
-                            cx.notify();
-                        }),
-                    )
-                    .child(label)
-            };
+        let small_button = |label: &'static str,
+                            tip: &'static str,
+                            action: fn(&mut NoteApp),
+                            cx: &mut Context<NoteApp>| {
+            div()
+                .id(label)
+                .tooltip(tooltip::text_tooltip(tip, palette))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .text_color(rgb(palette.text))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        action(this);
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
         div()
             .mx_2()
             .mb_1()
@@ -4386,11 +4423,22 @@ impl NoteApp {
                     .gap_2()
                     .child(icon("search", light, 16.0))
                     .child(field("検索", &self.search_query, FocusTarget::Search, cx))
-                    .child(small_button("次へ", |this| this.find_next(true), cx))
-                    .child(small_button("前へ", |this| this.find_next(false), cx))
+                    .child(small_button(
+                        "次へ",
+                        "次の一致へ (Enter)",
+                        |this| this.find_next(true),
+                        cx,
+                    ))
+                    .child(small_button(
+                        "前へ",
+                        "前の一致へ (Shift+Enter)",
+                        |this| this.find_next(false),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("case-toggle")
+                            .tooltip(tooltip::text_tooltip("大文字と小文字を区別する", palette))
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -4419,6 +4467,7 @@ impl NoteApp {
                     .child(
                         div()
                             .id("find-close")
+                            .tooltip(tooltip::text_tooltip("検索バーを閉じる (Esc)", palette))
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
@@ -4444,8 +4493,18 @@ impl NoteApp {
                         .gap_2()
                         .child(icon("find_replace", light, 16.0))
                         .child(field("置換", &self.replace_query, FocusTarget::Replace, cx))
-                        .child(small_button("置換", |this| this.replace_one(), cx))
-                        .child(small_button("すべて置換", |this| this.replace_all(), cx)),
+                        .child(small_button(
+                            "置換",
+                            "現在の一致を置換して次へ",
+                            |this| this.replace_one(),
+                            cx,
+                        ))
+                        .child(small_button(
+                            "すべて置換",
+                            "一致する箇所をすべて置換",
+                            |this| this.replace_all(),
+                            cx,
+                        )),
                 )
             })
     }
@@ -4935,6 +4994,10 @@ impl NoteApp {
                 el.child(
                     div()
                         .id("status-branch")
+                        .tooltip(tooltip::text_tooltip(
+                            "ソース管理パネルを開く／閉じる (Ctrl+Shift+G)",
+                            palette,
+                        ))
                         .flex()
                         .flex_row()
                         .items_center()

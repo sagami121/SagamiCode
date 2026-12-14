@@ -9,6 +9,7 @@
 #[cfg(windows)]
 use crate::file_dialog;
 use crate::scrollbar::{self, ScrollTarget};
+use crate::tooltip::text_tooltip;
 use crate::{FocusTarget, NoteApp, Palette, git, icon, icon_colored, utf16_to_byte};
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
@@ -501,6 +502,7 @@ pub fn render_panel(
                 .child(header_button(
                     "explorer-new-file",
                     "note_add",
+                    "ルートに新しいファイルを作成",
                     light,
                     palette,
                     cx,
@@ -516,6 +518,7 @@ pub fn render_panel(
                 .child(header_button(
                     "explorer-new-folder",
                     "folder_open",
+                    "ルートに新しいフォルダを作成",
                     light,
                     palette,
                     cx,
@@ -531,6 +534,7 @@ pub fn render_panel(
                 .child(header_button(
                     "explorer-refresh",
                     "refresh",
+                    "最新の状態に更新",
                     light,
                     palette,
                     cx,
@@ -543,6 +547,7 @@ pub fn render_panel(
                 .child(header_button(
                     "explorer-open-folder",
                     "folder",
+                    "別のフォルダを開く",
                     light,
                     palette,
                     cx,
@@ -734,6 +739,7 @@ pub fn render_panel(
 fn header_button(
     id: &'static str,
     icon_name: &'static str,
+    tip: &'static str,
     light: bool,
     palette: Palette,
     cx: &mut Context<NoteApp>,
@@ -741,6 +747,7 @@ fn header_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tooltip(text_tooltip(tip, palette))
         .p_1()
         .flex_shrink_0()
         .rounded_md()
