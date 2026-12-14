@@ -9,6 +9,12 @@ license.workspace = true
 name = "sagami-note"
 path = "src/main.rs"
 
+[package.metadata.winresource]
+ProductName = "SagamiNote"
+FileDescription = "SagamiNote"
+OriginalFilename = "sagami-note.exe"
+LegalCopyright = "Copyright (c) 2026 3aGaM1"
+
 [dependencies]
 gpui = "0.2.2"
 sagaminote-core = { path = "../sagaminote-core" }
@@ -25,12 +31,6 @@ raw-window-handle = "0.6"
 windows = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-core = "0.59"
 
-
-
-
-
-
-
-
-
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
