@@ -548,6 +548,63 @@ struct HighlightCache {
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
 
+/// これより長い行は「長大行」として扱い、ハイライトは表示範囲だけを
+/// 切り出して行う（行全体のトークン化をしない）。改行なし1行JSON
+/// （16万文字・トークン約4.8万個）を毎フレーム全描画すると、セグメント
+/// ごとにGPUI要素が作られてメモリ数百MB・CPU高負荷になるため。
+const LONG_LINE_CHARS: usize = 4_000;
+/// 1行あたり描画する最大文字数（表示幅予算とは別に絶対上限）。
+const MAX_RENDER_LINE_CHARS: usize = 1_000;
+
+/// 行テキストの表示窓（文字単位の列範囲と、その範囲の文字列）。
+/// `col_offset` から表示幅 `width_budget`（半角=1単位）分だけ切り出す。
+/// 戻り値は (開始列, 終了列, 窓テキスト, 行全体の文字数)。
+/// 行全体の文字数は、窓が末尾まで届いた場合だけ正確で、届かない場合は
+/// 「終了列より大きい」ことだけが分かる下限値（usize::MAX ではない）。
+fn line_window(text: &str, col_offset: usize, width_budget: f32) -> (usize, usize, String, bool) {
+    let mut chars = text.char_indices();
+    // col_offset まで進める（バイト位置だけ取る。文字列コピーはしない）
+    let mut start_byte = text.len();
+    let mut start_col = col_offset;
+    for _ in 0..col_offset {
+        match chars.next() {
+            Some(_) => {}
+            None => {
+                start_col = text.chars().count();
+                break;
+            }
+        }
+    }
+    if let Some((byte, _)) = chars.clone().next() {
+        start_byte = byte;
+    } else if start_col == col_offset {
+        start_byte = text.len();
+    }
+    // 窓の終了位置: 表示幅予算か文字数上限まで
+    let mut width = 0.0f32;
+    let mut end_byte = start_byte;
+    let mut end_col = start_col;
+    let mut reached_end = true;
+    for (byte, ch) in text[start_byte..].char_indices() {
+        if end_col - start_col >= MAX_RENDER_LINE_CHARS || width > width_budget {
+            reached_end = false;
+            break;
+        }
+        width += char_display_width(ch, width);
+        end_byte = start_byte + byte + ch.len_utf8();
+        end_col += 1;
+    }
+    if reached_end && end_byte < text.len() {
+        reached_end = false;
+    }
+    (
+        start_col,
+        end_col,
+        text[start_byte..end_byte].to_string(),
+        reached_end,
+    )
+}
+
 impl HighlightCache {
     fn new(key: (u64, sagaminote_syntax::Language), version: u64) -> Self {
         Self {
@@ -616,8 +673,12 @@ impl HighlightCache {
             let mut state = self.window.last().unwrap().clone();
             buffer.for_each_line(line, end, &mut |line_index, text| {
                 self.store_checkpoint(line_index, &state);
-                let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
-                state = next;
+                // 長大行はトークン化せず状態を持ち越す（近似。次行以降の
+                // 色がずれる場合はあるが、数万トークン生成を避ける）
+                if text.len() <= LONG_LINE_CHARS * 4 {
+                    let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
+                    state = next;
+                }
                 self.window.push(state.clone());
                 true
             });
@@ -648,8 +709,10 @@ impl HighlightCache {
             if line_index >= start {
                 window.push(state.clone());
             }
-            let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
-            state = next;
+            if text.len() <= LONG_LINE_CHARS * 4 {
+                let (_, next) = sagaminote_syntax::highlight_line(language, text, &state);
+                state = next;
+            }
             true
         });
         window.push(state);
@@ -2350,8 +2413,8 @@ impl NoteApp {
         // 実装するまでは設定によらず横スクロールでカーソルを可視化する。
         // scroll_col は描画側 col_offset と同じ「列」のまま、
         // 見えているかの判定だけ表示幅（全角=2）で行う
-        let line_text = tab.buffer.line(cursor.line).to_string();
-        tab.scroll_col = adjusted_scroll_col(&line_text, tab.scroll_col, cursor.col);
+        let line_text = tab.buffer.line(cursor.line);
+        tab.scroll_col = adjusted_scroll_col(line_text, tab.scroll_col, cursor.col);
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -3860,10 +3923,12 @@ impl NoteApp {
         let pos = self.pos_for_point(event.position);
         if event.click_count >= 2 {
             // ダブルクリックで単語選択
-            let line_text = self.tab().buffer.line(pos.line).to_string();
-            let chars: Vec<char> = line_text.chars().collect();
+            // 長大行でも全文字を集めないよう、クリック位置の前後だけ見る
+            let line_text = self.tab().buffer.line(pos.line);
+            let window_start = pos.col.saturating_sub(512);
+            let chars: Vec<char> = line_text.chars().skip(window_start).take(1024).collect();
             let is_word = |c: char| c.is_alphanumeric() || c == '_';
-            let mut start = pos.col.min(chars.len());
+            let mut start = pos.col.saturating_sub(window_start).min(chars.len());
             let mut end = start;
             if start < chars.len() && is_word(chars[start]) {
                 while start > 0 && is_word(chars[start - 1]) {
@@ -3873,6 +3938,8 @@ impl NoteApp {
                     end += 1;
                 }
             }
+            let start = window_start + start;
+            let end = window_start + end;
             let tab = self.tab_mut();
             tab.buffer.set_cursor(
                 Pos {
@@ -5474,21 +5541,22 @@ impl NoteApp {
         (vertical, horizontal)
     }
 
-    /// 表示行の文字ごとのハイライト色を返す（行ごと、文字単位）。
+    /// 表示窓（行番号, 開始列, 窓テキスト）ごとの文字単位ハイライト色。
+    /// 長大行では窓テキストだけをトークン化するので、16万文字の1行でも
+    /// 生成されるトークンは表示分（数百文字）だけになる。
     /// 行をまたぐ状態（複数行コメント等）はチェックポイント＋表示
     /// ウィンドウでキャッシュし、全行分の状態は保持しない。
-    /// 編集時は影響を受けた最先行以降だけ無効化する。
     fn highlight_colors(
         &self,
-        start_line: usize,
-        end_line: usize,
+        windows: &[(usize, usize, String, bool)],
         palette: Palette,
     ) -> Vec<Vec<u32>> {
         let tab = self.tab();
-        let plain: Vec<Vec<u32>> = (start_line..end_line)
-            .map(|line| vec![palette.text; tab.buffer.line(line).chars().count()])
+        let plain: Vec<Vec<u32>> = windows
+            .iter()
+            .map(|(_, _, text, _)| vec![palette.text; text.chars().count()])
             .collect();
-        if !self.config.syntax_highlight || tab.loading {
+        if windows.is_empty() || !self.config.syntax_highlight || tab.loading {
             return plain;
         }
         let Some(language) = tab
@@ -5501,6 +5569,8 @@ impl NoteApp {
         if language == sagaminote_syntax::Language::PlainText {
             return plain;
         }
+        let start_line = windows.first().unwrap().0;
+        let end_line = windows.last().unwrap().0 + 1;
         let key = (tab.buffer.id(), language);
         let version = tab.buffer.version();
         let states = {
@@ -5517,34 +5587,44 @@ impl NoteApp {
             entry.states_for(&tab.buffer, language, start_line, end_line)
         };
         let dark = self.config.dark;
-        (start_line..end_line)
-            .map(|line_index| {
-                let text = tab.buffer.line(line_index);
-                let mut colors = vec![palette.text; text.chars().count()];
+        windows
+            .iter()
+            .map(|(line_index, start_col, window_text, _)| {
+                let mut colors = vec![palette.text; window_text.chars().count()];
                 let state = states
                     .get(line_index - start_line)
                     .cloned()
                     .unwrap_or_else(sagaminote_syntax::State::normal);
-                let (tokens, _) = sagaminote_syntax::highlight_line(language, text, &state);
-                // バイト位置→文字位置の対応表
-                let byte_to_char: std::collections::HashMap<usize, usize> = text
-                    .char_indices()
-                    .enumerate()
-                    .map(|(ci, (bi, _))| (bi, ci))
-                    .chain(std::iter::once((text.len(), colors.len())))
-                    .collect();
+                let full_text = tab.buffer.line(*line_index);
+                // 通常行は行全体をトークン化（窓の開始位置が文字列・
+                // コメントの途中でも正しい色になる）。長大行は窓だけ。
+                let (source, base_col) = if full_text.len() <= LONG_LINE_CHARS * 4 {
+                    (full_text, 0usize)
+                } else {
+                    (window_text.as_str(), *start_col)
+                };
+                let (tokens, _) = sagaminote_syntax::highlight_line(language, source, &state);
+                // トークンは隙間なく行を覆うので、文字位置は累積で追える
+                // （バイト→文字の対応表を作らない）。
+                let mut char_pos = base_col;
                 for token in tokens {
+                    let token_chars = source[token.range.clone()].chars().count();
+                    let token_start = char_pos;
+                    let token_end = char_pos + token_chars;
+                    char_pos = token_end;
+                    if token_end <= *start_col {
+                        continue;
+                    }
+                    if token_start >= start_col + colors.len() {
+                        break;
+                    }
                     let color = token_color(token.kind, dark, palette);
                     if color == palette.text {
                         continue;
                     }
-                    let start = byte_to_char.get(&token.range.start).copied().unwrap_or(0);
-                    let end = byte_to_char
-                        .get(&token.range.end)
-                        .copied()
-                        .unwrap_or(colors.len());
-                    let end = end.min(colors.len());
-                    for slot in colors.iter_mut().take(end).skip(start) {
+                    let from = token_start.max(*start_col) - start_col;
+                    let to = (token_end - start_col).min(colors.len());
+                    for slot in colors.iter_mut().take(to).skip(from) {
                         *slot = color;
                     }
                 }
@@ -5581,14 +5661,31 @@ impl NoteApp {
             16.0
         };
 
-        let line_colors = self.highlight_colors(start_line, end_line, palette);
+        // 表示窓: 横方向も表示範囲だけ切り出す。長大行（改行なしJSON等）
+        // を行全体描画するとセグメント要素が数万個作られ、メモリが
+        // 数百MBに膨れるため、描画・ハイライトとも窓内に限定する。
+        let bounds_width = f32::from(self.editor_bounds.get().size.width);
+        let width_budget = if bounds_width > 0.0 {
+            ((bounds_width - gutter_width - 12.0) / char_width_px(font_size) + 8.0)
+                .clamp(40.0, 800.0)
+        } else {
+            200.0
+        };
+        let windows: Vec<(usize, usize, String, bool)> = (start_line..end_line)
+            .map(|line_index| {
+                let (start_col, _, text, reached_end) =
+                    line_window(tab.buffer.line(line_index), tab.scroll_col, width_budget);
+                (line_index, start_col, text, reached_end)
+            })
+            .collect();
+        let line_colors = self.highlight_colors(&windows, palette);
         let mut lines = div().flex().flex_col().w_full();
-        for line_index in start_line..end_line {
-            let colors = &line_colors[line_index - start_line];
-            let text = tab.buffer.line(line_index);
-            let chars: Vec<char> = text.chars().collect();
-            // 横スクロール（ensure_cursor_visible参照）
-            let col_offset = tab.scroll_col.min(chars.len());
+        for (window_index, (line_index, col_offset, window_text, reached_end)) in
+            windows.into_iter().enumerate()
+        {
+            let colors = &line_colors[window_index];
+            let chars: Vec<char> = window_text.chars().collect();
+            let col_offset = col_offset;
             // セグメント分割: 選択・変換中・カーソル位置
             // (text, selected, marked, color)
             let mut segments: Vec<(String, bool, bool, u32)> = Vec::new();
@@ -5601,7 +5698,8 @@ impl NoteApp {
                     segments.push((std::mem::take(current), state.0, state.1, state.2));
                 }
             };
-            for (col, ch) in chars.iter().enumerate().skip(col_offset) {
+            for (index, ch) in chars.iter().enumerate() {
+                let col = col_offset + index;
                 let pos = Pos {
                     line: line_index,
                     col,
@@ -5611,7 +5709,7 @@ impl NoteApp {
                 let state = (
                     selected,
                     marked,
-                    colors.get(col).copied().unwrap_or(palette.text),
+                    colors.get(index).copied().unwrap_or(palette.text),
                 );
                 if state != current_state {
                     push_segment(&mut segments, &mut current, current_state);
@@ -5621,23 +5719,25 @@ impl NoteApp {
             }
             push_segment(&mut segments, &mut current, current_state);
             // 行末まで選択が続く場合は改行分も色付け
-            let newline_selected = selection.is_some_and(|(start, end)| {
-                Pos {
-                    line: line_index,
-                    col: chars.len(),
-                } >= start
-                    && Pos {
+            let line_end_col = col_offset + chars.len();
+            let newline_selected = reached_end
+                && selection.is_some_and(|(start, end)| {
+                    Pos {
                         line: line_index,
-                        col: chars.len(),
-                    } < end
-            });
+                        col: line_end_col,
+                    } >= start
+                        && Pos {
+                            line: line_index,
+                            col: line_end_col,
+                        } < end
+                });
 
             let diff_color = tab.diff.get(&line_index).map(|kind| match kind {
                 DiffKind::Added => 0x2ea043,
                 DiffKind::Modified => 0xd29922,
                 DiffKind::Deleted => 0xf85149,
             });
-            let is_cursor_line = cursor.line == line_index;
+            let is_cursor_line = cursor.line == line_index && cursor.col >= col_offset;
             let cursor_col_in_view = cursor.col.saturating_sub(col_offset);
 
             let mut text_row = div()
@@ -5683,7 +5783,11 @@ impl NoteApp {
                 }
                 rendered_cols += segment_len;
             }
-            if is_cursor_line && !cursor_drawn {
+            if is_cursor_line
+                && !cursor_drawn
+                && cursor.col >= col_offset
+                && cursor.col <= line_end_col
+            {
                 text_row = text_row.child(cursor_bar(
                     line_height,
                     palette,
@@ -5698,7 +5802,7 @@ impl NoteApp {
                         .bg(rgb(palette.selection)),
                 );
             }
-            if chars.is_empty() && !is_cursor_line {
+            if chars.is_empty() && reached_end && col_offset == 0 && !is_cursor_line {
                 text_row = text_row.child(div().h(px(line_height)).child(" "));
             }
 
@@ -5920,6 +6024,9 @@ impl NoteApp {
                     ("col", &(cursor.col + 1).to_string()),
                 ],
             )))
+            .when(tab.buffer.max_line_chars() > LONG_LINE_CHARS, |el| {
+                el.child(div().flex_shrink_0().child(t("status.long_line_limited")))
+            })
             .child(div().flex_shrink_0().child(tf(
                 "status.char_count",
                 &[("count", &tab.buffer.char_count().to_string())],
@@ -6281,9 +6388,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetSource, Encoding, ICONS, IconAssets, Newline, PathBuf, Pos, SessionTab, parse_session,
-        serialize_session,
+        AssetSource, Encoding, ICONS, IconAssets, MAX_RENDER_LINE_CHARS, Newline, PathBuf, Pos,
+        SessionTab, line_window, parse_session, serialize_session,
     };
+
+    #[test]
+    fn line_window_limits_long_line() {
+        // 改行なしJSON相当の長大行でも窓は表示幅分だけ
+        let text = "a".repeat(160_000);
+        let (start, end, window, reached_end) = line_window(&text, 0, 200.0);
+        assert_eq!(start, 0);
+        assert!(end <= 202, "end={end}");
+        assert_eq!(window.chars().count(), end);
+        assert!(!reached_end);
+        // 横スクロールして末尾付近: 窓は末尾まで届く
+        let (start, end, window, reached_end) = line_window(&text, 159_950, 200.0);
+        assert_eq!((start, end), (159_950, 160_000));
+        assert_eq!(window.len(), 50);
+        assert!(reached_end);
+        // オフセットが行末を超えたら空窓
+        let (start, end, window, reached_end) = line_window(&text, 200_000, 200.0);
+        assert_eq!((start, end), (160_000, 160_000));
+        assert!(window.is_empty());
+        assert!(reached_end);
+        // 短い行は全体
+        let (start, end, window, reached_end) = line_window("hello", 0, 200.0);
+        assert_eq!(
+            (start, end, window.as_str(), reached_end),
+            (0, 5, "hello", true)
+        );
+        // 全角は表示幅で数える（予算200なら約110文字）
+        let text = "あ".repeat(10_000);
+        let (_, end, _, _) = line_window(&text, 0, 200.0);
+        assert!(end < 120, "end={end}");
+        // 文字数上限
+        let text = "a".repeat(10_000);
+        let (_, end, _, _) = line_window(&text, 0, 100_000.0);
+        assert_eq!(end, MAX_RENDER_LINE_CHARS);
+    }
 
     #[test]
     fn icon_assets_load_all_icons() {

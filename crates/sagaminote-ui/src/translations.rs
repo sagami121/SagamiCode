@@ -117,6 +117,7 @@ const JA: Table = &[
     ),
     ("status.line_col", "{line}行、{col}列"),
     ("status.char_count", "{count}文字"),
+    ("status.long_line_limited", "長い行のため表示を制限中"),
     (
         "msg.settings_save_failed",
         "設定を保存できませんでした: {error}",
@@ -596,6 +597,7 @@ const EN: Table = &[
     ),
     ("status.line_col", "Ln {line}, Col {col}"),
     ("status.char_count", "{count} characters"),
+    ("status.long_line_limited", "Long line: display limited"),
     (
         "msg.settings_save_failed",
         "Could not save settings: {error}",
@@ -1045,6 +1047,7 @@ const ZH_CN: Table = &[
     ),
     ("status.line_col", "第 {line} 行，第 {col} 列"),
     ("status.char_count", "{count} 个字符"),
+    ("status.long_line_limited", "行过长，显示受限"),
     ("msg.settings_save_failed", "无法保存设置：{error}"),
     (
         "msg.markdown_preview_md_only",
@@ -1416,6 +1419,7 @@ const KO: Table = &[
     ),
     ("status.line_col", "{line}행, {col}열"),
     ("status.char_count", "{count}자"),
+    ("status.long_line_limited", "긴 줄이라 표시 제한 중"),
     (
         "msg.settings_save_failed",
         "설정을 저장할 수 없습니다: {error}",

@@ -116,11 +116,16 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
         return cursor_col;
     }
     // scroll_col..=cursor_col の各列における表示幅を1回走査で集める
-    // （長い行でも列ごとに先頭から数え直さない）
+    // （長い行でも列ごとに先頭から数え直さない）。
+    // ただし長大行でカーソルが遠い場合に全列分を確保しないよう、
+    // 保持するのはカーソル直前の一定列数だけにする（表示幅80分は
+    // その範囲に十分収まる。幅0の文字が大量に続く場合だけ近似になる）。
+    const KEEP_COLS: usize = 4096;
+    let keep_from = scroll_col.max(cursor_col.saturating_sub(KEEP_COLS));
     let mut width = 0.0f32;
-    let mut widths = Vec::with_capacity(cursor_col - scroll_col + 1);
+    let mut widths = Vec::with_capacity(cursor_col - keep_from + 1);
     for (col, ch) in text.chars().enumerate() {
-        if (scroll_col..=cursor_col).contains(&col) {
+        if (keep_from..=cursor_col).contains(&col) {
             widths.push(width);
         }
         if col == cursor_col {
@@ -128,7 +133,7 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
         }
         width += char_display_width(ch, width);
     }
-    if widths.len() < cursor_col - scroll_col + 1 {
+    if widths.len() < cursor_col - keep_from + 1 {
         // 行がカーソル列より短い場合は行末の幅で締める
         widths.push(width);
     }
@@ -137,7 +142,7 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
     while advance + 1 < widths.len() && cursor_width > widths[advance] + VISIBLE_WIDTH {
         advance += 1;
     }
-    scroll_col + advance
+    keep_from + advance
 }
 
 #[cfg(test)]
@@ -235,6 +240,9 @@ mod tests {
         assert_eq!(adjusted_scroll_col(&full, 0, 40), 0);
         // カーソルが左に戻ったらそこまで戻す
         assert_eq!(adjusted_scroll_col(&full, 56, 10), 10);
+        // 長大行（16万文字）でカーソル末尾でも正しく送れる
+        let huge = "a".repeat(160_000);
+        assert_eq!(adjusted_scroll_col(&huge, 0, 160_000), 160_000 - 80);
         // 混在: 半角40+全角40（幅約112.7）、カーソル末尾。
         // 半角33文字分送れば残り（幅約79.7）が収まる
         let mixed = format!("{}{}", "a".repeat(40), "あ".repeat(40));
