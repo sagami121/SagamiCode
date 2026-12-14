@@ -7,8 +7,8 @@ use crate::tooltip::text_tooltip;
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{Confirm, FocusTarget, NoteApp, Palette, editor_font, icon, utf16_to_byte};
 use gpui::{
-    Context, IntoElement, MouseButton, ParentElement, Styled, Window, div, prelude::*, px,
-    relative, rgb,
+    Context, Div, IntoElement, MouseButton, ParentElement, Stateful, Styled, Window, div,
+    prelude::*, px, relative, rgb,
 };
 use sagaminote_core::textio::Encoding;
 use std::path::PathBuf;
@@ -810,39 +810,59 @@ pub fn render_settings(
             .child(label)
     };
 
-    let card = |title: &'static str, description: &'static str, icon_name: &'static str| {
+    // チップ選択カードは2段構成（上段: アイコン＋ラベル、下段: チップを折り返し）。
+    // 1段に並べるとチップが横幅を取り、ラベル列が1文字幅まで潰れるため。
+    let chip_card = |title: &'static str,
+                     description: &'static str,
+                     icon_name: &'static str,
+                     chips: Vec<Stateful<Div>>| {
         div()
             .flex_shrink_0()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .p_3()
             .rounded_lg()
             .bg(rgb(palette.card))
             .border_1()
             .border_color(rgb(palette.border))
-            .child(icon(icon_name, light, 20.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(icon_name, light, 20.0))
                     .child(
                         div()
-                            .whitespace_normal()
-                            .text_sm()
-                            .text_color(rgb(palette.text))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child(description),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .text_color(rgb(palette.text))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(description),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .children(chips),
             )
     };
 
@@ -853,43 +873,43 @@ pub fn render_settings(
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                card(
-                    t("settings.language"),
-                    t("settings.language_desc"),
-                    "language",
-                )
-                .child(chip(
-                    t("settings.language_system"),
-                    app.config.language == "system",
-                    |this| this.set_language("system"),
-                    cx,
-                ))
-                .child(chip(
-                    "日本語",
-                    app.config.language == "ja",
-                    |this| this.set_language("ja"),
-                    cx,
-                ))
-                .child(chip(
-                    "English",
-                    app.config.language == "en",
-                    |this| this.set_language("en"),
-                    cx,
-                ))
-                .child(chip(
-                    "简体中文",
-                    app.config.language == "zh-CN",
-                    |this| this.set_language("zh-CN"),
-                    cx,
-                ))
-                .child(chip(
-                    "한국어",
-                    app.config.language == "ko",
-                    |this| this.set_language("ko"),
-                    cx,
-                )),
-            )
+            .child(chip_card(
+                t("settings.language"),
+                t("settings.language_desc"),
+                "language",
+                vec![
+                    chip(
+                        t("settings.language_system"),
+                        app.config.language == "system",
+                        |this| this.set_language("system"),
+                        cx,
+                    ),
+                    chip(
+                        "日本語",
+                        app.config.language == "ja",
+                        |this| this.set_language("ja"),
+                        cx,
+                    ),
+                    chip(
+                        "English",
+                        app.config.language == "en",
+                        |this| this.set_language("en"),
+                        cx,
+                    ),
+                    chip(
+                        "简体中文",
+                        app.config.language == "zh-CN",
+                        |this| this.set_language("zh-CN"),
+                        cx,
+                    ),
+                    chip(
+                        "한국어",
+                        app.config.language == "ko",
+                        |this| this.set_language("ko"),
+                        cx,
+                    ),
+                ],
+            ))
             .child(toggle(
                 t("common.dark_theme"),
                 t("settings.dark_theme_desc"),
@@ -898,43 +918,43 @@ pub fn render_settings(
                 |this| this.config.dark = !this.config.dark,
                 cx,
             ))
-            .child(
-                card(
-                    t("settings.font_size"),
-                    t("settings.font_size_desc"),
-                    "text_fields",
-                )
-                .child(chip(
-                    "12",
-                    font_size == 12.0,
-                    |this| this.config.font_size = 12.0,
-                    cx,
-                ))
-                .child(chip(
-                    "14",
-                    font_size == 14.0,
-                    |this| this.config.font_size = 14.0,
-                    cx,
-                ))
-                .child(chip(
-                    "16",
-                    font_size == 16.0,
-                    |this| this.config.font_size = 16.0,
-                    cx,
-                ))
-                .child(chip(
-                    "18",
-                    font_size == 18.0,
-                    |this| this.config.font_size = 18.0,
-                    cx,
-                ))
-                .child(chip(
-                    "20",
-                    font_size == 20.0,
-                    |this| this.config.font_size = 20.0,
-                    cx,
-                )),
-            )
+            .child(chip_card(
+                t("settings.font_size"),
+                t("settings.font_size_desc"),
+                "text_fields",
+                vec![
+                    chip(
+                        "12",
+                        font_size == 12.0,
+                        |this| this.config.font_size = 12.0,
+                        cx,
+                    ),
+                    chip(
+                        "14",
+                        font_size == 14.0,
+                        |this| this.config.font_size = 14.0,
+                        cx,
+                    ),
+                    chip(
+                        "16",
+                        font_size == 16.0,
+                        |this| this.config.font_size = 16.0,
+                        cx,
+                    ),
+                    chip(
+                        "18",
+                        font_size == 18.0,
+                        |this| this.config.font_size = 18.0,
+                        cx,
+                    ),
+                    chip(
+                        "20",
+                        font_size == 20.0,
+                        |this| this.config.font_size = 20.0,
+                        cx,
+                    ),
+                ],
+            ))
             .child(toggle(
                 t("common.line_numbers"),
                 t("settings.line_numbers_desc"),
@@ -983,56 +1003,56 @@ pub fn render_settings(
                 |this| this.config.autosave = !this.config.autosave,
                 cx,
             ))
-            .child(
-                card(
-                    t("settings.autosave_interval"),
-                    t("settings.seconds"),
-                    "history",
-                )
-                .child(chip(
-                    t("settings.seconds_30"),
-                    autosave_secs == 30,
-                    |this| this.config.autosave_secs = 30,
-                    cx,
-                ))
-                .child(chip(
-                    t("settings.seconds_60"),
-                    autosave_secs == 60,
-                    |this| this.config.autosave_secs = 60,
-                    cx,
-                ))
-                .child(chip(
-                    t("settings.minutes_5"),
-                    autosave_secs == 300,
-                    |this| this.config.autosave_secs = 300,
-                    cx,
-                )),
-            )
-            .child(
-                card(
-                    t("settings.save_encoding"),
-                    t("settings.save_encoding_desc"),
-                    "edit",
-                )
-                .child(chip(
-                    "UTF-8",
-                    app.config.save_encoding == "utf-8",
-                    |this| {
-                        this.config.save_encoding = "utf-8".to_string();
-                        this.tab_mut().encoding = Encoding::Utf8;
-                    },
-                    cx,
-                ))
-                .child(chip(
-                    "Shift_JIS",
-                    app.config.save_encoding == "shift_jis",
-                    |this| {
-                        this.config.save_encoding = "shift_jis".to_string();
-                        this.tab_mut().encoding = Encoding::ShiftJis;
-                    },
-                    cx,
-                )),
-            ),
+            .child(chip_card(
+                t("settings.autosave_interval"),
+                t("settings.seconds"),
+                "history",
+                vec![
+                    chip(
+                        t("settings.seconds_30"),
+                        autosave_secs == 30,
+                        |this| this.config.autosave_secs = 30,
+                        cx,
+                    ),
+                    chip(
+                        t("settings.seconds_60"),
+                        autosave_secs == 60,
+                        |this| this.config.autosave_secs = 60,
+                        cx,
+                    ),
+                    chip(
+                        t("settings.minutes_5"),
+                        autosave_secs == 300,
+                        |this| this.config.autosave_secs = 300,
+                        cx,
+                    ),
+                ],
+            ))
+            .child(chip_card(
+                t("settings.save_encoding"),
+                t("settings.save_encoding_desc"),
+                "edit",
+                vec![
+                    chip(
+                        "UTF-8",
+                        app.config.save_encoding == "utf-8",
+                        |this| {
+                            this.config.save_encoding = "utf-8".to_string();
+                            this.tab_mut().encoding = Encoding::Utf8;
+                        },
+                        cx,
+                    ),
+                    chip(
+                        "Shift_JIS",
+                        app.config.save_encoding == "shift_jis",
+                        |this| {
+                            this.config.save_encoding = "shift_jis".to_string();
+                            this.tab_mut().encoding = Encoding::ShiftJis;
+                        },
+                        cx,
+                    ),
+                ],
+            )),
         1 => div()
             .flex()
             .flex_col()
