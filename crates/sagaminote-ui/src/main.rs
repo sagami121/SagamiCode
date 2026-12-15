@@ -179,6 +179,22 @@ struct PanelDrag {
     invert: bool,
 }
 
+/// タブのドラッグ並び替え状態。
+struct TabDrag {
+    /// ドラッグ中タブの安定ID（ドラッグ中にタブが閉じられた場合の照合用）
+    id: u64,
+    /// ドラッグ中タブの現在のindex（並び替えのたびに更新される）
+    index: usize,
+    /// マウスダウン位置（px）
+    start_x: f32,
+    /// 現在のマウス位置（px）
+    current_x: f32,
+    /// タブ左端から掴んだ位置までの距離（px）
+    grab_offset: f32,
+    /// 移動量しきい値を超えてドラッグとして確定したか
+    active: bool,
+}
+
 fn icon(name: &str, light: bool, size_px: f32) -> impl IntoElement {
     icon_colored(name, if light { 0x1b1b1b } else { 0xffffff }, size_px)
 }
@@ -330,6 +346,11 @@ enum MdMode {
 
 /// タブ1枚分。
 struct Tab {
+    /// 並び替え・要素ID用の安定ID（indexは並び替えで変わるため）。
+    id: u64,
+    /// 作成時刻（出現アニメーションを新規タブだけに限定するため。
+    /// ドラッグで要素が付け替わっても再生しない）
+    born: Instant,
     buffer: Buffer,
     path: Option<PathBuf>,
     title: String,
@@ -374,9 +395,18 @@ struct OpenOpts {
     newline: Option<Newline>,
 }
 
+/// タブの安定ID採番（プロセス内で単調増加）。
+fn next_tab_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Tab {
     fn new_untitled(number: usize, encoding: Encoding) -> Self {
         Self {
+            id: next_tab_id(),
+            born: Instant::now(),
             buffer: Buffer::new(),
             path: None,
             title: tf("common.untitled", &[("number", &number.to_string())]),
@@ -943,6 +973,12 @@ struct NoteApp {
     minimap_shaped: Rc<std::cell::RefCell<Option<MinimapShaped>>>,
     /// ミニマップをドラッグ中か（枠先頭からの掴み位置オフセットpx）
     minimap_drag: Option<f32>,
+    /// 直近のウィンドウ幅（タブ幅の計算用）
+    viewport_width: f32,
+    /// タブのドラッグ並び替え状態
+    tab_drag: Option<TabDrag>,
+    /// 並び替えでずれたタブのスライドアニメーション（タブID→左オフセットpx）
+    tab_shift_anims: HashMap<u64, anim::Tween>,
 }
 
 impl NoteApp {
@@ -1035,6 +1071,9 @@ impl NoteApp {
             minimap_bounds: Rc::new(Cell::new(Bounds::default())),
             minimap_shaped: Rc::new(std::cell::RefCell::new(None)),
             minimap_drag: None,
+            viewport_width: 1280.0,
+            tab_drag: None,
+            tab_shift_anims: HashMap::new(),
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
         // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
@@ -1151,6 +1190,126 @@ impl NoteApp {
     fn on_panel_drag_end(&mut self, cx: &mut Context<Self>) {
         if self.panel_drag.take().is_some() {
             self.save_config();
+            cx.notify();
+        }
+    }
+
+    /// 現在のタブ幅一覧（タイトルから計算し、はみ出す場合は縮める）。
+    /// 描画とドラッグ判定で同じジオメトリを使うため、ここで一元化する。
+    fn tab_widths(&self) -> Vec<f32> {
+        let natural: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|tab| tab_natural_width(&tab.display_title(), tab.dirty))
+            .collect();
+        fit_tab_widths(&natural, self.viewport_width)
+    }
+
+    /// タブを `from` から `to` へ移動し、indexを保持する状態を追従させる。
+    fn reorder_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        // ずれるタブのスライドアニメーション用に、移動前の左位置を控える
+        let widths = self.tab_widths();
+        let old_lefts = tab_lefts(&widths);
+        let old_left_by_id: HashMap<u64, f32> = self
+            .tabs
+            .iter()
+            .zip(&old_lefts)
+            .map(|(tab, left)| (tab.id, *left))
+            .collect();
+        let dragged_id = self.tabs[from].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = remap_tab_index(self.active, from, to);
+        self.prev_active = remap_tab_index(self.prev_active, from, to);
+        if let Some(index) = self.external_confirm {
+            self.external_confirm = Some(remap_tab_index(index, from, to));
+        }
+        if let Some(Confirm::CloseTab(index)) = self.confirm {
+            self.confirm = Some(Confirm::CloseTab(remap_tab_index(index, from, to)));
+        }
+        if let Some((anim_from, anim_to, _)) = &mut self.tab_anim {
+            *anim_from = remap_tab_index(*anim_from, from, to);
+            *anim_to = remap_tab_index(*anim_to, from, to);
+        }
+        if self.animations_enabled() {
+            let widths = self.tab_widths();
+            let new_lefts = tab_lefts(&widths);
+            for (tab, new_left) in self.tabs.iter().zip(&new_lefts) {
+                if tab.id == dragged_id {
+                    continue;
+                }
+                let Some(old_left) = old_left_by_id.get(&tab.id) else {
+                    continue;
+                };
+                // アニメーション途中のタブは現在の見た目の位置から続ける
+                let current_offset = self
+                    .tab_shift_anims
+                    .get(&tab.id)
+                    .map(|tween| tween.value())
+                    .unwrap_or(0.0);
+                let start_offset = old_left + current_offset - new_left;
+                if start_offset.abs() > 0.5 {
+                    self.tab_shift_anims.insert(
+                        tab.id,
+                        anim::Tween::new(start_offset, 0.0, anim::DUR_FAST).ease_in_out(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// タブドラッグ中のマウス移動（ルートで受ける）。
+    /// しきい値を超えたらドラッグ確定とし、挿入位置が変わるたびに
+    /// 実際に並び替える（他のタブはスライドして空きを作る）。
+    fn on_tab_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = &self.tab_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.on_tab_drag_end(cx);
+            return;
+        }
+        let x = f32::from(event.position.x);
+        // ドラッグ中にキーボード等でタブ構成が変わっていたらIDで追い直す
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == drag.id) else {
+            self.tab_drag = None;
+            return;
+        };
+        let grab_offset = drag.grab_offset;
+        let was_active = drag.active;
+        if !was_active && (x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
+            return;
+        }
+        if let Some(drag) = &mut self.tab_drag {
+            drag.current_x = x;
+            drag.active = true;
+            drag.index = index;
+        }
+        let widths = self.tab_widths();
+        if index >= widths.len() {
+            self.tab_drag = None;
+            return;
+        }
+        let visual_left = tab_drag_visual_left(&widths, index, x, grab_offset);
+        let target = tab_drag_target(&widths, index, visual_left);
+        if target != index {
+            self.reorder_tab(index, target);
+            if let Some(drag) = &mut self.tab_drag {
+                drag.index = target;
+            }
+        }
+        cx.notify();
+    }
+
+    /// タブドラッグの確定。並び替え済みなので、セッションへ順序を保存する。
+    fn on_tab_drag_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.tab_drag.take() {
+            if drag.active {
+                self.write_session(cx, false);
+            }
             cx.notify();
         }
     }
@@ -1358,6 +1517,7 @@ impl NoteApp {
                 .is_some_and(|(_, _, tween)| !tween.done())
             || self.hover_anims.values().any(|tween| !tween.done())
             || self.toggle_anims.values().any(|tween| !tween.done())
+            || self.tab_shift_anims.values().any(|tween| !tween.done())
     }
 
     /// アニメーション中だけ約60fpsで再描画するティッカー。
@@ -1514,6 +1674,7 @@ impl NoteApp {
             self.tab_anim = None;
         }
         self.toggle_anims.retain(|_, tween| !tween.done());
+        self.tab_shift_anims.retain(|_, tween| !tween.done());
         self.ensure_anim_ticker(cx);
     }
 
@@ -1839,6 +2000,8 @@ impl NoteApp {
             Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8)
         });
         let mut tab = Tab {
+            id: next_tab_id(),
+            born: Instant::now(),
             buffer: Buffer::new(),
             path: Some(path.clone()),
             title,
@@ -3095,6 +3258,8 @@ impl NoteApp {
         }
         let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
         let tab = Tab {
+            id: next_tab_id(),
+            born: Instant::now(),
             buffer: Buffer::new(),
             path: None,
             title: rel_path.clone(),
@@ -3554,6 +3719,8 @@ impl NoteApp {
                         Buffer::from_string(tab.dirty_text.clone().unwrap_or_default());
                     buffer.set_cursor(tab.cursor, false);
                     let new_tab = Tab {
+                        id: next_tab_id(),
+                        born: Instant::now(),
                         buffer,
                         path: None,
                         title: tab.title.clone(),
@@ -3685,6 +3852,8 @@ impl NoteApp {
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| t("msg.recovered_note").to_string());
             self.tabs.push(Tab {
+                id: next_tab_id(),
+                born: Instant::now(),
                 buffer: Buffer::from_text(text),
                 path,
                 title,
@@ -5330,6 +5499,26 @@ impl NoteApp {
         light: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let widths = self.tab_widths();
+        let lefts = tab_lefts(&widths);
+        // ドラッグ確定中は、元の場所に挿入位置を示すプレースホルダを残し、
+        // タブ自体は最前面のオーバーレイとしてポインタに追従させる
+        let dragging = self
+            .tab_drag
+            .as_ref()
+            .filter(|drag| {
+                drag.active
+                    && self
+                        .tabs
+                        .get(drag.index)
+                        .is_some_and(|tab| tab.id == drag.id)
+            })
+            .map(|drag| {
+                (
+                    drag.index,
+                    tab_drag_visual_left(&widths, drag.index, drag.current_x, drag.grab_offset),
+                )
+            });
         let mut tabs = div()
             .flex()
             .flex_row()
@@ -5339,129 +5528,20 @@ impl NoteApp {
             .pt(px(4.0))
             .min_w_0()
             .overflow_hidden();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let selected = index == self.active;
-            let tab_tip = match &tab.diff_tab {
-                Some(diff) => diff
-                    .root
-                    .join(&diff.rel_path)
-                    .to_string_lossy()
-                    .into_owned(),
-                None => tab
-                    .path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| tab.display_title()),
-            };
-            // 切替時は背景色をフェードさせる（切替先は現れ、切替元は退く）
-            let tab_bg = match &self.tab_anim {
-                Some((_, to, tween)) if *to == index && selected => rgb(anim::blend_rgb(
-                    palette.tab_inactive,
-                    palette.editor,
-                    tween.progress(),
-                )),
-                Some((from, _, tween)) if *from == index && !selected => rgb(anim::blend_rgb(
-                    palette.editor,
-                    palette.tab_inactive,
-                    tween.progress(),
-                )),
-                _ if selected => rgb(palette.editor),
-                _ => self.hover_bg(
-                    &format!("tab-hover-{index}"),
-                    Some(palette.tab_inactive),
-                    palette.hover,
-                ),
-            };
-            let hover_id = format!("tab-hover-{index}");
-            tabs = tabs.child(anim::grow_in(
-                div()
-                    .id(gpui::SharedString::from(format!("tab-{index}")))
-                    .tooltip(tooltip::text_tooltip(tab_tip, palette))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .h(px(32.0))
-                    .min_w(px(90.0))
-                    .max_w(px(220.0))
-                    .px_3()
-                    .rounded_t_lg()
-                    .text_sm()
-                    .text_color(rgb(if selected {
-                        palette.text
-                    } else {
-                        palette.muted
-                    }))
-                    .bg(tab_bg)
-                    .cursor_pointer()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.set_hover(&hover_id, *hovered);
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.active = index;
-                            this.target = FocusTarget::Editor;
-                            this.close_history();
-                            this.open_menu = None;
-                            this.scm_stale = true;
-                            if this.show_scm {
-                                this.refresh_scm(cx);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(tab.display_title()),
-                    )
-                    .when(tab.dirty, |el| {
-                        el.child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(palette.muted)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(gpui::SharedString::from(format!("tab-close-{index}")))
-                            .tooltip(tooltip::text_tooltip(t("titlebar.close_tab"), palette))
-                            .p(px(2.0))
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(self.hover_bg(
-                                &format!("tab-close-hover-{index}"),
-                                None,
-                                palette.hover,
-                            ))
-                            .active(|s| s.opacity(0.8))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                this.set_hover(&format!("tab-close-hover-{index}"), *hovered);
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.request_close_tab(index);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon("close", light, 12.0)),
-                    ),
-                gpui::SharedString::from(format!("tab-anim-{index}")),
-                self.animations_enabled(),
-                90.0,
-            ));
+        for index in 0..self.tabs.len() {
+            if dragging.is_some_and(|(drag_index, _)| drag_index == index) {
+                tabs = tabs.child(
+                    div()
+                        .w(px(widths[index]))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_t_lg()
+                        .bg(gpui::rgba(anim::rgba(palette.tab_inactive, 0.4))),
+                );
+                continue;
+            }
+            tabs =
+                tabs.child(self.render_tab(index, widths[index], lefts[index], palette, light, cx));
         }
         tabs = tabs.child(
             div()
@@ -5489,14 +5569,187 @@ impl NoteApp {
                 .child(icon("add", light, 16.0)),
         );
 
-        div()
+        let mut bar = div()
+            .relative()
             .h(px(36.0))
             .flex_shrink_0()
             .flex()
             .flex_row()
             .bg(rgb(palette.tab_bar))
             .child(tabs)
-            .child(div().flex_1().min_w_0())
+            .child(div().flex_1().min_w_0());
+        if let Some((index, visual_left)) = dragging {
+            bar =
+                bar.child(div().absolute().left(px(visual_left)).top(px(4.0)).child(
+                    self.render_tab(index, widths[index], lefts[index], palette, light, cx),
+                ));
+        }
+        bar
+    }
+
+    /// タブ1枚分の要素。ドラッグ中はオーバーレイ側で描かれる。
+    fn render_tab(
+        &self,
+        index: usize,
+        width: f32,
+        left: f32,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab = &self.tabs[index];
+        let selected = index == self.active;
+        let dragging = self
+            .tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.active && drag.id == tab.id);
+        let tab_tip = match &tab.diff_tab {
+            Some(diff) => diff
+                .root
+                .join(&diff.rel_path)
+                .to_string_lossy()
+                .into_owned(),
+            None => tab
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.display_title()),
+        };
+        // 切替時は背景色をフェードさせる（切替先は現れ、切替元は退く）
+        let tab_bg = match &self.tab_anim {
+            Some((_, to, tween)) if *to == index && selected => rgb(anim::blend_rgb(
+                palette.tab_inactive,
+                palette.editor,
+                tween.progress(),
+            )),
+            Some((from, _, tween)) if *from == index && !selected => rgb(anim::blend_rgb(
+                palette.editor,
+                palette.tab_inactive,
+                tween.progress(),
+            )),
+            _ if selected => rgb(palette.editor),
+            _ => self.hover_bg(
+                &format!("tab-hover-{}", tab.id),
+                Some(palette.tab_inactive),
+                palette.hover,
+            ),
+        };
+        let hover_id = format!("tab-hover-{}", tab.id);
+        let close_hover_id = format!("tab-close-hover-{}", tab.id);
+        // 並び替えでずれたタブのスライド（ドラッグ中タブはポインタ追従が優先）
+        let shift = if dragging {
+            0.0
+        } else {
+            self.tab_shift_anims
+                .get(&tab.id)
+                .map(|tween| tween.value())
+                .unwrap_or(0.0)
+        };
+        let element = div()
+            .id(gpui::SharedString::from(format!("tab-{}", tab.id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(32.0))
+            .w(px(width))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(if width < 64.0 { 6.0 } else { 12.0 }))
+            .rounded_t_lg()
+            .text_sm()
+            .text_color(rgb(if selected {
+                palette.text
+            } else {
+                palette.muted
+            }))
+            .bg(tab_bg)
+            .cursor_pointer()
+            .when(shift.abs() > 0.01, |el| el.left(px(shift)))
+            .when(dragging, |el| el.cursor_move().shadow_lg())
+            .when(!dragging, |el| {
+                el.tooltip(tooltip::text_tooltip(tab_tip, palette))
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(&hover_id, *hovered);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.active = index;
+                    this.target = FocusTarget::Editor;
+                    this.close_history();
+                    this.open_menu = None;
+                    this.scm_stale = true;
+                    if this.show_scm {
+                        this.refresh_scm(cx);
+                    }
+                    // ドラッグ並び替えの候補として記録する（しきい値を
+                    // 超えるまではただのクリックとして扱う）
+                    let x = f32::from(event.position.x);
+                    this.tab_drag = Some(TabDrag {
+                        id: this.tabs[index].id,
+                        index,
+                        start_x: x,
+                        current_x: x,
+                        grab_offset: x - left,
+                        active: false,
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(tab.display_title()),
+            )
+            .when(tab.dirty, |el| {
+                el.child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette.muted)),
+                )
+            })
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("tab-close-{}", tab.id)))
+                    .tooltip(tooltip::text_tooltip(t("titlebar.close_tab"), palette))
+                    .p(px(2.0))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(self.hover_bg(&close_hover_id, None, palette.hover))
+                    .active(|s| s.opacity(0.8))
+                    .on_hover(cx.listener({
+                        let close_hover_id = close_hover_id.clone();
+                        move |this, hovered: &bool, _, cx| {
+                            this.set_hover(&close_hover_id, *hovered);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_close_tab(index);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon("close", light, 12.0)),
+            );
+        anim::grow_in(
+            element,
+            gpui::SharedString::from(format!("tab-anim-{}", tab.id)),
+            self.animations_enabled() && !dragging && tab.born.elapsed() < anim::DUR,
+            width,
+        )
     }
 
     /// ドロップダウンメニュー＋外側クリックで閉じるための受け皿（最前面）。
@@ -7082,6 +7335,109 @@ fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoEle
         .when(visible, |el| el.bg(rgb(palette.accent)))
 }
 
+/// タブバーの左パディング（pl_2）。
+const TAB_BAR_LEFT: f32 = 8.0;
+/// タブ同士の間隔（gap_1）。
+const TAB_GAP: f32 = 4.0;
+/// クリックとドラッグを区別する移動量しきい値（px）。
+const TAB_DRAG_THRESHOLD: f32 = 4.0;
+
+/// タブの自然な幅（タイトル長から概算、90〜220px）。
+/// 描画前に幅を確定させることで、ドラッグ判定のジオメトリを正確にする。
+fn tab_natural_width(title: &str, dirty: bool) -> f32 {
+    // text_sm（14px）: 半角約7px・全角約14px。左右パディング24 +
+    // 間隔4 + 閉じるボタン16 + 余裕2。未保存ドットは間隔4 + 直径7。
+    let title_px = sagaminote_core::width::display_width(title) * 7.0;
+    let dirty_px = if dirty { 11.0 } else { 0.0 };
+    (24.0 + title_px + 4.0 + 16.0 + 2.0 + dirty_px).clamp(90.0, 220.0)
+}
+
+/// タブ幅をウィンドウ幅に収める。はみ出す場合は全体を比例縮小する
+/// （新規タブボタンの場所は確保する）。タブが極端に多い場合も
+/// ジオメトリが破綻しないよう、必ず収まる幅を返す。
+fn fit_tab_widths(natural: &[f32], viewport_width: f32) -> Vec<f32> {
+    if natural.is_empty() {
+        return Vec::new();
+    }
+    // 新規タブボタン（24px）＋間隔4px＋右余裕4pxを除いた使える幅
+    let available = (viewport_width - TAB_BAR_LEFT - 32.0).max(0.0);
+    let gaps = TAB_GAP * (natural.len() - 1) as f32;
+    let total: f32 = natural.iter().sum();
+    if total + gaps <= available || total <= 0.0 {
+        return natural.to_vec();
+    }
+    let factor = ((available - gaps).max(0.0) / total).max(0.0);
+    natural.iter().map(|width| width * factor).collect()
+}
+
+/// 各タブの左位置（ウィンドウ座標、px）。
+fn tab_lefts(widths: &[f32]) -> Vec<f32> {
+    let mut left = TAB_BAR_LEFT;
+    widths
+        .iter()
+        .map(|width| {
+            let current = left;
+            left += width + TAB_GAP;
+            current
+        })
+        .collect()
+}
+
+/// ドラッグ中タブの見た目の左位置（タブ帯の範囲内に収める）。
+fn tab_drag_visual_left(widths: &[f32], index: usize, pointer_x: f32, grab_offset: f32) -> f32 {
+    let lefts = tab_lefts(widths);
+    let total_right = lefts
+        .last()
+        .zip(widths.last())
+        .map(|(left, width)| left + width)
+        .unwrap_or(TAB_BAR_LEFT);
+    let max_left = (total_right - widths[index]).max(TAB_BAR_LEFT);
+    (pointer_x - grab_offset).clamp(TAB_BAR_LEFT, max_left)
+}
+
+/// ドラッグ中タブが入るべきindex。
+/// 進行方向の辺が隣のタブの中心を越えたら入れ替える、を繰り返して求める。
+/// 入れ替え直後に逆向き条件が成立しない（ヒステリシスがある）ため、
+/// 境界付近で往復しない。
+fn tab_drag_target(widths: &[f32], index: usize, visual_left: f32) -> usize {
+    if widths.is_empty() {
+        return 0;
+    }
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    let mut current = index.min(widths.len() - 1);
+    let visual_right = visual_left + widths[index];
+    loop {
+        let ordered: Vec<f32> = order.iter().map(|&i| widths[i]).collect();
+        let lefts = tab_lefts(&ordered);
+        if current + 1 < order.len()
+            && visual_right > lefts[current + 1] + ordered[current + 1] / 2.0
+        {
+            order.swap(current, current + 1);
+            current += 1;
+            continue;
+        }
+        if current > 0 && visual_left < lefts[current - 1] + ordered[current - 1] / 2.0 {
+            order.swap(current, current - 1);
+            current -= 1;
+            continue;
+        }
+        return current;
+    }
+}
+
+/// タブを `from` から `to` へ移動したとき、indexがどこへ移るか。
+fn remap_tab_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 /// セグメント（フォルダ／ソース管理／履歴）の幅を現在の言語のラベルから決める。
 /// 選択インジケーターをスライドさせるため描画前に幅を確定させる必要があるが、
 /// 日本語前提の固定幅だと中国語「历史记录」等がはみ出すため、表示幅から計算する。
@@ -7113,6 +7469,7 @@ impl Render for NoteApp {
             window.focus(&self.focus);
         }
         self.viewport_height = f32::from(window.viewport_size().height);
+        self.viewport_width = f32::from(window.viewport_size().width);
         // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
         self.update_anim_state(cx);
         // .gitignore判定（dirtyなときだけバックグラウンド実行）
@@ -7144,6 +7501,7 @@ impl Render for NoteApp {
                 this.on_panel_drag_move(event, cx);
                 this.on_scrollbar_drag_move(event, cx);
                 this.on_minimap_drag_move(event, cx);
+                this.on_tab_drag_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -7151,6 +7509,7 @@ impl Render for NoteApp {
                     this.on_panel_drag_end(cx);
                     this.end_scrollbar_drag(cx);
                     this.minimap_drag = None;
+                    this.on_tab_drag_end(cx);
                 }),
             )
             // 上段：アプリマーク＋メニューバー＋タイトルバー一体
@@ -7370,7 +7729,8 @@ fn main() {
 mod tests {
     use super::{
         AssetSource, Encoding, ICONS, IconAssets, MAX_RENDER_LINE_CHARS, Newline, PathBuf, Pos,
-        SessionTab, line_window, parse_session, serialize_session,
+        SessionTab, fit_tab_widths, line_window, parse_session, remap_tab_index, serialize_session,
+        tab_drag_target, tab_drag_visual_left, tab_lefts, tab_natural_width,
     };
 
     #[test]
@@ -7485,5 +7845,88 @@ mod tests {
         // 壊れた入力は None
         assert!(parse_session("garbage").is_none());
         assert!(parse_session("").is_none());
+    }
+
+    #[test]
+    fn tab_width_geometry() {
+        // 自然幅は90〜220に収まり、未保存ドット分だけ広い
+        assert_eq!(tab_natural_width("a.txt", false), 90.0);
+        assert!(tab_natural_width("a.txt", true) > tab_natural_width("a.txt", false));
+        assert_eq!(tab_natural_width(&"あ".repeat(100), false), 220.0);
+        // 左位置は左パディング8 + 幅 + 間隔4
+        assert_eq!(tab_lefts(&[100.0, 120.0, 90.0]), vec![8.0, 112.0, 236.0]);
+        // 収まる場合はそのまま、はみ出す場合は比例縮小して収める
+        assert_eq!(fit_tab_widths(&[100.0, 100.0], 1280.0), vec![100.0, 100.0]);
+        let fitted = fit_tab_widths(&[220.0; 20], 800.0);
+        let total: f32 = fitted.iter().sum::<f32>() + 4.0 * 19.0;
+        assert!(total <= 800.0 - 8.0 - 32.0 + 0.01, "total={total}");
+        assert!(fitted.iter().all(|w| *w > 0.0));
+        // タブが極端に多くても破綻しない
+        let fitted = fit_tab_widths(&[220.0; 500], 800.0);
+        assert_eq!(fitted.len(), 500);
+        assert!(fitted.iter().all(|w| w.is_finite() && *w >= 0.0));
+        assert!(fit_tab_widths(&[], 800.0).is_empty());
+    }
+
+    #[test]
+    fn tab_drag_target_swaps() {
+        // 等幅100px×4、左位置 8/112/216/320、中心 58/162/266/370
+        let widths = [100.0; 4];
+        // 動かさなければそのまま
+        assert_eq!(tab_drag_target(&widths, 0, 8.0), 0);
+        assert_eq!(tab_drag_target(&widths, 2, 216.0), 2);
+        // 右辺が隣の中心(162)を越えたら入れ替え
+        assert_eq!(tab_drag_target(&widths, 0, 61.0), 0);
+        assert_eq!(tab_drag_target(&widths, 0, 63.0), 1);
+        // さらに右へ: 2つ目・3つ目も越える
+        assert_eq!(tab_drag_target(&widths, 0, 167.0), 2);
+        assert_eq!(tab_drag_target(&widths, 0, 400.0), 3);
+        // 左方向も同様
+        assert_eq!(tab_drag_target(&widths, 3, 320.0), 3);
+        assert_eq!(tab_drag_target(&widths, 3, 267.0), 3);
+        assert_eq!(tab_drag_target(&widths, 3, 265.0), 2);
+        assert_eq!(tab_drag_target(&widths, 3, 0.0), 0);
+        // 入れ替え直後の位置では逆向きに戻らない（ヒステリシス）
+        // tab0をindex1へ移した直後（visual_left=63）のまま再判定しても1
+        assert_eq!(tab_drag_target(&widths, 1, 63.0), 1);
+        // 幅が違う場合: 広いタブ(200)を狭いタブ(90)の右へ
+        let widths = [200.0, 90.0, 90.0];
+        // 左位置 8/212/306、中心 108/257/351。右辺が257を越えたら1へ
+        assert_eq!(tab_drag_target(&widths, 0, 56.0), 0);
+        assert_eq!(tab_drag_target(&widths, 0, 58.0), 1);
+        // 入れ替え後の並び [90, 200, 90] で同じ位置なら戻らない
+        assert_eq!(tab_drag_target(&[90.0, 200.0, 90.0], 1, 58.0), 1);
+        // 狭いタブを広いタブの左へ: 左辺が中心108を下回ったら0へ
+        let widths = [200.0, 90.0];
+        assert_eq!(tab_drag_target(&widths, 1, 109.0), 1);
+        assert_eq!(tab_drag_target(&widths, 1, 107.0), 0);
+        // 1枚だけ
+        assert_eq!(tab_drag_target(&[100.0], 0, 500.0), 0);
+    }
+
+    #[test]
+    fn tab_drag_visual_left_clamps() {
+        let widths = [100.0; 3];
+        // 左端・右端で止まる
+        assert_eq!(tab_drag_visual_left(&widths, 0, -500.0, 50.0), 8.0);
+        assert_eq!(tab_drag_visual_left(&widths, 0, 5000.0, 50.0), 216.0);
+        // 通常はポインタに追従
+        assert_eq!(tab_drag_visual_left(&widths, 1, 200.0, 30.0), 170.0);
+    }
+
+    #[test]
+    fn remap_tab_index_cases() {
+        // 0 -> 2: 間のタブは1つ左へ
+        assert_eq!(remap_tab_index(0, 0, 2), 2);
+        assert_eq!(remap_tab_index(1, 0, 2), 0);
+        assert_eq!(remap_tab_index(2, 0, 2), 1);
+        assert_eq!(remap_tab_index(3, 0, 2), 3);
+        // 3 -> 1: 間のタブは1つ右へ
+        assert_eq!(remap_tab_index(3, 3, 1), 1);
+        assert_eq!(remap_tab_index(1, 3, 1), 2);
+        assert_eq!(remap_tab_index(2, 3, 1), 3);
+        assert_eq!(remap_tab_index(0, 3, 1), 0);
+        // 同じ場所
+        assert_eq!(remap_tab_index(2, 2, 2), 2);
     }
 }
