@@ -55,6 +55,11 @@ impl InputKind {
 pub struct ExplorerState {
     pub root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
+    /// クリックで選択した行（ハイライト表示）。
+    selected: Option<PathBuf>,
+    /// 「すべて折りたたむ」で選択をクリアした直後か。
+    /// クリア後は現在ファイルのハイライトも出さず、次のクリックで復帰する。
+    selection_cleared: bool,
     children: HashMap<PathBuf, Vec<ExplorerEntry>>,
     truncated: HashSet<PathBuf>,
     /// 右クリックメニュー（表示位置、対象パス、フォルダか）
@@ -80,6 +85,8 @@ impl Default for ExplorerState {
         Self {
             root: None,
             expanded: HashSet::new(),
+            selected: None,
+            selection_cleared: false,
             children: HashMap::new(),
             truncated: HashSet::new(),
             context: None,
@@ -99,6 +106,8 @@ impl ExplorerState {
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root.clone());
         self.expanded.clear();
+        self.selected = None;
+        self.selection_cleared = false;
         self.children.clear();
         self.truncated.clear();
         self.context = None;
@@ -174,6 +183,25 @@ impl ExplorerState {
         }
         self.load(dir);
         self.expanded.insert(dir.to_path_buf());
+    }
+
+    /// 展開中のフォルダをすべて閉じて初期状態に戻す（選択・スクロールもクリア）。
+    /// 読み込み済みキャッシュは残すので、再展開は速い。
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.selected = None;
+        self.selection_cleared = true;
+        self.context = None;
+        self.cancel_input();
+        self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    /// 行がハイライト表示されるか（選択行、または選択クリア前は現在ファイル）。
+    fn is_highlighted(&self, path: &Path, current: Option<&PathBuf>) -> bool {
+        if self.selected.as_deref() == Some(path) {
+            return true;
+        }
+        !self.selection_cleared && current.map(|c| c.as_path()) == Some(path)
     }
 
     pub fn cancel_input(&mut self) {
@@ -289,6 +317,14 @@ impl NoteApp {
                 }
             })
             .detach();
+        }
+    }
+
+    /// エクスプローラーを初期状態（全フォルダ折りたたみ・選択クリア）に戻す。
+    pub(crate) fn explorer_collapse_all(&mut self) {
+        self.explorer.collapse_all();
+        if self.target == FocusTarget::ExplorerInput {
+            self.target = FocusTarget::Editor;
         }
     }
 
@@ -557,6 +593,16 @@ pub fn render_panel(
                 ))
                 .child(header_button(
                     app,
+                    "explorer-collapse-all",
+                    "unfold_less",
+                    t("explorer.collapse_all"),
+                    light,
+                    palette,
+                    cx,
+                    |this, _| this.explorer_collapse_all(),
+                ))
+                .child(header_button(
+                    app,
                     "explorer-open-folder",
                     "folder",
                     t("explorer.open_another_folder"),
@@ -620,7 +666,9 @@ pub fn render_panel(
     // スクロールバーはrelativeなラッパーにオーバーレイする。
     let mut list = div().flex().flex_col().pb_2();
     for (index, (depth, entry)) in rows.into_iter().enumerate() {
-        let is_current = current_path.as_ref() == Some(&entry.path);
+        let is_current = app
+            .explorer
+            .is_highlighted(&entry.path, current_path.as_ref());
         let expanded = app.explorer.expanded.contains(&entry.path);
         // .gitignore対象は文字・アイコンとも灰色（バイナリの薄表示より優先）
         let ignored = app.explorer.is_ignored(&entry.path);
@@ -662,6 +710,8 @@ pub fn render_panel(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.explorer.context = None;
+                        this.explorer.selected = Some(path.clone());
+                        this.explorer.selection_cleared = false;
                         if is_dir {
                             this.explorer.toggle(&path);
                         } else {
@@ -1129,6 +1179,28 @@ pub fn render_delete_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapse_all_resets_expansion_and_selection() {
+        let dir =
+            std::env::temp_dir().join(format!("sagaminote-collapse-test-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "x").unwrap();
+        let mut state = ExplorerState::default();
+        state.set_root(dir.clone());
+        state.toggle(&sub);
+        state.selected = Some(sub.join("a.txt"));
+        assert_eq!(state.rows().len(), 2);
+        assert!(state.is_highlighted(&sub.join("a.txt"), None));
+        state.collapse_all();
+        assert!(state.expanded.is_empty());
+        assert_eq!(state.rows().len(), 1);
+        // 選択クリア後は現在ファイルでもハイライトしない
+        let current = sub.join("a.txt");
+        assert!(!state.is_highlighted(&current, Some(&current)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn binary_name_detection() {

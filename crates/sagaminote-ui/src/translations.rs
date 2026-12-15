@@ -411,6 +411,7 @@ const JA: Table = &[
         "ルートに新しいフォルダを作成",
     ),
     ("explorer.open_another_folder", "別のフォルダを開く"),
+    ("explorer.collapse_all", "すべて折りたたむ"),
     (
         "explorer.open_folder_hint",
         "フォルダを開くと、ファイルツリーを表示します。",
@@ -883,6 +884,7 @@ const EN: Table = &[
     ("explorer.new_file_at_root", "New File at Root"),
     ("explorer.new_folder_at_root", "New Folder at Root"),
     ("explorer.open_another_folder", "Open Another Folder"),
+    ("explorer.collapse_all", "Collapse All Folders"),
     (
         "explorer.open_folder_hint",
         "Open a folder to show the file tree.",
@@ -1286,6 +1288,7 @@ const ZH_CN: Table = &[
     ("explorer.new_file_at_root", "在根目录新建文件"),
     ("explorer.new_folder_at_root", "在根目录新建文件夹"),
     ("explorer.open_another_folder", "打开其他文件夹"),
+    ("explorer.collapse_all", "全部折叠"),
     ("explorer.open_folder_hint", "打开文件夹后将显示文件树。"),
     ("explorer.truncated", "仅显示前 {count} 项"),
     ("explorer.input_hint", "{label}（Enter 确认，Esc 取消）"),
@@ -1722,6 +1725,7 @@ const KO: Table = &[
     ("explorer.new_file_at_root", "루트에 새 파일 만들기"),
     ("explorer.new_folder_at_root", "루트에 새 폴더 만들기"),
     ("explorer.open_another_folder", "다른 폴더 열기"),
+    ("explorer.collapse_all", "모두 접기"),
     (
         "explorer.open_folder_hint",
         "폴더를 열면 파일 트리를 표시합니다.",

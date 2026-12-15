@@ -116,6 +116,10 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/chevron_down.svg"),
     ),
     ("refresh", include_bytes!("../assets/icons/refresh.svg")),
+    (
+        "unfold_less",
+        include_bytes!("../assets/icons/unfold_less.svg"),
+    ),
     ("undo", include_bytes!("../assets/icons/undo.svg")),
     ("diff", include_bytes!("../assets/icons/diff.svg")),
     ("folder", include_bytes!("../assets/icons/folder.svg")),
@@ -2633,6 +2637,12 @@ impl NoteApp {
                 if self.tabs[index].path.is_some() {
                     self.reload_tab(index, cx);
                 }
+            }
+            CA::CollapseExplorer => {
+                if !self.show_explorer {
+                    self.toggle_explorer();
+                }
+                self.explorer_collapse_all();
             }
             CA::OpenCommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             CA::OpenFilePalette => self.open_palette(palette::PaletteMode::File, cx),

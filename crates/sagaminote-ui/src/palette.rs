@@ -24,6 +24,7 @@ pub enum CommandAction {
     CloseTab,
     NextTab,
     ReloadFile,
+    CollapseExplorer,
     OpenCommandPalette,
     OpenFilePalette,
 }
@@ -268,6 +269,12 @@ pub const COMMANDS: &[CommandDef] = &[
         "cmd.file_explorer",
         "Ctrl+Shift+E",
         CommandAction::Menu(MenuAction::ToggleExplorer),
+    ),
+    cmd(
+        "explorer-collapse-all",
+        "explorer.collapse_all",
+        "",
+        CommandAction::CollapseExplorer,
     ),
     cmd(
         "toggle-scm",
