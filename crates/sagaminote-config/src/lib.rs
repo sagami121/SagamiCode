@@ -261,6 +261,154 @@ impl Config {
     }
 }
 
+// ---------- セッション（session.toml） ----------
+
+/// セッションに保存するタブ1枚分（session.toml の `[[tabs]]`）。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SessionTabData {
+    /// ファイルパス（無題タブは省略）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub title: String,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub scroll_line: usize,
+    pub scroll_col: usize,
+    pub encoding: String,
+    pub newline: String,
+    /// 未保存内容（保存済みタブは省略。空文字も区別して保持する）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty_text: Option<String>,
+}
+
+/// セッション全体（session.toml）。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SessionData {
+    pub active: usize,
+    pub tabs: Vec<SessionTabData>,
+}
+
+pub fn session_to_toml(session: &SessionData) -> String {
+    toml::to_string_pretty(session).unwrap_or_default()
+}
+
+pub fn session_from_toml(text: &str) -> Option<SessionData> {
+    toml::from_str(text).ok()
+}
+
+fn unescape_legacy_field(text: &str) -> String {
+    text.replace("%09", "\t")
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%25", "%")
+}
+
+/// 旧 session.txt 形式のパース（移行用）。
+/// 1行目 `active=<index>`、以降タブごとに
+/// `path\ttitle\tcursor_line\tcursor_col\tscroll_line\tscroll_col\tencoding\tnewline\tdirty_byte_len\n本文`
+pub fn session_from_legacy(text: &str) -> Option<SessionData> {
+    let (first, mut rest) = text.split_once('\n')?;
+    let active: usize = first.strip_prefix("active=")?.trim().parse().ok()?;
+    let mut tabs = Vec::new();
+    while !rest.is_empty() {
+        let Some(newline_at) = rest.find('\n') else {
+            break;
+        };
+        let parts: Vec<&str> = rest[..newline_at].split('\t').collect();
+        if parts.len() != 9 {
+            break;
+        }
+        let len: usize = parts[8].parse().ok()?;
+        let body_start = newline_at + 1;
+        if body_start + len > rest.len() || !rest.is_char_boundary(body_start + len) {
+            break;
+        }
+        let body = &rest[body_start..body_start + len];
+        let path = unescape_legacy_field(parts[0]);
+        tabs.push(SessionTabData {
+            dirty_text: if len > 0 || path.is_empty() {
+                Some(body.to_string())
+            } else {
+                None
+            },
+            path: if path.is_empty() { None } else { Some(path) },
+            title: unescape_legacy_field(parts[1]),
+            cursor_line: parts[2].parse().unwrap_or(0),
+            cursor_col: parts[3].parse().unwrap_or(0),
+            scroll_line: parts[4].parse().unwrap_or(0),
+            scroll_col: parts[5].parse().unwrap_or(0),
+            encoding: parts[6].to_string(),
+            newline: parts[7].to_string(),
+        });
+        rest = &rest[body_start + len..];
+    }
+    Some(SessionData { active, tabs })
+}
+
+// ---------- クラッシュ復旧（recovery.toml） ----------
+
+/// 復旧ファイルに保存する未保存タブ1枚分（recovery.toml の `[[tabs]]`）。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RecoveryTabData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub encoding: String,
+    pub newline: String,
+    /// 未保存ドキュメント本文（TOML文字列としてエスケープ保存される）
+    pub text: String,
+}
+
+/// 復旧ファイル全体（recovery.toml）。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RecoveryData {
+    pub tabs: Vec<RecoveryTabData>,
+}
+
+pub fn recovery_to_toml(recovery: &RecoveryData) -> String {
+    toml::to_string_pretty(recovery).unwrap_or_default()
+}
+
+pub fn recovery_from_toml(text: &str) -> Option<RecoveryData> {
+    toml::from_str(text).ok()
+}
+
+/// 旧 recovery.txt 形式のパース（移行用）。
+/// タブごとに `path\tencoding\tnewline\tbyte_len\n本文`。
+pub fn recovery_from_legacy(text: &str) -> RecoveryData {
+    let mut tabs = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(newline_at) = rest.find('\n') else {
+            break;
+        };
+        let parts: Vec<&str> = rest[..newline_at].split('\t').collect();
+        if parts.len() != 4 {
+            break;
+        }
+        let len: usize = parts[3].parse().unwrap_or(0);
+        let body_start = newline_at + 1;
+        if body_start + len > rest.len() || !rest.is_char_boundary(body_start + len) {
+            break;
+        }
+        tabs.push(RecoveryTabData {
+            path: if parts[0].is_empty() {
+                None
+            } else {
+                Some(parts[0].to_string())
+            },
+            encoding: parts[1].to_string(),
+            newline: parts[2].to_string(),
+            text: rest[body_start..body_start + len].to_string(),
+        });
+        rest = &rest[body_start + len..];
+    }
+    RecoveryData { tabs }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +483,121 @@ mod tests {
         assert_eq!(config.panel_width, PANEL_WIDTH_MAX);
         assert_eq!(config.language, "system");
         assert_eq!(config.font_size, Config::default().font_size);
+    }
+    #[test]
+    fn session_toml_round_trip() {
+        let session = SessionData {
+            active: 1,
+            tabs: vec![
+                SessionTabData {
+                    path: Some(r"D:\dev\memo\a b.txt".to_string()),
+                    title: "a b.txt".to_string(),
+                    cursor_line: 10,
+                    cursor_col: 3,
+                    scroll_line: 5,
+                    scroll_col: 2,
+                    encoding: "Shift_JIS".to_string(),
+                    newline: "CRLF".to_string(),
+                    dirty_text: Some("未保存\n本文\tタブ入り \"引用\" \\".to_string()),
+                },
+                SessionTabData {
+                    path: None,
+                    title: "無題 2".to_string(),
+                    cursor_col: 4,
+                    encoding: "UTF-8".to_string(),
+                    newline: "LF".to_string(),
+                    dirty_text: Some(String::new()),
+                    ..Default::default()
+                },
+                SessionTabData {
+                    path: Some("/tmp/clean.txt".to_string()),
+                    title: "clean.txt".to_string(),
+                    encoding: "UTF-8".to_string(),
+                    newline: "LF".to_string(),
+                    dirty_text: None,
+                    ..Default::default()
+                },
+            ],
+        };
+        let text = session_to_toml(&session);
+        assert_eq!(session_from_toml(&text), Some(session));
+        // 壊れたTOMLは None（起動を妨げない）
+        assert!(session_from_toml("active = [broken").is_none());
+        assert!(session_from_toml("").is_some());
+    }
+
+    #[test]
+    fn session_legacy_sample_migrates() {
+        // Miの実ファイル例（session.txt）
+        let legacy = concat!(
+            "active=3\n",
+            "D:\\dev\\sagaminote\\LICENSE\tLICENSE\t11\t15\t0\t0\tUTF-8\tLF\t0\n",
+            "D:\\dev\\sagaminote\\Cargo.lock\tCargo.lock\t0\t0\t0\t0\tUTF-8\tCRLF\t0\n",
+            "D:\\dev\\sagaminote\\Cargo.toml\tCargo.toml\t0\t0\t0\t0\tUTF-8\tCRLF\t0\n",
+            "D:\\dev\\sagaminote\\crates\\sagaminote-core\\src\\lib.rs\tlib.rs\t3\t9\t0\t0\tUTF-8\tLF\t0\n",
+        );
+        let session = session_from_legacy(legacy).unwrap();
+        assert_eq!(session.active, 3);
+        assert_eq!(session.tabs.len(), 4);
+        assert_eq!(
+            session.tabs[0].path.as_deref(),
+            Some(r"D:\dev\sagaminote\LICENSE")
+        );
+        assert_eq!(session.tabs[0].cursor_line, 11);
+        assert_eq!(session.tabs[0].cursor_col, 15);
+        assert_eq!(session.tabs[1].newline, "CRLF");
+        assert_eq!(session.tabs[3].title, "lib.rs");
+        assert!(session.tabs.iter().all(|t| t.dirty_text.is_none()));
+        // TOML化しても同じ内容に戻る
+        assert_eq!(session_from_toml(&session_to_toml(&session)), Some(session));
+        assert!(session_from_legacy("garbage").is_none());
+        assert!(session_from_legacy("").is_none());
+    }
+
+    #[test]
+    fn session_legacy_dirty_and_untitled() {
+        let body = "未保存\n本文";
+        let legacy = format!(
+            "active=0\n\t無題 1\t0\t2\t0\t0\tUTF-8\tLF\t{}\n{body}",
+            body.len()
+        );
+        let session = session_from_legacy(&legacy).unwrap();
+        assert_eq!(session.tabs[0].path, None);
+        assert_eq!(session.tabs[0].dirty_text.as_deref(), Some(body));
+    }
+
+    #[test]
+    fn recovery_toml_round_trip_and_legacy() {
+        let big = "行です。\t\"引用\" \\\n".repeat(50_000);
+        let recovery = RecoveryData {
+            tabs: vec![
+                RecoveryTabData {
+                    path: Some(r"D:\dev\メモ.txt".to_string()),
+                    encoding: "UTF-8".to_string(),
+                    newline: "LF".to_string(),
+                    text: big.clone(),
+                },
+                RecoveryTabData {
+                    path: None,
+                    encoding: "Shift_JIS".to_string(),
+                    newline: "CRLF".to_string(),
+                    text: String::new(),
+                },
+            ],
+        };
+        let text = recovery_to_toml(&recovery);
+        assert_eq!(recovery_from_toml(&text), Some(recovery));
+        assert!(recovery_from_toml("tabs = [broken").is_none());
+
+        let legacy = format!(
+            "D:\\a.txt\tUTF-8\tCRLF\t{}\n{big}\tShift_JIS\tLF\t0\n",
+            big.len()
+        );
+        let parsed = recovery_from_legacy(&legacy);
+        assert_eq!(parsed.tabs.len(), 2);
+        assert_eq!(parsed.tabs[0].path.as_deref(), Some(r"D:\a.txt"));
+        assert_eq!(parsed.tabs[0].text, big);
+        assert_eq!(parsed.tabs[1].path, None);
+        assert_eq!(parsed.tabs[1].text, "");
     }
 }

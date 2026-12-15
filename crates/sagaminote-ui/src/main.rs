@@ -1103,7 +1103,7 @@ impl NoteApp {
         }
         // セッション復元がなければ、旧形式のクラッシュ復旧ファイルを提案する
         if app.tabs.len() == 1 && app.tabs[0].path.is_none() && !app.tabs[0].dirty {
-            app.recovery_offer = recovery_path().exists();
+            app.recovery_offer = recovery_path().exists() || legacy_recovery_path().exists();
         }
         for arg in args {
             app.open_path(PathBuf::from(arg), cx);
@@ -3820,10 +3820,7 @@ impl NoteApp {
 
     /// セッションファイルから前回のタブを復元する。
     fn restore_session(&mut self, cx: &mut Context<Self>) {
-        let Ok(data) = std::fs::read_to_string(session_path()) else {
-            return;
-        };
-        let Some((active, tabs)) = parse_session(&data) else {
+        let Some((active, tabs)) = load_session_file() else {
             return;
         };
         if tabs.is_empty() {
@@ -3922,22 +3919,21 @@ impl NoteApp {
             self.cleanup_recovery();
             return;
         }
-        // 形式: タブごとに「path\tencoding\tnewline\tbyte_len\n本文」
-        let mut out = String::new();
-        for tab in self.tabs.iter().filter(|t| t.dirty) {
-            let text = tab.buffer.text();
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\n{}",
-                tab.path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                tab.encoding.name(),
-                tab.newline.name(),
-                text.len(),
-                text
-            ));
-        }
+        // recovery.toml（TOML形式）。未保存本文はTOML文字列として保存される
+        let recovery = config::RecoveryData {
+            tabs: self
+                .tabs
+                .iter()
+                .filter(|t| t.dirty)
+                .map(|tab| config::RecoveryTabData {
+                    path: tab.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    encoding: tab.encoding.name().to_string(),
+                    newline: tab.newline.name().to_string(),
+                    text: tab.buffer.text(),
+                })
+                .collect(),
+        };
+        let out = config::recovery_to_toml(&recovery);
         cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .spawn(async move {
@@ -3950,35 +3946,17 @@ impl NoteApp {
 
     fn cleanup_recovery(&self) {
         let _ = std::fs::remove_file(recovery_path());
+        let _ = std::fs::remove_file(legacy_recovery_path());
     }
 
     fn restore_recovery(&mut self, cx: &mut Context<Self>) {
         self.recovery_offer = false;
-        let Ok(data) = std::fs::read_to_string(recovery_path()) else {
+        let Some(recovery) = load_recovery_file() else {
             return;
         };
-        let mut rest = data.as_str();
         let mut restored = 0;
-        while !rest.is_empty() {
-            let Some(newline_at) = rest.find('\n') else {
-                break;
-            };
-            let header = &rest[..newline_at];
-            let parts: Vec<&str> = header.split('\t').collect();
-            if parts.len() != 4 {
-                break;
-            }
-            let len: usize = parts[3].parse().unwrap_or(0);
-            let body_start = newline_at + 1;
-            if body_start + len > rest.len() {
-                break;
-            }
-            let text = &rest[body_start..body_start + len];
-            let path = if parts[0].is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(parts[0]))
-            };
+        for entry in recovery.tabs {
+            let path = entry.path.map(PathBuf::from);
             let title = path
                 .as_ref()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -3986,12 +3964,12 @@ impl NoteApp {
             self.tabs.push(Tab {
                 id: next_tab_id(),
                 born: Instant::now(),
-                buffer: Buffer::from_text(text),
+                buffer: Buffer::from_text(&entry.text),
                 path,
                 title,
                 untitled_number: None,
-                encoding: Encoding::from_name(parts[1]).unwrap_or(Encoding::Utf8),
-                newline: if parts[2] == "CRLF" {
+                encoding: Encoding::from_name(&entry.encoding).unwrap_or(Encoding::Utf8),
+                newline: if entry.newline == "CRLF" {
                     Newline::CrLf
                 } else {
                     Newline::Lf
@@ -4011,7 +3989,6 @@ impl NoteApp {
                 diff_tab: None,
             });
             restored += 1;
-            rest = &rest[body_start + len..];
         }
         if restored > 0 {
             // 空の無題タブが残っていたら消す
@@ -4033,11 +4010,76 @@ impl NoteApp {
 }
 
 fn recovery_path() -> PathBuf {
+    config::config_dir().join("recovery.toml")
+}
+
+fn legacy_recovery_path() -> PathBuf {
     config::config_dir().join("recovery.txt")
 }
 
 fn session_path() -> PathBuf {
+    config::config_dir().join("session.toml")
+}
+
+fn legacy_session_path() -> PathBuf {
     config::config_dir().join("session.txt")
+}
+
+/// session.toml を読み込む。無ければ旧 session.txt を読み込んでTOMLへ移行する。
+/// TOMLが壊れていたら .bak に退避し、旧txtがあればそちらから復元する。
+fn load_session_file() -> Option<(usize, Vec<SessionTab>)> {
+    if let Ok(data) = std::fs::read_to_string(session_path()) {
+        match config::session_from_toml(&data) {
+            Some(session) => return Some(session_data_to_tabs(session)),
+            None => {
+                let _ = std::fs::rename(session_path(), session_path().with_extension("toml.bak"));
+            }
+        }
+    }
+    let data = std::fs::read_to_string(legacy_session_path()).ok()?;
+    let session = config::session_from_legacy(&data)?;
+    // 移行: TOMLに書き出しておく（旧txtは残すが以降はTOML優先）
+    write_file_atomic(&session_path(), &config::session_to_toml(&session));
+    Some(session_data_to_tabs(session))
+}
+
+/// recovery.toml を読み込む。無ければ旧 recovery.txt から移行する。
+/// TOMLが壊れていたら .bak に退避し、旧txtがあればそちらを使う。
+fn load_recovery_file() -> Option<config::RecoveryData> {
+    if let Ok(data) = std::fs::read_to_string(recovery_path()) {
+        match config::recovery_from_toml(&data) {
+            Some(recovery) => return Some(recovery),
+            None => {
+                let _ =
+                    std::fs::rename(recovery_path(), recovery_path().with_extension("toml.bak"));
+            }
+        }
+    }
+    let data = std::fs::read_to_string(legacy_recovery_path()).ok()?;
+    let recovery = config::recovery_from_legacy(&data);
+    if recovery.tabs.is_empty() {
+        return None;
+    }
+    write_file_atomic(&recovery_path(), &config::recovery_to_toml(&recovery));
+    Some(recovery)
+}
+
+fn session_data_to_tabs(session: config::SessionData) -> (usize, Vec<SessionTab>) {
+    let tabs = session
+        .tabs
+        .into_iter()
+        .map(|tab| SessionTab {
+            path: tab.path.map(PathBuf::from),
+            title: tab.title,
+            cursor: Pos::new(tab.cursor_line, tab.cursor_col),
+            scroll_line: tab.scroll_line,
+            scroll_col: tab.scroll_col,
+            encoding: Encoding::from_name(&tab.encoding).unwrap_or(Encoding::Utf8),
+            newline: Newline::from_name(&tab.newline).unwrap_or(Newline::Lf),
+            dirty_text: tab.dirty_text,
+        })
+        .collect();
+    (session.active, tabs)
 }
 
 /// 一時ファイルへ書いてから置き換える（途中で落ちても壊れない）。
@@ -4067,88 +4109,32 @@ struct SessionTab {
     dirty_text: Option<String>,
 }
 
-fn escape_field(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
-}
-
-fn unescape_field(text: &str) -> String {
-    text.replace("%09", "\t")
-        .replace("%0A", "\n")
-        .replace("%0D", "\r")
-        .replace("%25", "%")
-}
-
-/// セッション形式:
-/// 1行目 `active=<index>`、以降タブごとに
-/// `path\ttitle\tcursor_line\tcursor_col\tscroll_line\tscroll_col\tencoding\tnewline\tdirty_byte_len\n本文`
-/// （dirtyでなければ本文なし・長さ0。path空は無題タブ）
+/// セッション形式は session.toml（TOML）。実体は sagaminote-config 側。
 fn serialize_session(active: usize, tabs: &[SessionTab]) -> String {
-    let mut out = format!("active={active}\n");
-    for tab in tabs {
-        let body = tab.dirty_text.as_deref().unwrap_or("");
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n{}",
-            escape_field(
-                &tab.path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-            escape_field(&tab.title),
-            tab.cursor.line,
-            tab.cursor.col,
-            tab.scroll_line,
-            tab.scroll_col,
-            tab.encoding.name(),
-            tab.newline.name(),
-            body.len(),
-            body
-        ));
-    }
-    out
+    let session = config::SessionData {
+        active,
+        tabs: tabs
+            .iter()
+            .map(|tab| config::SessionTabData {
+                path: tab.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                title: tab.title.clone(),
+                cursor_line: tab.cursor.line,
+                cursor_col: tab.cursor.col,
+                scroll_line: tab.scroll_line,
+                scroll_col: tab.scroll_col,
+                encoding: tab.encoding.name().to_string(),
+                newline: tab.newline.name().to_string(),
+                dirty_text: tab.dirty_text.clone(),
+            })
+            .collect(),
+    };
+    config::session_to_toml(&session)
 }
 
+/// TOML形式としてパースする（テスト用）。
+#[cfg(test)]
 fn parse_session(data: &str) -> Option<(usize, Vec<SessionTab>)> {
-    let (first, mut rest) = data.split_once('\n')?;
-    let active: usize = first.strip_prefix("active=")?.trim().parse().ok()?;
-    let mut tabs = Vec::new();
-    while !rest.is_empty() {
-        let newline_at = rest.find('\n')?;
-        let parts: Vec<&str> = rest[..newline_at].split('\t').collect();
-        if parts.len() != 9 {
-            break;
-        }
-        let len: usize = parts[8].parse().ok()?;
-        let body_start = newline_at + 1;
-        if body_start + len > rest.len() {
-            break;
-        }
-        let body = &rest[body_start..body_start + len];
-        let path = unescape_field(parts[0]);
-        tabs.push(SessionTab {
-            path: if path.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(path))
-            },
-            title: unescape_field(parts[1]),
-            cursor: Pos::new(parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0)),
-            scroll_line: parts[4].parse().unwrap_or(0),
-            scroll_col: parts[5].parse().unwrap_or(0),
-            encoding: Encoding::from_name(parts[6]).unwrap_or(Encoding::Utf8),
-            newline: Newline::from_name(parts[7]).unwrap_or(Newline::Lf),
-            dirty_text: if len > 0 || parts[0].is_empty() {
-                Some(body.to_string())
-            } else {
-                None
-            },
-        });
-        rest = &rest[body_start + len..];
-    }
-    Some((active, tabs))
+    config::session_from_toml(data).map(session_data_to_tabs)
 }
 
 // ---------- UTF-16変換（IME用） ----------
