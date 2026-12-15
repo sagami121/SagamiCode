@@ -5,10 +5,10 @@
 //! 性能方針:
 //! - 行は最大 [`MAX_ROWS`] 行まで間引いてサンプリングする
 //!   （10万行でも 900 行分だけトークン化する）。
-//! - 1行あたりの走査は [`MAX_SCAN_CHARS`] 文字まで。改行なしの
-//!   長大行（stations.json 等）でも走査量は一定に収まる。
-//! - セグメント数は1行あたり [`MAX_SEGMENTS_PER_ROW`] 個まで。
-//!   描画は canvas の paint_quad で行うので、行ごとに GPUI 要素は作らない。
+//! - 1行あたりのテキストは表示幅 [`MAX_TEXT_UNITS`] 単位までで切り詰める。
+//!   改行なしの長大行（stations.json 等）でも走査量は一定に収まる。
+//! - 描画は canvas 上で極小フォントの実文字を描く（VSCode風）。
+//!   シェイプ結果は main.rs 側でキャッシュし、行ごとに GPUI 要素は作らない。
 //! - データはバッファの版番号でキャッシュし、編集のたびに再生成しても
 //!   上記の上限内で済む（実測はテスト／計測ハーネス参照）。
 
@@ -18,10 +18,12 @@ use sagaminote_syntax::{Language, State, TokenKind, highlight_line};
 
 /// ミニマップに描く最大行数。これを超えるファイルは間引く。
 pub const MAX_ROWS: usize = 900;
-/// 1行あたりの最大セグメント数（色帯の数）。
-pub const MAX_SEGMENTS_PER_ROW: usize = 28;
-/// 1行あたり走査する最大文字数（長大行対策）。
-const MAX_SCAN_CHARS: usize = 240;
+/// 1行あたり保持するテキストの最大表示幅（半角=1単位）。
+/// ミニマップ幅88px・コード開始10px・右端スクロールバー帯14pxを除く
+/// 約64pxに、極小フォント（2〜3px、半角送り約1.1〜1.65px）で収まる量。
+pub const MAX_TEXT_UNITS: f32 = 42.0;
+/// 1行あたりの最大ラン数（色の切り替わり）。超えた分は最後のランに吸収する。
+pub const MAX_RUNS_PER_ROW: usize = 32;
 /// トークン化する行の最大バイト数。これを超える行は単色の帯にする。
 const MAX_TOKENIZE_BYTES: usize = 4_096;
 /// 検索マーカーとして保持する最大件数（超えたら均等に間引く）。
@@ -29,19 +31,22 @@ const MAX_SEARCH_MARKERS: usize = 4_000;
 /// 1行あたりの高さの上限（px）。小さいファイルで帯が太くなりすぎない。
 pub const MAX_LINE_PX: f32 = 4.0;
 
-/// 色帯1つ分。`start` / `end` は表示幅単位（半角=1、全角≈1.82）。
+/// テキストの色ラン1つ分。`len` はバイト数で、全ランの合計は
+/// 行テキストのバイト長と一致する。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Segment {
-    pub start: f32,
-    pub end: f32,
+pub struct Run {
+    pub len: u32,
     pub color: u32,
 }
 
 /// ミニマップの1行分。`line` はこの行が代表する範囲の先頭行番号。
+/// `text` はタブを空白に展開し [`MAX_TEXT_UNITS`] 単位で切り詰めた実文字。
+/// 空行・空白のみの行は空文字列になる。
 #[derive(Clone, Debug)]
 pub struct Row {
     pub line: usize,
-    pub segments: Vec<Segment>,
+    pub text: String,
+    pub runs: Vec<Run>,
 }
 
 /// ミニマップ描画用データ。
@@ -54,10 +59,10 @@ pub struct MinimapData {
 }
 
 impl MinimapData {
-    /// 全セグメント数（描画クアッド数の目安、計測・テスト用）。
+    /// 全ラン数（計測・テスト用）。
     #[cfg(test)]
-    pub fn segment_count(&self) -> usize {
-        self.rows.iter().map(|row| row.segments.len()).sum()
+    pub fn run_count(&self) -> usize {
+        self.rows.iter().map(|row| row.runs.len()).sum()
     }
 
     /// おおよそのメモリ使用量（バイト、計測・テスト用）。
@@ -65,7 +70,11 @@ impl MinimapData {
     pub fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.rows.capacity() * std::mem::size_of::<Row>()
-            + self.segment_count() * std::mem::size_of::<Segment>()
+            + self
+                .rows
+                .iter()
+                .map(|row| row.text.capacity() + row.runs.capacity() * std::mem::size_of::<Run>())
+                .sum::<usize>()
     }
 }
 
@@ -99,10 +108,11 @@ pub fn build(
             }
         }
         let text = buffer.line(representative);
-        let segments = line_segments(text, language, plain_color, color_of, &mut state, stride);
+        let (text, runs) = line_text(text, language, plain_color, color_of, &mut state, stride);
         rows.push(Row {
             line: bucket_start,
-            segments,
+            text,
+            runs,
         });
         bucket_start = bucket_end;
     }
@@ -113,35 +123,47 @@ pub fn build(
     }
 }
 
-/// 1行分の色帯を作る。
-fn line_segments(
+/// 1行分のテキストと色ランを作る。
+///
+/// タブは空白に展開し、制御文字は落とし、表示幅 [`MAX_TEXT_UNITS`]
+/// 単位を超えた分は切り詰める。末尾の空白も落とす。
+fn line_text(
     text: &str,
     language: Option<Language>,
     plain_color: u32,
     color_of: &dyn Fn(TokenKind) -> u32,
     state: &mut State,
     stride: usize,
-) -> Vec<Segment> {
-    let mut segments: Vec<Segment> = Vec::new();
-    let push = |segments: &mut Vec<Segment>, start: f32, end: f32, color: u32| {
-        if end <= start {
-            return;
-        }
-        // 同色で隙間が1文字分未満なら1つの帯にまとめる
-        if let Some(last) = segments.last_mut() {
-            if last.color == color && start - last.end < 1.0 {
-                last.end = end;
-                return;
+) -> (String, Vec<Run>) {
+    let mut out = String::new();
+    let mut runs: Vec<Run> = Vec::new();
+    let mut width = 0.0f32;
+
+    // 1文字（タブ展開時は複数空白）追加する。幅上限を超えたら false。
+    let mut push_char = |out: &mut String, runs: &mut Vec<Run>, ch: char, color: u32| -> bool {
+        if ch == '\t' {
+            let spaces = (char_display_width(ch, width)).ceil() as usize;
+            for _ in 0..spaces.max(1) {
+                if width + 1.0 > MAX_TEXT_UNITS {
+                    return false;
+                }
+                width += 1.0;
+                push_run(out, runs, " ", color);
             }
+            return true;
         }
-        if segments.len() >= MAX_SEGMENTS_PER_ROW {
-            // 上限を超えた分は最後の帯を伸ばして吸収する
-            if let Some(last) = segments.last_mut() {
-                last.end = end;
-            }
-            return;
+        let char_width = char_display_width(ch, width);
+        if char_width == 0.0 {
+            // 制御文字・結合文字等は描かない（極小表示では潰れるだけ）
+            return true;
         }
-        segments.push(Segment { start, end, color });
+        if width + char_width > MAX_TEXT_UNITS {
+            return false;
+        }
+        width += char_width;
+        let mut buf = [0u8; 4];
+        push_run(out, runs, ch.encode_utf8(&mut buf), color);
+        true
     };
 
     match language {
@@ -155,51 +177,58 @@ fn line_segments(
             if stride == 1 {
                 *state = next_state;
             }
-            let mut width = 0.0f32;
-            let mut scanned = 0usize;
-            for token in tokens {
-                if scanned >= MAX_SCAN_CHARS {
-                    break;
-                }
-                let token_text = &text[token.range];
-                let token_start = width;
-                let mut has_visible = false;
-                for ch in token_text.chars() {
-                    if scanned >= MAX_SCAN_CHARS {
-                        break;
+            'outer: for token in tokens {
+                let color = color_of(token.kind);
+                for ch in text[token.range].chars() {
+                    if !push_char(&mut out, &mut runs, ch, color) {
+                        break 'outer;
                     }
-                    scanned += 1;
-                    if !ch.is_whitespace() {
-                        has_visible = true;
-                    }
-                    width += char_display_width(ch, width);
-                }
-                if has_visible {
-                    push(&mut segments, token_start, width, color_of(token.kind));
                 }
             }
         }
         _ => {
-            // 単色: 非空白の塊（単語）ごとに帯を作る
-            let mut width = 0.0f32;
-            let mut run_start: Option<f32> = None;
-            for ch in text.chars().take(MAX_SCAN_CHARS) {
-                let char_width = char_display_width(ch, width);
-                if ch.is_whitespace() {
-                    if let Some(start) = run_start.take() {
-                        push(&mut segments, start, width, plain_color);
-                    }
-                } else if run_start.is_none() {
-                    run_start = Some(width);
+            for ch in text.chars() {
+                if !push_char(&mut out, &mut runs, ch, plain_color) {
+                    break;
                 }
-                width += char_width;
-            }
-            if let Some(start) = run_start {
-                push(&mut segments, start, width, plain_color);
             }
         }
     }
-    segments
+
+    // 末尾の空白を落とし、ラン長も合わせる
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    let mut remaining = trimmed_len as u32;
+    runs.retain_mut(|run| {
+        if remaining == 0 {
+            return false;
+        }
+        run.len = run.len.min(remaining);
+        remaining -= run.len;
+        true
+    });
+    if out.trim().is_empty() {
+        out.clear();
+        runs.clear();
+    }
+    (out, runs)
+}
+
+/// 文字列片を追加し、同色ランはまとめる。ラン数が上限を超えた分は
+/// 最後のランに吸収する（色は近似になるが描画量は一定に収まる）。
+fn push_run(out: &mut String, runs: &mut Vec<Run>, piece: &str, color: u32) {
+    out.push_str(piece);
+    let merge = runs
+        .last()
+        .is_some_and(|last| last.color == color || runs.len() >= MAX_RUNS_PER_ROW);
+    if merge {
+        runs.last_mut().unwrap().len += piece.len() as u32;
+        return;
+    }
+    runs.push(Run {
+        len: piece.len() as u32,
+        color,
+    });
 }
 
 // ---------- ジオメトリ ----------
@@ -220,6 +249,14 @@ pub fn content_height(total_lines: usize, height: f32) -> f32 {
 /// 行番号→ミニマップ内のY座標（px、内容の先頭基準）。
 pub fn line_to_y(line: usize, total_lines: usize, height: f32) -> f32 {
     line as f32 * line_px(total_lines, height)
+}
+
+/// ミニマップ文字のフォントサイズ（px）。行間隔に比例させ、
+/// 2.4〜3.0pxに収める（VSCodeのミニマップ相当の極小表示）。
+/// 行が圧縮される大きなファイルでは行間隔より大きくなるが、
+/// 文字の形が残るテクスチャとして読める。
+pub fn font_px(row_spacing: f32) -> f32 {
+    (row_spacing * 1.8).clamp(2.4, 3.0)
 }
 
 /// 現在の表示範囲の枠（Y座標と高さ、px）。
@@ -330,37 +367,48 @@ mod tests {
     }
 
     #[test]
-    fn small_rust_file_segments() {
+    fn small_rust_file_text() {
         let buffer = Buffer::from_text("fn main() {\n    let s = \"hi\"; // comment\n}\n");
         let data = build(&buffer, Some(Language::Rust), 0xf0f0f0, &color_of);
         assert_eq!(data.stride, 1);
         assert_eq!(data.rows.len(), 4);
-        // 1行目: キーワード fn の帯がある
-        assert!(
-            data.rows[0]
-                .segments
-                .iter()
-                .any(|s| s.color == 0xc586c0 && s.start == 0.0)
-        );
-        // 2行目: インデント分だけ帯が右から始まり、文字列とコメントの色がある
+        // 実文字がそのまま入っている
+        assert_eq!(data.rows[0].text, "fn main() {");
+        // 1行目: キーワード fn のランが先頭にある
+        assert_eq!(data.rows[0].runs.first().unwrap().color, 0xc586c0);
+        assert_eq!(data.rows[0].runs.first().unwrap().len, 2);
+        // 2行目: インデント保持、文字列とコメントの色がある
         let row = &data.rows[1];
-        assert!(row.segments.first().unwrap().start >= 4.0);
-        assert!(row.segments.iter().any(|s| s.color == 0xce9178));
-        assert!(row.segments.iter().any(|s| s.color == 0x6a9955));
-        // 空行は帯なし
-        assert!(data.rows[3].segments.is_empty());
+        assert!(row.text.starts_with("    let s = "));
+        assert!(row.runs.iter().any(|r| r.color == 0xce9178));
+        assert!(row.runs.iter().any(|r| r.color == 0x6a9955));
+        // ラン長の合計はテキスト長と一致する
+        for row in &data.rows {
+            assert_eq!(
+                row.runs.iter().map(|r| r.len as usize).sum::<usize>(),
+                row.text.len()
+            );
+            assert!(row.runs.len() <= MAX_RUNS_PER_ROW);
+        }
+        // 空行はテキストなし
+        assert!(data.rows[3].text.is_empty());
+        assert!(data.rows[3].runs.is_empty());
     }
 
     #[test]
-    fn plain_text_word_segments() {
-        let buffer = Buffer::from_text("hello world\n  indented line here\n");
+    fn plain_text_and_tab_expansion() {
+        let buffer = Buffer::from_text("hello world\n\tindented line here\n   \n");
         let data = build(&buffer, None, 0xaaaaaa, &color_of);
-        assert_eq!(data.rows[0].segments.len(), 2);
-        assert_eq!(data.rows[1].segments.first().unwrap().start, 2.0);
+        assert_eq!(data.rows[0].text, "hello world");
+        assert_eq!(data.rows[0].runs.len(), 1);
+        // タブはタブストップ（4）まで空白に展開される
+        assert_eq!(data.rows[1].text, "    indented line here");
+        // 空白のみの行は空になる
+        assert!(data.rows[2].text.is_empty());
         assert!(
             data.rows
                 .iter()
-                .all(|row| { row.segments.iter().all(|s| s.color == 0xaaaaaa) })
+                .all(|row| row.runs.iter().all(|r| r.color == 0xaaaaaa))
         );
     }
 
@@ -375,7 +423,7 @@ mod tests {
         assert_eq!(data.total_lines, 100_000);
         assert!(data.rows.len() <= MAX_ROWS, "rows={}", data.rows.len());
         assert!(data.stride >= 100);
-        assert!(data.segment_count() <= MAX_ROWS * MAX_SEGMENTS_PER_ROW);
+        assert!(data.run_count() <= MAX_ROWS * MAX_RUNS_PER_ROW);
         // メモリは数百KB以内に収まる
         assert!(
             data.approx_bytes() < 512 * 1024,
@@ -394,14 +442,15 @@ mod tests {
         let buffer = Buffer::from_text(&text);
         let data = build(&buffer, Some(Language::Json), 0xf0f0f0, &color_of);
         assert_eq!(data.rows.len(), 1);
-        assert!(data.rows[0].segments.len() <= MAX_SEGMENTS_PER_ROW);
-        // 走査上限（240文字）を超えて帯が伸びない
-        let max_end = data.rows[0]
-            .segments
-            .iter()
-            .map(|s| s.end)
-            .fold(0.0f32, f32::max);
-        assert!(max_end <= MAX_SCAN_CHARS as f32 * 2.0, "max_end={max_end}");
+        assert!(data.rows[0].runs.len() <= MAX_RUNS_PER_ROW);
+        // テキストは表示幅上限で切り詰められる
+        let width: f32 = data.rows[0]
+            .text
+            .chars()
+            .map(|ch| char_display_width(ch, 0.0))
+            .sum();
+        assert!(width <= MAX_TEXT_UNITS, "width={width}");
+        assert!(data.rows[0].text.starts_with("[{\"code\""));
     }
 
     #[test]

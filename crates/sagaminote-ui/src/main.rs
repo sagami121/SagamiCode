@@ -607,10 +607,16 @@ const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
 
 /// ミニマップの幅（px）。左端のマーカー帯を含む。
 const MINIMAP_WIDTH: f32 = 88.0;
-/// ミニマップ内のコード帯の開始X（px、マーカー帯の右）。
+/// ミニマップ内のコード文字の開始X（px、マーカー帯の右）。
 const MINIMAP_CODE_X: f32 = 10.0;
-/// ミニマップの表示幅1単位あたりのpx（半角1文字分）。
-const MINIMAP_CHAR_PX: f32 = 0.9;
+
+/// ミニマップのシェイプ済み行キャッシュ。データ（Rc同一性）と
+/// フォントサイズが同じ間は再シェイプせず描画だけ行う。
+struct MinimapShaped {
+    data: Rc<minimap::MinimapData>,
+    font_bits: u32,
+    lines: Rc<Vec<Option<gpui::ShapedLine>>>,
+}
 
 /// ミニマップの描画データとマーカーのキャッシュ。
 /// データはバッファ版番号、検索マーカーはクエリ、diffマーカーは
@@ -930,6 +936,8 @@ struct NoteApp {
     minimap_cache: std::cell::RefCell<Option<MinimapCache>>,
     /// ミニマップ領域のbounds（クリック位置→行変換用、canvasで更新）
     minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// ミニマップのシェイプ済み行（canvasのpaint側で更新する）
+    minimap_shaped: Rc<std::cell::RefCell<Option<MinimapShaped>>>,
     /// ミニマップをドラッグ中か（枠先頭からの掴み位置オフセットpx）
     minimap_drag: Option<f32>,
 }
@@ -1022,6 +1030,7 @@ impl NoteApp {
             highlight_cache: std::cell::RefCell::new(None),
             minimap_cache: std::cell::RefCell::new(None),
             minimap_bounds: Rc::new(Cell::new(Bounds::default())),
+            minimap_shaped: Rc::new(std::cell::RefCell::new(None)),
             minimap_drag: None,
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
@@ -6543,13 +6552,15 @@ impl NoteApp {
         )
     }
 
-    /// ミニマップ（エディタ右端の縮小表示）。描画は canvas の
-    /// paint_quad のみで、行ごとに GPUI 要素は作らない。
+    /// ミニマップ（エディタ右端の縮小表示）。実文字を極小フォントで
+    /// canvas 上に直接描き、行ごとに GPUI 要素は作らない。
+    /// シェイプ結果はデータとフォントサイズでキャッシュする。
     fn render_minimap(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (data, search_lines, diff_markers) = self.minimap_render_data(palette);
         let scroll_line = self.tab().scroll_line;
         let visible_rows = self.editor_visible_rows();
         let bounds_cell = self.minimap_bounds.clone();
+        let shaped_cell = self.minimap_shaped.clone();
         let text_color = palette.text;
 
         div()
@@ -6580,7 +6591,7 @@ impl NoteApp {
                     move |bounds, _, _| {
                         bounds_cell.set(bounds);
                     },
-                    move |bounds, _, window, _| {
+                    move |bounds, _, window, cx| {
                         let width = f32::from(bounds.size.width);
                         let height = f32::from(bounds.size.height);
                         let total = data.total_lines;
@@ -6590,40 +6601,77 @@ impl NoteApp {
                         }
                         let origin_x = f32::from(bounds.origin.x);
                         let origin_y = f32::from(bounds.origin.y);
-                        // コード帯は右端のスクロールバー帯（12px）を避ける
-                        let code_right = origin_x + width - 14.0;
-                        let row_px = line_px * data.stride as f32;
-                        let bar_height = if row_px >= 2.0 {
-                            (row_px - 1.0).clamp(1.0, 2.5)
-                        } else {
-                            row_px.max(0.5)
+                        // 実文字を極小フォントで描く。シェイプはデータと
+                        // フォントサイズが変わったときだけ行い、通常フレームは
+                        // キャッシュ済み行の描画のみ（最大900行）。
+                        let row_spacing = line_px * data.stride as f32;
+                        // リサイズ中に毎フレーム再シェイプしないよう0.1px刻みに丸める
+                        let font_size = (minimap::font_px(row_spacing) * 10.0).round() / 10.0;
+                        let font_bits = font_size.to_bits();
+                        let shaped_lines = {
+                            let mut cache = shaped_cell.borrow_mut();
+                            let hit = cache.as_ref().is_some_and(|entry| {
+                                Rc::ptr_eq(&entry.data, &data) && entry.font_bits == font_bits
+                            });
+                            if !hit {
+                                let font = editor_font();
+                                let lines: Vec<Option<gpui::ShapedLine>> = data
+                                    .rows
+                                    .iter()
+                                    .map(|row| {
+                                        if row.text.is_empty() {
+                                            return None;
+                                        }
+                                        let runs: Vec<TextRun> = row
+                                            .runs
+                                            .iter()
+                                            .map(|run| TextRun {
+                                                len: run.len as usize,
+                                                font: font.clone(),
+                                                color: gpui::rgba(
+                                                    (run.color << 8)
+                                                        | if run.color == text_color {
+                                                            0xa6
+                                                        } else {
+                                                            0xf2
+                                                        },
+                                                )
+                                                .into(),
+                                                background_color: None,
+                                                underline: None,
+                                                strikethrough: None,
+                                            })
+                                            .collect();
+                                        Some(window.text_system().shape_line(
+                                            SharedString::from(row.text.clone()),
+                                            px(font_size),
+                                            &runs,
+                                            None,
+                                        ))
+                                    })
+                                    .collect();
+                                *cache = Some(MinimapShaped {
+                                    data: data.clone(),
+                                    font_bits,
+                                    lines: Rc::new(lines),
+                                });
+                            }
+                            cache.as_ref().unwrap().lines.clone()
                         };
-                        for row in &data.rows {
+                        for (row, shaped) in data.rows.iter().zip(shaped_lines.iter()) {
+                            let Some(shaped) = shaped else { continue };
                             let y = origin_y + minimap::line_to_y(row.line, total, height);
                             if y > origin_y + height {
                                 break;
                             }
-                            for segment in &row.segments {
-                                let x = origin_x + MINIMAP_CODE_X + segment.start * MINIMAP_CHAR_PX;
-                                if x >= code_right {
-                                    continue;
-                                }
-                                let w = ((segment.end - segment.start) * MINIMAP_CHAR_PX)
-                                    .max(1.0)
-                                    .min(code_right - x);
-                                let alpha = if segment.color == text_color {
-                                    0x99
-                                } else {
-                                    0xe6
-                                };
-                                window.paint_quad(gpui::fill(
-                                    Bounds {
-                                        origin: point(px(x), px(y)),
-                                        size: size(px(w), px(bar_height)),
-                                    },
-                                    gpui::rgba((segment.color << 8) | alpha),
-                                ));
-                            }
+                            // グリフが行の中心に来るよう縦位置を合わせる
+                            let text_y = y - (font_size - row_spacing).max(0.0) / 2.0;
+                            let _ = shaped.paint(
+                                point(px(origin_x + MINIMAP_CODE_X), px(text_y)),
+                                px(font_size),
+                                window,
+                                cx,
+                            );
                         }
                         // diffマーカー（左端の帯）。同じピクセル行は1つに間引く
                         let marker_height = (line_px * data.stride as f32).clamp(2.0, 4.0);
