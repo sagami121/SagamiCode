@@ -67,6 +67,12 @@ pub const COMMANDS: &[CommandDef] = &[
         CommandAction::Menu(MenuAction::NewTab),
     ),
     cmd(
+        "new-project",
+        "common.new_project",
+        "",
+        CommandAction::Menu(MenuAction::NewProject),
+    ),
+    cmd(
         "open",
         "common.open_file",
         "Ctrl+O",

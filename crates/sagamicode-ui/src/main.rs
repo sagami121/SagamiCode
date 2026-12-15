@@ -8,6 +8,7 @@ mod file_dialog;
 mod minimap;
 mod palette;
 mod preview;
+mod project;
 mod scrollbar;
 mod terminal_panel;
 mod titlebar;
@@ -496,6 +497,8 @@ enum FocusTarget {
     Palette,
     /// ターミナルパネル（キー入力はシェルへ送る）
     Terminal,
+    /// 「新しいプロジェクトを作成」ダイアログの名前入力欄
+    NewProject,
 }
 
 /// メニューバーのメニュー種別。
@@ -510,6 +513,7 @@ enum MenuKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     NewTab,
+    NewProject,
     Open,
     Save,
     SaveAs,
@@ -1003,6 +1007,8 @@ struct NoteApp {
     tab_shift_anims: HashMap<u64, anim::Tween>,
     /// ターミナルパネル（下部パネル）の状態
     terminal: terminal_panel::TerminalPanelState,
+    /// 「新しいプロジェクトを作成」ダイアログ（開いているときだけ Some）
+    new_project: Option<project::NewProjectState>,
 }
 
 impl NoteApp {
@@ -1103,6 +1109,7 @@ impl NoteApp {
             tab_drag: None,
             tab_shift_anims: HashMap::new(),
             terminal: terminal_panel::TerminalPanelState::default(),
+            new_project: None,
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
         // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
@@ -1122,7 +1129,10 @@ impl NoteApp {
             app.refresh_scm(cx);
         }
         if app.show_explorer {
-            app.ensure_explorer_root();
+            // 起動時にエクスプローラーが開いていたら、git状態・履歴も
+            // 先読みしておく（ソース管理を開いたとき即表示できる）
+            app.ensure_explorer_root(cx);
+            app.preload_scm(cx);
         }
         app
     }
@@ -1846,7 +1856,7 @@ impl NoteApp {
     }
 
     /// エクスプローラーパネルの開閉（設定に保存）。ソース管理とは排他。
-    fn toggle_explorer(&mut self) {
+    fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
         if self.show_explorer && !self.left_panel_closing {
             self.config.show_explorer = false;
             self.save_config();
@@ -1873,7 +1883,9 @@ impl NoteApp {
         if self.target == FocusTarget::Commit {
             self.target = FocusTarget::Editor;
         }
-        self.ensure_explorer_root();
+        self.ensure_explorer_root(cx);
+        // エクスプローラーを開いた時点でgit状態・履歴を先読みする
+        self.preload_scm(cx);
         self.save_config();
         self.left_panel_anim = if self.animations_enabled() && !switching {
             Some(anim::Tween::new(
@@ -1888,7 +1900,7 @@ impl NoteApp {
 
     /// エクスプローラーのルートが未設定なら、設定値→現在のファイルの
     /// gitリポジトリルート→ファイルのあるフォルダ、の順で決める。
-    fn ensure_explorer_root(&mut self) {
+    fn ensure_explorer_root(&mut self, cx: &mut Context<Self>) {
         if self.explorer.root.is_some() {
             return;
         }
@@ -1902,6 +1914,18 @@ impl NoteApp {
         };
         if let Some(root) = root {
             self.explorer.set_root(root);
+            // ルートが決まった時点でgit状態・履歴を先読みする
+            self.scm_stale = true;
+            self.refresh_scm(cx);
+        }
+    }
+
+    /// git状態・履歴が古ければバックグラウンドで先読みする。
+    /// エクスプローラーを開いた時点で呼ぶことで、ソース管理パネルを
+    /// 開いたとき即表示できる。取得済みで新しい場合は何もしない。
+    fn preload_scm(&mut self, cx: &mut Context<Self>) {
+        if self.scm_stale && !self.scm_loading {
+            self.refresh_scm(cx);
         }
     }
 
@@ -2014,7 +2038,7 @@ impl NoteApp {
         // 外部（ターミナル等）でのgit操作を検知する。
         // .gitのHEAD・refs・indexのスタンプ（ファイル読みのみ、gitプロセス
         // なし）が変わっていたら、パネル・タブのgit状態を再取得する。
-        if (self.show_scm || self.tabs.iter().any(|t| t.is_diff()))
+        if (self.show_scm || self.show_explorer || self.tabs.iter().any(|t| t.is_diff()))
             && self.git_busy.is_none()
             && let Some(path) = self.active_repo_path()
             && let Some(stamp) = git::repo_stamp(&path)
@@ -2026,8 +2050,9 @@ impl NoteApp {
             self.refresh_tab_git(index, cx);
             self.refresh_scm(cx);
         }
-        // タブ切替・保存などで古くなったソース管理パネルを追いつかせる
-        if self.show_scm && self.scm_stale && !self.scm_loading {
+        // タブ切替・保存などで古くなったgit状態を追いつかせる
+        // （エクスプローラー表示中も先読みを維持する）
+        if (self.show_scm || self.show_explorer) && self.scm_stale && !self.scm_loading {
             self.refresh_scm(cx);
         }
         if self.config.autosave
@@ -2592,7 +2617,7 @@ impl NoteApp {
         self.show_settings = false;
         self.commit_menu_open = false;
         if mode == palette::PaletteMode::File {
-            self.ensure_explorer_root();
+            self.ensure_explorer_root(cx);
             let root = self
                 .explorer
                 .root
@@ -2763,7 +2788,7 @@ impl NoteApp {
             }
             CA::CollapseExplorer => {
                 if !self.show_explorer {
-                    self.toggle_explorer();
+                    self.toggle_explorer(cx);
                 }
                 self.explorer_collapse_all();
             }
@@ -3385,9 +3410,17 @@ impl NoteApp {
         if let Some(path) = &tab.path {
             return Some(path.clone());
         }
-        tab.diff_tab
+        if let Some(path) = tab
+            .diff_tab
             .as_ref()
             .map(|diff| diff.root.join(&diff.rel_path))
+        {
+            return Some(path);
+        }
+        // 無題タブ等でも、エクスプローラーのルートがあればその
+        // リポジトリをソース管理の対象にする（新規プロジェクト作成直後や
+        // フォルダを開いただけの状態でも履歴・変更一覧が動く）
+        self.explorer.root.clone()
     }
 
     /// 変更ファイルのdiffタブを開く（VSCode風。既にあれば再利用）。
@@ -4198,6 +4231,7 @@ impl NoteApp {
         }
         match action {
             MenuAction::NewTab => self.new_tab(),
+            MenuAction::NewProject => self.open_new_project_dialog(),
             MenuAction::Open => self.pick_open(cx),
             MenuAction::Save => self.save_active(cx),
             MenuAction::SaveAs => self.save_active_as(cx),
@@ -4267,7 +4301,7 @@ impl NoteApp {
                 self.save_config();
             }
             MenuAction::ToggleSourceControl => self.toggle_scm(cx),
-            MenuAction::ToggleExplorer => self.toggle_explorer(),
+            MenuAction::ToggleExplorer => self.toggle_explorer(cx),
             MenuAction::MdEdit => self.set_md_mode(MdMode::Edit),
             MenuAction::MdPreview => self.set_md_mode(MdMode::Preview),
             MenuAction::MdSplit => self.set_md_mode(MdMode::Split),
@@ -4334,6 +4368,37 @@ impl NoteApp {
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
+
+        // 「新しいプロジェクトを作成」ダイアログ（名前入力はIME経由）
+        if self.new_project.is_some() {
+            match key {
+                "escape" => self.close_new_project_dialog(),
+                "enter" => self.confirm_new_project(cx),
+                "backspace" => {
+                    if let Some(state) = &mut self.new_project {
+                        state.name.pop();
+                        state.error = None;
+                    }
+                }
+                "v" if ctrl => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                        && let Some(state) = &mut self.new_project
+                    {
+                        state.name.push_str(&text.replace(['\n', '\r'], ""));
+                        state.error = None;
+                    }
+                }
+                "tab" | "down" | "up" => {
+                    if let Some(state) = &mut self.new_project {
+                        state.template = state.template.cycled(key == "up");
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
 
         // ダイアログ表示中はEscだけ受ける
         if self.show_settings
@@ -4524,7 +4589,7 @@ impl NoteApp {
                     self.line_op(MenuAction::InsertLineBelow)
                 }
                 "g" if shift => self.toggle_scm(cx),
-                "e" if shift => self.toggle_explorer(),
+                "e" if shift => self.toggle_explorer(cx),
                 "=" | "+" => self.set_zoom(self.config.font_size + 1.0),
                 "-" => self.set_zoom(self.config.font_size - 1.0),
                 "0" => self.set_zoom(14.0),
@@ -4851,6 +4916,11 @@ impl NoteApp {
             FocusTarget::Replace => self.replace_query.clone(),
             FocusTarget::Commit => self.commit_message.clone(),
             FocusTarget::ExplorerInput => self.explorer.input.clone(),
+            FocusTarget::NewProject => self
+                .new_project
+                .as_ref()
+                .map(|state| state.name.clone())
+                .unwrap_or_default(),
             FocusTarget::Palette => self
                 .palette_state
                 .as_ref()
@@ -4872,6 +4942,11 @@ impl NoteApp {
             FocusTarget::Replace => utf16_len(&self.replace_query),
             FocusTarget::Commit => utf16_len(&self.commit_message),
             FocusTarget::ExplorerInput => utf16_len(&self.explorer.input),
+            FocusTarget::NewProject => self
+                .new_project
+                .as_ref()
+                .map(|state| utf16_len(&state.name))
+                .unwrap_or(0),
             FocusTarget::Palette => self
                 .palette_state
                 .as_ref()
@@ -4909,15 +4984,28 @@ impl NoteApp {
             | FocusTarget::Replace
             | FocusTarget::Commit
             | FocusTarget::ExplorerInput
+            | FocusTarget::NewProject
             | FocusTarget::Palette => {
                 if self.target == FocusTarget::Palette && self.palette_state.is_none() {
                     return;
                 }
+                if self.target == FocusTarget::NewProject && self.new_project.is_none() {
+                    return;
+                }
                 let mut palette_query = String::new();
+                let mut project_name = String::new();
                 let field = match self.target {
                     FocusTarget::Search => &mut self.search_query,
                     FocusTarget::Replace => &mut self.replace_query,
                     FocusTarget::ExplorerInput => &mut self.explorer.input,
+                    FocusTarget::NewProject => {
+                        project_name = self
+                            .new_project
+                            .as_ref()
+                            .map(|state| state.name.clone())
+                            .unwrap_or_default();
+                        &mut project_name
+                    }
                     FocusTarget::Palette => {
                         palette_query = self
                             .palette_state
@@ -4937,6 +5025,12 @@ impl NoteApp {
                         state.query = palette_query;
                         state.selected = 0;
                     }
+                }
+                if self.target == FocusTarget::NewProject
+                    && let Some(state) = &mut self.new_project
+                {
+                    state.name = project_name;
+                    state.error = None;
                 }
             }
         }
@@ -5589,7 +5683,7 @@ impl NoteApp {
                         self.show_explorer && !self.left_panel_closing,
                         0,
                         t("panel.explorer_tip"),
-                        |this, _| this.toggle_explorer(),
+                        |this, cx| this.toggle_explorer(cx),
                         cx,
                     ))
                     .child(segment(
@@ -6018,6 +6112,7 @@ impl NoteApp {
         let items: Vec<Item> = match kind {
             MenuKind::File => vec![
                 Some((t("common.new_tab"), "Ctrl+N", false, MenuAction::NewTab)),
+                Some((t("common.new_project"), "", false, MenuAction::NewProject)),
                 Some((t("common.open"), "Ctrl+O", false, MenuAction::Open)),
                 Some((t("common.save"), "Ctrl+S", false, MenuAction::Save)),
                 Some((
@@ -7953,6 +8048,9 @@ impl Render for NoteApp {
             })
             .when(self.palette_state.is_some(), |el| {
                 el.child(palette::render_palette(self, palette, light, cx))
+            })
+            .when(self.new_project.is_some(), |el| {
+                el.child(project::render_new_project(self, palette, light, cx))
             })
     }
 }

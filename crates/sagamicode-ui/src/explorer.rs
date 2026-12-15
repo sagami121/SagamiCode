@@ -291,7 +291,7 @@ impl NoteApp {
                     .await;
                 if let Some(path) = picked {
                     let _ = this.update(cx, |this, cx| {
-                        this.explorer_set_root(path);
+                        this.explorer_set_root(path, cx);
                         cx.notify();
                     });
                 }
@@ -310,7 +310,7 @@ impl NoteApp {
                 if let Ok(Ok(Some(paths))) = receiver.await {
                     if let Some(path) = paths.into_iter().next() {
                         let _ = this.update(cx, |this, cx| {
-                            this.explorer_set_root(path);
+                            this.explorer_set_root(path, cx);
                             cx.notify();
                         });
                     }
@@ -328,11 +328,15 @@ impl NoteApp {
         }
     }
 
-    pub(crate) fn explorer_set_root(&mut self, root: PathBuf) {
+    pub(crate) fn explorer_set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.config.explorer_root = root.to_string_lossy().into_owned();
         self.save_config();
         self.explorer.set_root(root);
         self.status = t("explorer.root_changed").to_string();
+        // ルートが変わった時点でgit状態・履歴を先読みする
+        // （ソース管理パネルを開いたとき即表示できる）
+        self.scm_stale = true;
+        self.refresh_scm(cx);
     }
 
     /// `.gitignore` 判定が必要ならバックグラウンドで実行する。
@@ -585,9 +589,11 @@ pub fn render_panel(
                     light,
                     palette,
                     cx,
-                    |this, _| {
+                    |this, cx| {
                         if let Some(root) = this.explorer.root.clone() {
                             this.explorer.set_root(root);
+                            this.scm_stale = true;
+                            this.refresh_scm(cx);
                         }
                     },
                 ))
@@ -600,6 +606,16 @@ pub fn render_panel(
                     palette,
                     cx,
                     |this, _| this.explorer_collapse_all(),
+                ))
+                .child(header_button(
+                    app,
+                    "explorer-new-project",
+                    "note_add",
+                    t("common.new_project"),
+                    light,
+                    palette,
+                    cx,
+                    |this, _| this.open_new_project_dialog(),
                 ))
                 .child(header_button(
                     app,
@@ -657,6 +673,26 @@ pub fn render_panel(
                             }),
                         )
                         .child(t("common.open_folder")),
+                )
+                .child(
+                    div()
+                        .id("explorer-new-project-empty")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .text_color(rgb(palette.text))
+                        .bg(rgb(palette.hover))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_new_project_dialog();
+                                cx.notify();
+                            }),
+                        )
+                        .child(t("common.new_project")),
                 ),
         );
     };
@@ -939,8 +975,8 @@ pub fn render_context_menu(
         items.push((t("explorer.new_folder"), |this, path, _, _| {
             this.explorer_start_input(InputKind::NewFolder { dir: path }, String::new());
         }));
-        items.push((t("explorer.make_root"), |this, path, _, _| {
-            this.explorer_set_root(path);
+        items.push((t("explorer.make_root"), |this, path, _, cx| {
+            this.explorer_set_root(path, cx);
         }));
     }
     items.push((t("explorer.reveal"), |_, path, _, _| {

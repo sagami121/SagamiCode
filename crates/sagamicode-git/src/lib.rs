@@ -323,6 +323,18 @@ fn diff_lines_in(repo: &Repo, total_lines: Option<usize>) -> HashMap<usize, Diff
     result
 }
 
+/// 指定フォルダで `git init` を実行する（新規プロジェクト作成用）。
+///
+/// 初期ブランチは `main` を優先し、古い git で `-b` が使えない場合は
+/// 通常の `git init` にフォールバックする。既にリポジトリのフォルダで
+/// 実行しても git 側は再初期化として扱う（既存の履歴は壊れない）。
+pub fn init_repo(dir: &Path) -> Result<String, String> {
+    match run_git_ok(dir, &["init", "-b", "main"]) {
+        Ok(message) => Ok(message),
+        Err(_) => run_git_ok(dir, &["init"]),
+    }
+}
+
 /// リポジトリルートで `git push` を実行し、出力の要約を返す。
 ///
 /// 上流ブランチが設定されていない場合は git のエラー要約を `Err` で返す。
