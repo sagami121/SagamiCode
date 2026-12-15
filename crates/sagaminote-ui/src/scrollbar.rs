@@ -38,7 +38,6 @@ pub enum ScrollTarget {
     History,
     Settings,
     CommitPreview,
-    Diff,
 }
 
 impl ScrollTarget {
@@ -52,7 +51,6 @@ impl ScrollTarget {
             ScrollTarget::History => "scrollbar-history",
             ScrollTarget::Settings => "scrollbar-settings",
             ScrollTarget::CommitPreview => "scrollbar-commit-preview",
-            ScrollTarget::Diff => "scrollbar-diff",
         }
     }
 
@@ -257,7 +255,6 @@ impl NoteApp {
             ScrollTarget::History => Some(self.history_scroll.clone()),
             ScrollTarget::Settings => Some(self.settings_scroll.clone()),
             ScrollTarget::CommitPreview => Some(self.commit_preview_scroll.clone()),
-            ScrollTarget::Diff => Some(self.diff_scroll.clone()),
         }
     }
 

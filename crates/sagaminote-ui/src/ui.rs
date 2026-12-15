@@ -5,12 +5,17 @@ use crate::anim;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::text_tooltip;
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
-use crate::{Confirm, FocusTarget, NoteApp, Palette, editor_font, icon, utf16_to_byte};
+use crate::{
+    Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, editor_font, icon,
+    line_window, segment_div, token_color, utf16_to_byte,
+};
 use gpui::{
-    Context, Div, IntoElement, MouseButton, ParentElement, Stateful, Styled, Window, div,
-    prelude::*, px, relative, rgb,
+    Context, Div, IntoElement, MouseButton, ParentElement, ScrollWheelEvent, Stateful, Styled,
+    Window, canvas, div, prelude::*, px, relative, rgb,
 };
 use sagaminote_core::textio::Encoding;
+use sagaminote_core::width::char_width_px;
+use sagaminote_git::DiffLineKind;
 use std::path::PathBuf;
 
 fn dialog_button(
@@ -1339,13 +1344,46 @@ fn status_badge(status: char) -> (String, u32) {
     }
 }
 
-/// 変更ファイル1行（ホバーでステージ／破棄／差分アイコン）。
+/// 追加/削除行数の表示（+12 -3、緑/赤）。統計なし・増減なしは空。
+fn diff_stats(added: Option<usize>, deleted: Option<usize>, light: bool) -> Div {
+    let (add_color, del_color) = if light {
+        (0x116329, 0xcf222e)
+    } else {
+        (0x3fb950, 0xf85149)
+    };
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .text_xs();
+    if let Some(added) = added
+        && added > 0
+    {
+        row = row.child(div().text_color(rgb(add_color)).child(format!("+{added}")));
+    }
+    if let Some(deleted) = deleted
+        && deleted > 0
+    {
+        row = row.child(
+            div()
+                .text_color(rgb(del_color))
+                .child(format!("-{deleted}")),
+        );
+    }
+    row
+}
+
+/// 変更ファイル1行。クリックでdiffタブ、ホバーで開く／破棄／ステージ。
 #[allow(clippy::too_many_arguments)]
 fn change_row(
     app: &NoteApp,
     rel_path: String,
     status: char,
     staged: bool,
+    added: Option<usize>,
+    deleted: Option<usize>,
     palette: Palette,
     light: bool,
     busy: bool,
@@ -1377,16 +1415,9 @@ fn change_row(
         .hover(|s| s.bg(rgb(palette.hover)))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    // ダブルクリックで差分プレビュー
-                    this.open_diff(open_rel.clone(), cx);
-                } else {
-                    this.open_change_file(&open_rel, cx);
-                    if this.show_scm {
-                        this.refresh_scm(cx);
-                    }
-                }
+            cx.listener(move |this, _event: &gpui::MouseDownEvent, _, cx| {
+                // VSCode風: クリックでdiffタブを開く
+                this.open_diff(diff_rel.clone(), staged, cx);
                 cx.notify();
             }),
         )
@@ -1418,13 +1449,18 @@ fn change_row(
                 .group_hover(group, |s| s.opacity(1.0))
                 .child(scm_icon_button(
                     app,
-                    format!("diff-{staged}-{rel_path}"),
-                    "diff",
-                    t("scm.show_diff"),
+                    format!("open-{staged}-{rel_path}"),
+                    "edit",
+                    t("scm.open_file_tip"),
                     light,
                     palette,
                     busy,
-                    move |this, cx| this.open_diff(diff_rel.clone(), cx),
+                    move |this, cx| {
+                        this.open_change_file(&open_rel, cx);
+                        if this.show_scm {
+                            this.refresh_scm(cx);
+                        }
+                    },
                     cx,
                 ))
                 .child(scm_icon_button(
@@ -1454,6 +1490,7 @@ fn change_row(
                     cx,
                 )),
         )
+        .child(diff_stats(added, deleted, light))
         .child(
             div()
                 .w(px(14.0))
@@ -1465,8 +1502,15 @@ fn change_row(
         )
 }
 
-/// セクション見出し（件数バッジ付き）。
-fn scm_section_header(label: &'static str, count: usize, palette: Palette) -> impl IntoElement {
+/// セクション見出し（件数バッジ＋合計の追加/削除行数付き）。
+fn scm_section_header(
+    label: &'static str,
+    count: usize,
+    added: usize,
+    deleted: usize,
+    palette: Palette,
+    light: bool,
+) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .flex()
@@ -1497,6 +1541,7 @@ fn scm_section_header(label: &'static str, count: usize, palette: Palette) -> im
                 .justify_center()
                 .child(format!("{count}")),
         )
+        .child(diff_stats(Some(added), Some(deleted), light))
 }
 
 /// ソース管理パネル（左側、幅は境界ドラッグで可変）。
@@ -1589,20 +1634,29 @@ pub fn render_scm_panel(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| scm.status.root.to_string_lossy().into_owned());
-    let staged: Vec<(String, char)> = scm
+    type ChangeRow = (String, char, Option<usize>, Option<usize>);
+    let staged: Vec<ChangeRow> = scm
         .status
         .changes
         .iter()
         .filter(|c| c.staged)
-        .map(|c| (c.rel_path.clone(), c.status))
+        .map(|c| (c.rel_path.clone(), c.status, c.added, c.deleted))
         .collect();
-    let unstaged: Vec<(String, char)> = scm
+    let unstaged: Vec<ChangeRow> = scm
         .status
         .changes
         .iter()
         .filter(|c| !c.staged)
-        .map(|c| (c.rel_path.clone(), c.status))
+        .map(|c| (c.rel_path.clone(), c.status, c.added, c.deleted))
         .collect();
+    let totals = |rows: &[ChangeRow]| {
+        (
+            rows.iter().filter_map(|r| r.2).sum::<usize>(),
+            rows.iter().filter_map(|r| r.3).sum::<usize>(),
+        )
+    };
+    let (staged_added, staged_deleted) = totals(&staged);
+    let (unstaged_added, unstaged_deleted) = totals(&unstaged);
     let ahead = scm.status.ahead;
     let behind = scm.status.behind;
 
@@ -1856,18 +1910,24 @@ pub fn render_scm_panel(
         scroll = scroll.child(scm_section_header(
             t("scm.staged_changes"),
             staged.len(),
+            staged_added,
+            staged_deleted,
             palette,
+            light,
         ));
-        for (rel_path, status) in staged {
+        for (rel_path, status, added, deleted) in staged {
             scroll = scroll.child(change_row(
-                app, rel_path, status, true, palette, light, busy, cx,
+                app, rel_path, status, true, added, deleted, palette, light, busy, cx,
             ));
         }
     }
     scroll = scroll.child(scm_section_header(
         t("scm.changes"),
         unstaged.len(),
+        unstaged_added,
+        unstaged_deleted,
         palette,
+        light,
     ));
     if unstaged.is_empty() && scm.status.changes.is_empty() {
         scroll = scroll.child(
@@ -1880,9 +1940,9 @@ pub fn render_scm_panel(
                 .child(t("scm.no_changes")),
         );
     }
-    for (rel_path, status) in unstaged {
+    for (rel_path, status, added, deleted) in unstaged {
         scroll = scroll.child(change_row(
-            app, rel_path, status, false, palette, light, busy, cx,
+            app, rel_path, status, false, added, deleted, palette, light, busy, cx,
         ));
     }
 
@@ -2285,157 +2345,296 @@ pub fn render_discard_confirm(
     )
 }
 
-/// 差分プレビュー（読み取り専用、追加=緑・削除=赤）。
-pub fn render_diff_view(
+/// diffタブ（読み取り専用）。追加=緑背景、削除=赤背景、旧/新行番号付き。
+/// 表示行だけ描画し、長大行は表示窓だけ切り出す（メモリ爆発防止）。
+pub fn render_diff_tab(
     app: &NoteApp,
     palette: Palette,
     light: bool,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let diff = app.diff_view.as_ref().unwrap();
-    let (add_fg, add_bg, del_fg, del_bg) = if light {
-        (0x116329, 0xe6ffec, 0x82071e, 0xffebe9)
+    let tab = app.tab();
+    let diff = tab.diff_tab.as_ref().unwrap();
+    let font_size = app.config.font_size;
+    let line_height = app.line_height();
+    let (add_bg, del_bg, hunk_bg) = if light {
+        (0xe6ffec, 0xffebe9, 0xddf4ff)
     } else {
-        (0x3fb950, 0x12261a, 0xf85149, 0x2d1215)
+        (0x12261a, 0x2d1215, 0x121d2d)
     };
-    const MAX_LINES: usize = 3000;
-    let total = diff.text.lines().count();
-    let mut body = div().flex().flex_col().w_full();
-    for line in diff.text.lines().take(MAX_LINES) {
-        let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
-            (add_fg, Some(add_bg))
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            (del_fg, Some(del_bg))
-        } else if line.starts_with("@@") {
-            (palette.accent, None)
-        } else if line.starts_with("diff ")
-            || line.starts_with("index ")
-            || line.starts_with("---")
-            || line.starts_with("+++")
-        {
-            (palette.muted, None)
-        } else {
-            (palette.text, None)
-        };
-        body = body.child(
+    // ガター: 旧行番号 + 新行番号 + 符号
+    let gutter_width = 96.0;
+    let visible = app.visible_lines() + 2;
+    let start = tab.scroll_line.min(diff.lines.len().saturating_sub(1));
+    let end = (start + visible).min(diff.lines.len());
+    let bounds_width = f32::from(app.editor_bounds.get().size.width);
+    let width_budget = if bounds_width > 0.0 {
+        ((bounds_width - gutter_width - 12.0) / char_width_px(font_size) + 8.0).clamp(40.0, 800.0)
+    } else {
+        200.0
+    };
+    let language = if app.config.syntax_highlight {
+        sagaminote_syntax::language_for_path(&diff.root.join(&diff.rel_path))
+            .filter(|l| *l != sagaminote_syntax::Language::PlainText)
+    } else {
+        None
+    };
+
+    let mut lines = div().flex().flex_col().w_full();
+    // ヘッダー: パス + 統計 + ファイルを開く
+    let open_rel = diff.rel_path.clone();
+    lines = lines.child(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(32.0))
+            .border_b_1()
+            .border_color(rgb(palette.border))
+            .child(icon("diff", light, 15.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(diff.rel_path.clone()),
+            )
+            .child(diff_stats(Some(diff.added), Some(diff.deleted), light))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(t("diff.readonly")),
+            )
+            .child(scm_icon_button(
+                app,
+                "diff-open-file".to_string(),
+                "edit",
+                t("diff.open_file"),
+                light,
+                palette,
+                false,
+                move |this, cx| {
+                    this.open_change_file(&open_rel, cx);
+                    if this.show_scm {
+                        this.refresh_scm(cx);
+                    }
+                },
+                cx,
+            )),
+    );
+
+    if diff.loading && diff.lines.is_empty() {
+        lines = lines.child(
             div()
-                .flex_shrink_0()
-                .px_2()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .font(editor_font())
-                .text_xs()
-                .text_color(rgb(fg))
-                .when_some(bg, |el, bg| el.bg(rgb(bg)))
-                .child(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.to_string()
-                }),
+                .px_4()
+                .py_2()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(t("common.loading")),
+        );
+    } else if diff.lines.is_empty() {
+        lines = lines.child(
+            div()
+                .px_4()
+                .py_2()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(t("msg.no_diff")),
         );
     }
-    if total > MAX_LINES {
-        body = body.child(
+
+    for index in start..end {
+        let line = &diff.lines[index];
+        let (bg, sign, sign_color) = match line.kind {
+            DiffLineKind::Added => (Some(add_bg), "+", if light { 0x116329 } else { 0x3fb950 }),
+            DiffLineKind::Deleted => (Some(del_bg), "-", if light { 0xcf222e } else { 0xf85149 }),
+            DiffLineKind::Hunk => (Some(hunk_bg), " ", palette.accent),
+            DiffLineKind::Header | DiffLineKind::Note => (None, " ", palette.muted),
+            DiffLineKind::Context => (None, " ", palette.muted),
+        };
+        let fg = match line.kind {
+            DiffLineKind::Hunk => palette.accent,
+            DiffLineKind::Header | DiffLineKind::Note => palette.muted,
+            _ => palette.text,
+        };
+        // 表示窓だけ切り出す（長大行対策）
+        let (col_offset, _, window_text, _) = line_window(&line.text, tab.scroll_col, width_budget);
+        // シンタックスハイライト（文脈/追加/削除行のみ、状態は取得時に計算済み）
+        let mut segments: Vec<(String, u32)> = Vec::new();
+        if let Some(language) = language
+            && matches!(
+                line.kind,
+                DiffLineKind::Context | DiffLineKind::Added | DiffLineKind::Deleted
+            )
+        {
+            let state = diff
+                .states
+                .get(index)
+                .cloned()
+                .unwrap_or_else(sagaminote_syntax::State::normal);
+            let (source, base_col) = if line.text.len() <= LONG_LINE_CHARS * 4 {
+                (line.text.as_str(), 0usize)
+            } else {
+                (window_text.as_str(), col_offset)
+            };
+            let (tokens, _) = sagaminote_syntax::highlight_line(language, source, &state);
+            let mut char_pos = base_col;
+            for token in tokens {
+                let token_text = &source[token.range.clone()];
+                let token_chars = token_text.chars().count();
+                let token_start = char_pos;
+                let token_end = char_pos + token_chars;
+                char_pos = token_end;
+                if token_end <= col_offset {
+                    continue;
+                }
+                if token_start >= col_offset + window_text.chars().count() {
+                    break;
+                }
+                let from = col_offset.saturating_sub(token_start);
+                let take = token_chars - from;
+                let piece: String = token_text.chars().skip(from).take(take).collect();
+                if !piece.is_empty() {
+                    segments.push((piece, token_color(token.kind, !light, palette)));
+                }
+            }
+        }
+        if segments.is_empty() {
+            segments.push((window_text.clone(), fg));
+        }
+        let mut text_row = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .flex_1()
+            .min_w_0()
+            .font(editor_font())
+            .text_size(px(font_size))
+            .line_height(px(line_height))
+            .text_color(rgb(fg));
+        for (segment, color) in segments {
+            text_row = text_row.child(segment_div(segment, false, false, color, palette));
+        }
+        if window_text.is_empty() {
+            text_row = text_row.child(div().h(px(line_height)).child(" "));
+        }
+        let num = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+        lines = lines.child(
             div()
                 .flex_shrink_0()
-                .px_2()
+                .flex()
+                .flex_row()
+                .items_start()
+                .w_full()
+                .when_some(bg, |el, bg| el.bg(rgb(bg)))
+                .child(
+                    div()
+                        .w(px(gutter_width))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .text_size(px(font_size * 0.85))
+                        .line_height(px(line_height))
+                        .text_color(rgb(palette.gutter))
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .pr_2()
+                                .text_right()
+                                .child(num(line.old_no)),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .pr_2()
+                                .text_right()
+                                .child(num(line.new_no)),
+                        )
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .text_center()
+                                .text_color(rgb(sign_color))
+                                .child(sign),
+                        ),
+                )
+                .child(text_row),
+        );
+    }
+    if diff.total_lines > MAX_DIFF_LINES && end >= diff.lines.len() {
+        lines = lines.child(
+            div()
+                .flex_shrink_0()
+                .px_3()
                 .py_1()
                 .text_xs()
                 .text_color(rgb(palette.muted))
                 .child(tf(
                     "dialog.diff_truncated",
                     &[
-                        ("total", &total.to_string()),
-                        ("shown", &MAX_LINES.to_string()),
+                        ("total", &diff.total_lines.to_string()),
+                        ("shown", &MAX_DIFF_LINES.to_string()),
                     ],
                 )),
         );
     }
-    dialog_overlay(
-        "diff-view",
-        app.animations_enabled(),
-        overlay_backdrop(palette, cx, |this| this.diff_view = None),
-        div()
-            .w(px(780.0))
-            .max_w(relative(0.94))
-            .h(px(560.0))
-            .max_h(relative(0.92))
-            .p_4()
-            .rounded_lg()
-            .bg(rgb(palette.surface))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(palette.text))
-                            .child(diff.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("diff-close")
-                            .tooltip(text_tooltip(t("dialog.close_diff"), palette))
-                            .p_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(app.hover_bg("diff-close", None, palette.hover))
-                            .active(|s| s.opacity(0.8))
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.set_hover("diff-close", *hovered);
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.diff_view = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon("close", light, 18.0)),
-                    ),
+
+    let (v_bar, h_bar) = app.editor_scrollbar_geoms(gutter_width);
+    let bounds_cell = app.editor_bounds.clone();
+    div()
+        .id("diff-tab")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .bg(rgb(palette.editor))
+        .overflow_hidden()
+        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            this.on_editor_scroll(event, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.open_menu = None;
+                this.show_recent = false;
+                this.target = FocusTarget::Editor;
+                cx.notify();
+            }),
+        )
+        .child(lines)
+        // エディタ領域boundsの記録（スクロールバー・表示窓計算用）
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_cell.set(bounds);
+                },
+                |_, _, _, _| {},
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .rounded_md()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("diff-body")
-                            .absolute()
-                            .inset_0()
-                            .py_1()
-                            .bg(rgb(palette.editor))
-                            .overflow_y_scroll()
-                            .overflow_x_hidden()
-                            .track_scroll(&app.diff_scroll)
-                            .child(body),
-                    )
-                    .child(scrollbar::render_bar(
-                        app,
-                        ScrollTarget::Diff,
-                        scrollbar::handle_geom(&app.diff_scroll),
-                        palette,
-                        cx,
-                    )),
-            ),
-    )
+            .absolute()
+            .inset_0(),
+        )
+        .child(scrollbar::render_bar(
+            app,
+            ScrollTarget::EditorVertical,
+            v_bar,
+            palette,
+            cx,
+        ))
+        .child(scrollbar::render_bar(
+            app,
+            ScrollTarget::EditorHorizontal,
+            h_bar,
+            palette,
+            cx,
+        ))
 }
 
 /// 外部変更の確認ダイアログ（編集中タブのファイルが外部で変わったとき）。

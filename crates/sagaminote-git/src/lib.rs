@@ -361,6 +361,11 @@ pub struct ChangeEntry {
     /// ステージ済み（インデックス側）の変更なら `true`、
     /// 作業ツリー側の変更・未追跡・競合なら `false`。
     pub staged: bool,
+    /// 追加行数（`git diff --numstat`）。バイナリ・取得不能なら `None`。
+    /// 未追跡ファイルは全行数（大きすぎる場合は `None`）。
+    pub added: Option<usize>,
+    /// 削除行数。バイナリ・取得不能なら `None`。
+    pub deleted: Option<usize>,
 }
 
 /// リポジトリ全体の状態（ソース管理パネル用）。
@@ -391,36 +396,52 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
         .as_deref()
         .map(parse_ahead_behind)
         .unwrap_or((0, 0));
+    // 追加/削除行数は numstat をステージ済み・未ステージで各1回だけ取る
+    // （ファイルごとに git を呼ばない）。失敗しても一覧自体は返す。
+    let staged_stats = numstat(&repo.root, true);
+    let work_stats = numstat(&repo.root, false);
     let mut changes = Vec::new();
     for entry in entries {
         if entry.x == '?' && entry.y == '?' {
+            let added = count_file_lines(&repo.root.join(&entry.path));
             changes.push(ChangeEntry {
                 rel_path: entry.path,
                 status: 'U',
                 staged: false,
+                added,
+                deleted: added.map(|_| 0),
             });
         } else if entry.x == '!' && entry.y == '!' {
             // ignored は通常表示されないが、念のため除外する。
             continue;
         } else if is_conflict(entry.x, entry.y) {
+            let (added, deleted) = stats_for(&work_stats, &entry.path);
             changes.push(ChangeEntry {
                 rel_path: entry.path,
                 status: 'C',
                 staged: false,
+                added,
+                deleted,
             });
         } else {
             if entry.x != ' ' {
+                let (added, deleted) = stats_for(&staged_stats, &entry.path);
                 changes.push(ChangeEntry {
                     rel_path: entry.path.clone(),
                     status: entry.x,
                     staged: true,
+                    added,
+                    deleted,
                 });
             }
             if entry.y != ' ' {
+                let (added, deleted) = stats_for(&work_stats, &entry.path);
                 changes.push(ChangeEntry {
                     rel_path: entry.path,
                     status: entry.y,
                     staged: false,
+                    added,
+                    deleted,
                 });
             }
         }
@@ -745,6 +766,262 @@ pub fn diff_text(path: &Path) -> Result<String, String> {
         return Ok("バイナリファイルのため差分を表示できません".to_string());
     }
     Ok(truncate_diff(text))
+}
+
+/// diff の対象側。ソース管理パネルの「ステージ済み」「変更」に対応する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffSide {
+    /// HEAD vs インデックス（ステージ済み変更）。
+    Staged,
+    /// インデックス vs 作業ツリー（未ステージ変更・未追跡・競合）。
+    Worktree,
+}
+
+/// 指定した側の unified diff テキストを返す。
+///
+/// - `Staged`: `git diff --cached`（HEADがない場合は空ツリーとの差分）。
+/// - `Worktree`: `git diff`（インデックスとの差分）。未追跡ファイルは
+///   全行追加の diff を自前で生成する。
+///
+/// バイナリファイルは注記文字列、変更がなければ空文字列。
+/// 長すぎる diff は 200KB で切り詰める。
+pub fn diff_text_side(path: &Path, side: DiffSide) -> Result<String, String> {
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    ensure_file(&repo)?;
+    let spec = literal_pathspec(&repo.rel_path);
+    // pathspec で限定するとリネームが単なる追加に見えてしまうため全体を見る。
+    let (_, entries) = status_entries(&repo.root, None)?;
+    let relevant: Vec<&RawStatusEntry> =
+        entries.iter().filter(|e| e.path == repo.rel_path).collect();
+    let only_untracked = relevant.len() == 1 && relevant[0].x == '?' && relevant[0].y == '?';
+    if side == DiffSide::Worktree && only_untracked {
+        let bytes = std::fs::read(&repo.abs_path)
+            .map_err(|e| format!("ファイルを読み取れませんでした: {e}"))?;
+        return Ok(generated_added_diff(&repo.rel_path, &bytes));
+    }
+    // リネームの場合は旧パスも diff の対象に含める。
+    let mut diff_specs: Vec<String> = vec![spec];
+    for entry in &relevant {
+        if entry.x == 'R'
+            && let Some(orig) = &entry.orig_path
+        {
+            diff_specs.push(literal_pathspec(orig));
+        }
+    }
+    let diff_spec_refs: Vec<&str> = diff_specs.iter().map(|s| s.as_str()).collect();
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv"];
+    if side == DiffSide::Staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.extend(&diff_spec_refs);
+    let output = run_git(&repo.root, &args)?;
+    if !output.status.success() {
+        return Err(summarize_output(&output));
+    }
+    if output.stdout.contains(&0) {
+        return Ok("バイナリファイルのため差分を表示できません".to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text
+        .lines()
+        .any(|line| line.starts_with("Binary files ") && line.ends_with(" differ"))
+    {
+        return Ok("バイナリファイルのため差分を表示できません".to_string());
+    }
+    Ok(truncate_diff(text))
+}
+
+/// unified diff の1行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    /// 旧ファイル側の行番号（1始まり）。追加行・ヘッダーは `None`。
+    pub old_no: Option<usize>,
+    /// 新ファイル側の行番号（1始まり）。削除行・ヘッダーは `None`。
+    pub new_no: Option<usize>,
+    /// 表示テキスト（先頭の `+`/`-`/空白は取り除き済み。
+    /// ハンクヘッダー・ファイルヘッダーは原文のまま）。
+    pub text: String,
+}
+
+/// unified diff 行の種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Deleted,
+    /// `@@ -a,b +c,d @@` のハンクヘッダー。
+    Hunk,
+    /// `diff --git` / `index` / `---` / `+++` 等のファイルヘッダー。
+    Header,
+    /// `\ No newline at end of file` 等の注記。
+    Note,
+}
+
+/// unified diff テキストを表示用行に分解する。
+///
+/// ハンク内では行頭文字で種別を判定し、旧/新の行番号を進める。
+/// ハンク外の行はヘッダーとしてそのまま保持する（バイナリ注記等の
+/// diff でないテキストもヘッダー行として返る）。
+pub fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
+    let mut lines = Vec::new();
+    let mut old_no = 0usize;
+    let mut new_no = 0usize;
+    let mut in_hunk = false;
+    // ハンクで残っている旧/新の行数（0になったらハンク終了）
+    let mut old_left = 0usize;
+    let mut new_left = 0usize;
+    for raw in text.lines() {
+        if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(raw) {
+            old_no = old_start;
+            new_no = new_start;
+            old_left = old_count;
+            new_left = new_count;
+            in_hunk = true;
+            lines.push(DiffLine {
+                kind: DiffLineKind::Hunk,
+                old_no: None,
+                new_no: None,
+                text: raw.to_string(),
+            });
+            continue;
+        }
+        if raw.starts_with('\\') {
+            // ハンク行数を消費し終えた直後にも現れるので先に判定する
+            lines.push(DiffLine {
+                kind: DiffLineKind::Note,
+                old_no: None,
+                new_no: None,
+                text: raw.to_string(),
+            });
+            continue;
+        }
+        if in_hunk {
+            if let Some(rest) = raw.strip_prefix('+') {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_no: None,
+                    new_no: Some(new_no),
+                    text: rest.to_string(),
+                });
+                new_no += 1;
+                new_left = new_left.saturating_sub(1);
+            } else if let Some(rest) = raw.strip_prefix('-') {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    old_no: Some(old_no),
+                    new_no: None,
+                    text: rest.to_string(),
+                });
+                old_no += 1;
+                old_left = old_left.saturating_sub(1);
+            } else {
+                // 文脈行（先頭空白）。空行は空白が省略された文脈行として扱う。
+                let rest = raw.strip_prefix(' ').unwrap_or(raw);
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_no: Some(old_no),
+                    new_no: Some(new_no),
+                    text: rest.to_string(),
+                });
+                old_no += 1;
+                new_no += 1;
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+            if old_left == 0 && new_left == 0 {
+                in_hunk = false;
+            }
+            continue;
+        }
+        lines.push(DiffLine {
+            kind: DiffLineKind::Header,
+            old_no: None,
+            new_no: None,
+            text: raw.to_string(),
+        });
+    }
+    lines
+}
+
+/// `git diff --numstat -z`（ステージ済みは `--cached`）を
+/// パス → (追加, 削除) に分解する。バイナリは (None, None)。
+/// 失敗時は空（統計なしで一覧だけ表示する）。
+fn numstat(root: &Path, cached: bool) -> HashMap<String, (Option<usize>, Option<usize>)> {
+    let mut args: Vec<&str> = vec!["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv"];
+    if cached {
+        args.push("--cached");
+    }
+    let Ok(output) = run_git(root, &args) else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_numstat_z(&output.stdout)
+}
+
+/// numstat `-z` 出力の解析。通常は `追加\t削除\tパス\0`、
+/// リネームは `追加\t削除\t\0旧パス\0新パス\0`（新パスをキーにする）、
+/// バイナリは `-\t-\tパス\0`。
+fn parse_numstat_z(stdout: &[u8]) -> HashMap<String, (Option<usize>, Option<usize>)> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut tokens = text.split('\0');
+    let mut map = HashMap::new();
+    while let Some(token) = tokens.next() {
+        if token.is_empty() {
+            continue;
+        }
+        let mut parts = token.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let stats = (added.parse().ok(), deleted.parse().ok());
+        if path.is_empty() {
+            // リネーム: 次の2トークンが旧パス・新パス
+            let _old = tokens.next();
+            if let Some(new_path) = tokens.next()
+                && !new_path.is_empty()
+            {
+                map.insert(new_path.to_string(), stats);
+            }
+        } else {
+            map.insert(path.to_string(), stats);
+        }
+    }
+    map
+}
+
+fn stats_for(
+    map: &HashMap<String, (Option<usize>, Option<usize>)>,
+    path: &str,
+) -> (Option<usize>, Option<usize>) {
+    map.get(path).copied().unwrap_or((None, None))
+}
+
+/// 未追跡ファイルの行数（全行追加として表示する用）。
+/// バイナリ（NUL含む）・大きすぎるファイル・読み取り失敗は `None`。
+fn count_file_lines(path: &Path) -> Option<usize> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    Some(if bytes.ends_with(b"\n") {
+        newlines
+    } else {
+        newlines + 1
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2329,5 +2606,125 @@ mod tests {
             format_jst(1_735_657_200, ""),
             "2025-01-01 00:00 無題 を更新"
         );
+    }
+
+    #[test]
+    fn parse_numstat_z_cases() {
+        // 通常・バイナリ・リネーム・日本語ファイル名
+        let out = "12\t3\tsrc/main.rs\0-\t-\tbin.dat\0\
+                   0\t0\t\0旧.txt\0新.txt\0\
+                   2\t1\t日本語 ファイル.txt\0";
+        let map = parse_numstat_z(out.as_bytes());
+        assert_eq!(map.get("src/main.rs"), Some(&(Some(12), Some(3))));
+        assert_eq!(map.get("bin.dat"), Some(&(None, None)));
+        assert_eq!(map.get("新.txt"), Some(&(Some(0), Some(0))));
+        assert!(!map.contains_key("旧.txt"));
+        assert_eq!(map.get("日本語 ファイル.txt"), Some(&(Some(2), Some(1))));
+        assert!(parse_numstat_z(b"").is_empty());
+    }
+
+    #[test]
+    fn parse_unified_diff_cases() {
+        let text = "diff --git a/a.txt b/a.txt\n\
+                    index 111..222 100644\n\
+                    --- a/a.txt\n\
+                    +++ b/a.txt\n\
+                    @@ -1,3 +1,4 @@ fn main\n\
+                     one\n\
+                    -two\n\
+                    +TWO\n\
+                    +extra\n\
+                     three\n\
+                    \\ No newline at end of file\n";
+        let lines = parse_unified_diff(text);
+        let kinds: Vec<DiffLineKind> = lines.iter().map(|l| l.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DiffLineKind::Header,
+                DiffLineKind::Header,
+                DiffLineKind::Header,
+                DiffLineKind::Header,
+                DiffLineKind::Hunk,
+                DiffLineKind::Context,
+                DiffLineKind::Deleted,
+                DiffLineKind::Added,
+                DiffLineKind::Added,
+                DiffLineKind::Context,
+                DiffLineKind::Note,
+            ]
+        );
+        // 行番号: 文脈(1,1) 削除(2,-) 追加(-,2) 追加(-,3) 文脈(3,4)
+        assert_eq!((lines[5].old_no, lines[5].new_no), (Some(1), Some(1)));
+        assert_eq!((lines[6].old_no, lines[6].new_no), (Some(2), None));
+        assert_eq!((lines[7].old_no, lines[7].new_no), (None, Some(2)));
+        assert_eq!((lines[8].old_no, lines[8].new_no), (None, Some(3)));
+        assert_eq!((lines[9].old_no, lines[9].new_no), (Some(3), Some(4)));
+        assert_eq!(lines[6].text, "two");
+        assert_eq!(lines[7].text, "TWO");
+        // ハンク終了後の + 行はヘッダー扱い（次のファイルの +++ 等）
+        let lines = parse_unified_diff("@@ -1 +1 @@\n-a\n+b\n+++ b/other\n");
+        assert_eq!(lines[3].kind, DiffLineKind::Header);
+        // diffでないテキストはヘッダー行
+        let lines = parse_unified_diff("バイナリファイルのため差分を表示できません");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, DiffLineKind::Header);
+        assert!(parse_unified_diff("").is_empty());
+    }
+
+    #[test]
+    fn repo_status_stats_and_diff_sides() {
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let memo = repo.write("memo.txt", "one\ntwo\nthree\n");
+        let del = repo.write("del.txt", "x\ny\n");
+        exec_git(&repo.dir, &["add", "-A"]);
+        exec_git(&repo.dir, &["commit", "-m", "init"]);
+
+        // ステージ済み変更（two→TWO、+1 -1）と未ステージ変更（four追加 +1）
+        repo.write("memo.txt", "one\nTWO\nthree\n");
+        exec_git(&repo.dir, &["add", "memo.txt"]);
+        repo.write("memo.txt", "one\nTWO\nthree\nfour\n");
+        // 未ステージ削除（-2）と未追跡（+2、末尾改行なし）
+        std::fs::remove_file(&del).expect("削除できる");
+        repo.write("new.txt", "n1\nn2");
+        // バイナリのステージ済み追加（統計なし）
+        std::fs::write(repo.path("bin.dat"), [0x00_u8, 0x01]).expect("書ける");
+        exec_git(&repo.dir, &["add", "bin.dat"]);
+
+        let status = repo_status(&memo).expect("状態");
+        let find = |rel: &str, staged: bool| {
+            status
+                .changes
+                .iter()
+                .find(|c| c.rel_path == rel && c.staged == staged)
+                .unwrap_or_else(|| panic!("{rel} staged={staged} がない: {:?}", status.changes))
+        };
+        let staged = find("memo.txt", true);
+        assert_eq!((staged.added, staged.deleted), (Some(1), Some(1)));
+        let work = find("memo.txt", false);
+        assert_eq!((work.added, work.deleted), (Some(1), Some(0)));
+        let deleted = find("del.txt", false);
+        assert_eq!((deleted.added, deleted.deleted), (Some(0), Some(2)));
+        let untracked = find("new.txt", false);
+        assert_eq!((untracked.added, untracked.deleted), (Some(2), Some(0)));
+        let binary = find("bin.dat", true);
+        assert_eq!((binary.added, binary.deleted), (None, None));
+
+        // 側ごとのdiff: ステージ済みはTWOだけ、未ステージはfourだけ
+        let staged_diff = diff_text_side(&memo, DiffSide::Staged).expect("staged diff");
+        assert!(staged_diff.contains("+TWO"), "{staged_diff}");
+        assert!(!staged_diff.contains("four"), "{staged_diff}");
+        let work_diff = diff_text_side(&memo, DiffSide::Worktree).expect("work diff");
+        assert!(work_diff.contains("+four"), "{work_diff}");
+        assert!(!work_diff.contains("+TWO"), "{work_diff}");
+        // 未追跡は全行追加
+        let new_path = repo.path("new.txt");
+        let untracked_diff = diff_text_side(&new_path, DiffSide::Worktree).expect("untracked diff");
+        assert!(untracked_diff.contains("+n1"), "{untracked_diff}");
+        assert!(untracked_diff.contains("+n2"), "{untracked_diff}");
+        // 削除ファイルの未ステージdiff
+        let del_diff = diff_text_side(&del, DiffSide::Worktree).expect("deleted diff");
+        assert!(del_diff.contains("-x"), "{del_diff}");
     }
 }

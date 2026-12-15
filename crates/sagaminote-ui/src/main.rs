@@ -356,6 +356,8 @@ struct Tab {
     deleted_notified: bool,
     /// 外部変更による再読込の世代番号
     reload_seq: u64,
+    /// diffタブならその状態（読み取り専用、pathはNone）
+    diff_tab: Option<DiffTabState>,
 }
 
 /// ファイルを開くときの復元オプション（セッション復元用）。
@@ -391,12 +393,29 @@ impl Tab {
             external_ack_stamp: None,
             deleted_notified: false,
             reload_seq: 0,
+            diff_tab: None,
         }
     }
 
     /// 表示用タイトル（無題タブは現在の言語で組み立てるので、
     /// 言語を切り替えると既存タブの名前も追従する）。
     fn display_title(&self) -> String {
+        if let Some(diff) = &self.diff_tab {
+            let name = diff
+                .rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&diff.rel_path)
+                .to_string();
+            return tf(
+                if diff.staged {
+                    "diff.tab_title_staged"
+                } else {
+                    "diff.tab_title"
+                },
+                &[("name", &name)],
+            );
+        }
         if let Some(number) = self.untitled_number {
             return tf("common.untitled", &[("number", &number.to_string())]);
         }
@@ -409,6 +428,10 @@ impl Tab {
             return t("msg.recovered_note").to_string();
         }
         self.title.clone()
+    }
+
+    fn is_diff(&self) -> bool {
+        self.diff_tab.is_some()
     }
 
     /// Markdownファイルか（拡張子判定）。
@@ -497,11 +520,33 @@ struct ScmState {
     log_error: Option<String>,
 }
 
-/// 差分プレビュー（読み取り専用）。
-struct DiffView {
-    title: String,
-    text: String,
+/// diffタブの状態（読み取り専用）。
+struct DiffTabState {
+    /// リポジトリルート
+    root: PathBuf,
+    /// ルートからの相対パス（`/`区切り）
+    rel_path: String,
+    /// ステージ済み（HEAD vs index）か、未ステージ（index vs 作業ツリー）か
+    staged: bool,
+    /// 表示行（上限で切り詰め済み）
+    lines: Vec<git::DiffLine>,
+    /// 各行のシンタックスハイライト開始状態（linesと同数）
+    states: Vec<sagaminote_syntax::State>,
+    /// 切り詰める前の総行数
+    total_lines: usize,
+    /// 追加/削除行数（統計表示用）
+    added: usize,
+    deleted: usize,
+    /// 取得中か
+    loading: bool,
+    /// 非同期取得の世代番号
+    seq: u64,
+    /// 最後に把握したファイルのディスク状態（外部変更で再取得するため）
+    stamp: Option<(std::time::SystemTime, u64)>,
 }
+
+/// diffタブに保持する最大行数（メモリ爆発防止）。
+const MAX_DIFF_LINES: usize = 5000;
 
 /// コミット後の追加動作。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -754,8 +799,6 @@ struct NoteApp {
     settings_scroll: gpui::ScrollHandle,
     /// 過去版プレビューのスクロール位置（スクロールバー表示用）
     commit_preview_scroll: gpui::ScrollHandle,
-    /// 差分表示のスクロール位置（スクロールバー表示用）
-    diff_scroll: gpui::ScrollHandle,
     /// スクロールバーのつまみをドラッグ中か
     scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
     /// Markdownパース結果キャッシュ（バッファID・版番号・パス・タイトルで判定）
@@ -779,7 +822,6 @@ struct NoteApp {
     git_busy: Option<&'static str>,
     /// 破棄確認中の変更ファイル（相対パス）
     discard_confirm: Option<String>,
-    diff_view: Option<DiffView>,
     /// グラフで詳細表示中のコミット（logのindex）
     selected_commit: Option<usize>,
     find_open: bool,
@@ -876,7 +918,6 @@ impl NoteApp {
             history_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
             commit_preview_scroll: gpui::ScrollHandle::new(),
-            diff_scroll: gpui::ScrollHandle::new(),
             scrollbar_drag: None,
             md_cache: std::cell::RefCell::new(None),
             scm: None,
@@ -887,7 +928,6 @@ impl NoteApp {
             commit_menu_open: false,
             git_busy: None,
             discard_confirm: None,
-            diff_view: None,
             selected_commit: None,
             find_open: false,
             replace_open: false,
@@ -1512,7 +1552,7 @@ impl NoteApp {
 
     /// 行操作（複製・移動・コメント・削除・挿入）を実行する。
     fn line_op(&mut self, action: MenuAction) {
-        if self.tab().loading {
+        if self.tab().loading || self.tab().is_diff() {
             return;
         }
         self.target = FocusTarget::Editor;
@@ -1726,6 +1766,7 @@ impl NoteApp {
             external_ack_stamp: None,
             deleted_notified: false,
             reload_seq: 0,
+            diff_tab: None,
         };
         let has_dirty_text = opts.dirty_text.is_some();
         if let Some(text) = opts.dirty_text.take() {
@@ -1979,6 +2020,19 @@ impl NoteApp {
     /// ディスク上の更新時刻・サイズが把握済みの状態と違えば、
     /// 未編集タブは自動再読込、編集中タブは確認ダイアログを出す。
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        // diffタブは対象ファイルが変わったら再取得する
+        for index in 0..self.tabs.len() {
+            let Some(diff) = &self.tabs[index].diff_tab else {
+                continue;
+            };
+            if diff.loading {
+                continue;
+            }
+            let stamp = file_stamp(&diff.root.join(&diff.rel_path));
+            if stamp != diff.stamp {
+                self.fetch_diff_tab(index, cx);
+            }
+        }
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
             let Some(path) = tab.path.clone() else {
@@ -2309,6 +2363,9 @@ impl NoteApp {
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.tab().is_diff() {
+            return;
+        }
         if self.tab().path.is_some() {
             let index = self.active;
             self.save_tab(index, true, cx);
@@ -2321,6 +2378,9 @@ impl NoteApp {
     }
 
     fn save_active_as(&mut self, cx: &mut Context<Self>) {
+        if self.tab().is_diff() {
+            return;
+        }
         let index = self.active;
         let default_name = {
             let title = self.tabs[index].display_title();
@@ -2654,7 +2714,7 @@ impl NoteApp {
     /// コミットログの再取得を省略する（gitプロセス削減）。
     fn refresh_scm(&mut self, cx: &mut Context<Self>) {
         self.scm_stale = false;
-        let Some(path) = self.tab().path.clone() else {
+        let Some(path) = self.active_repo_path() else {
             self.scm = None;
             self.scm_loading = false;
             self.scm_loading_path = None;
@@ -2724,7 +2784,7 @@ impl NoteApp {
         if self.git_busy.is_some() {
             return;
         }
-        let Some(path) = self.tab().path.clone() else {
+        let Some(path) = self.active_repo_path() else {
             self.status = t("msg.open_file_first").to_string();
             return;
         };
@@ -2769,6 +2829,7 @@ impl NoteApp {
                 }
                 let index = this.active;
                 this.refresh_tab_git(index, cx);
+                this.refresh_diff_tabs(cx);
                 // ステージ／コミット等で追跡状態が変わりうる
                 this.explorer.ignore_dirty = true;
                 if this.show_scm {
@@ -2880,27 +2941,167 @@ impl NoteApp {
         );
     }
 
-    /// 変更ファイルの差分プレビューを開く（非同期取得）。
-    fn open_diff(&mut self, rel_path: String, cx: &mut Context<Self>) {
+    /// アクティブタブが属するリポジトリ内のパス（diffタブでも
+    /// ソース管理パネルがリポジトリを見失わないようにする）。
+    fn active_repo_path(&self) -> Option<PathBuf> {
+        let tab = self.tab();
+        if let Some(path) = &tab.path {
+            return Some(path.clone());
+        }
+        tab.diff_tab
+            .as_ref()
+            .map(|diff| diff.root.join(&diff.rel_path))
+    }
+
+    /// 変更ファイルのdiffタブを開く（VSCode風。既にあれば再利用して再取得）。
+    fn open_diff(&mut self, rel_path: String, staged: bool, cx: &mut Context<Self>) {
         let Some(scm) = &self.scm else { return };
-        let path = scm.status.root.join(&rel_path);
+        let root = scm.status.root.clone();
+        if let Some(index) = self.tabs.iter().position(|t| {
+            t.diff_tab
+                .as_ref()
+                .is_some_and(|d| d.root == root && d.rel_path == rel_path && d.staged == staged)
+        }) {
+            self.active = index;
+            self.target = FocusTarget::Editor;
+            self.fetch_diff_tab(index, cx);
+            return;
+        }
+        let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
+        let tab = Tab {
+            buffer: Buffer::new(),
+            path: None,
+            title: rel_path.clone(),
+            untitled_number: None,
+            encoding,
+            newline: Newline::Lf,
+            dirty: false,
+            scroll_line: 0,
+            scroll_col: 0,
+            git: None,
+            diff: HashMap::new(),
+            loading: false,
+            git_seq: 0,
+            md_mode: MdMode::Edit,
+            disk_stamp: None,
+            external_ack_stamp: None,
+            deleted_notified: false,
+            reload_seq: 0,
+            diff_tab: Some(DiffTabState {
+                stamp: file_stamp(&root.join(&rel_path)),
+                root,
+                rel_path,
+                staged,
+                lines: Vec::new(),
+                states: Vec::new(),
+                total_lines: 0,
+                added: 0,
+                deleted: 0,
+                loading: true,
+                seq: 0,
+            }),
+        };
+        // 空の無題タブ1枚だけなら置き換える
+        let index = if self.tabs.len() == 1
+            && self.tabs[0].path.is_none()
+            && !self.tabs[0].dirty
+            && !self.tabs[0].is_diff()
+        {
+            self.tabs[0] = tab;
+            self.active = 0;
+            0
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.tabs.len() - 1
+        };
+        self.target = FocusTarget::Editor;
         self.status = t("msg.fetching_diff").to_string();
+        self.fetch_diff_tab(index, cx);
+    }
+
+    /// diffタブの内容を非同期で取得・解析する（表示行数に上限あり）。
+    fn fetch_diff_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.tabs.get(index).and_then(|t| t.diff_tab.as_ref()) else {
+            return;
+        };
+        let root = diff.root.clone();
+        let rel_path = diff.rel_path.clone();
+        let staged = diff.staged;
+        let path = root.join(&rel_path);
+        self.tabs[index].diff_tab.as_mut().unwrap().seq += 1;
+        let seq = self.tabs[index].diff_tab.as_ref().unwrap().seq;
+        self.tabs[index].diff_tab.as_mut().unwrap().loading = true;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { git::diff_text(&path) })
+                .spawn(async move {
+                    let side = if staged {
+                        git::DiffSide::Staged
+                    } else {
+                        git::DiffSide::Worktree
+                    };
+                    let stamp = file_stamp(&path);
+                    let text = git::diff_text_side(&path, side)?;
+                    let mut lines = git::parse_unified_diff(&text);
+                    let total_lines = lines.len();
+                    let added = lines
+                        .iter()
+                        .filter(|l| l.kind == git::DiffLineKind::Added)
+                        .count();
+                    let deleted = lines
+                        .iter()
+                        .filter(|l| l.kind == git::DiffLineKind::Deleted)
+                        .count();
+                    lines.truncate(MAX_DIFF_LINES);
+                    // ハイライト開始状態を一度だけ順に計算して保持する
+                    // （描画のたびに先頭から辿らない）。長大行は状態を
+                    // 進めず近似する（エディタ側と同じ方針）。
+                    let language = sagaminote_syntax::language_for_path(&path);
+                    let mut states = Vec::with_capacity(lines.len());
+                    let mut state = sagaminote_syntax::State::normal();
+                    for line in &lines {
+                        states.push(state.clone());
+                        if let Some(language) = language
+                            && matches!(
+                                line.kind,
+                                git::DiffLineKind::Context
+                                    | git::DiffLineKind::Added
+                                    | git::DiffLineKind::Deleted
+                            )
+                            && line.text.chars().count() <= LONG_LINE_CHARS
+                        {
+                            let (_, next) =
+                                sagaminote_syntax::highlight_line(language, &line.text, &state);
+                            state = next;
+                        }
+                    }
+                    Ok::<_, String>((lines, states, total_lines, added, deleted, stamp))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| {
+                    t.diff_tab.as_ref().is_some_and(|d| {
+                        d.root == root
+                            && d.rel_path == rel_path
+                            && d.staged == staged
+                            && d.seq == seq
+                    })
+                }) else {
+                    return;
+                };
+                let diff = tab.diff_tab.as_mut().unwrap();
+                diff.loading = false;
                 match result {
-                    Ok(text) => {
-                        this.diff_view = Some(DiffView {
-                            title: tf("msg.diff_title", &[("path", &rel_path)]),
-                            text: if text.trim().is_empty() {
-                                t("msg.no_diff").to_string()
-                            } else {
-                                text
-                            },
-                        });
+                    Ok((lines, states, total_lines, added, deleted, stamp)) => {
+                        diff.lines = lines;
+                        diff.states = states;
+                        diff.total_lines = total_lines;
+                        diff.added = added;
+                        diff.deleted = deleted;
+                        diff.stamp = stamp;
+                        tab.scroll_line = tab.scroll_line.min(diff.lines.len().saturating_sub(1));
+                        this.status = tf("msg.diff_title", &[("path", &rel_path)]);
                     }
                     Err(e) => {
                         this.status =
@@ -2913,10 +3114,26 @@ impl NoteApp {
         .detach();
     }
 
+    /// 開いているdiffタブをすべて再取得する（git操作後など）。
+    fn refresh_diff_tabs(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.tabs.len() {
+            if self.tabs[index].is_diff() {
+                self.fetch_diff_tab(index, cx);
+            }
+        }
+    }
+
     /// 変更ファイルをタブで開く。
     fn open_change_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(scm) = &self.scm else { return };
-        let path = scm.status.root.join(rel_path);
+        // パネルを閉じていてもdiffタブのヘッダーから開けるようにする
+        let root = match &self.scm {
+            Some(scm) => scm.status.root.clone(),
+            None => match self.tab().diff_tab.as_ref() {
+                Some(diff) => diff.root.clone(),
+                None => return,
+            },
+        };
+        let path = root.join(rel_path);
         if path.is_file() {
             self.open_path(path, cx);
         } else {
@@ -3112,6 +3329,7 @@ impl NoteApp {
                         external_ack_stamp: None,
                         deleted_notified: false,
                         reload_seq: 0,
+                        diff_tab: None,
                     };
                     if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
                         self.tabs[0] = new_tab;
@@ -3242,6 +3460,7 @@ impl NoteApp {
                 external_ack_stamp: None,
                 deleted_notified: false,
                 reload_seq: 0,
+                diff_tab: None,
             });
             restored += 1;
             rest = &rest[body_start + len..];
@@ -3422,6 +3641,28 @@ impl NoteApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        // diffタブは読み取り専用（編集・検索・履歴系は受け付けない）
+        if self.tab().is_diff()
+            && matches!(
+                action,
+                MenuAction::Undo
+                    | MenuAction::Redo
+                    | MenuAction::Cut
+                    | MenuAction::Copy
+                    | MenuAction::Paste
+                    | MenuAction::Delete
+                    | MenuAction::SelectAll
+                    | MenuAction::Find
+                    | MenuAction::Replace
+                    | MenuAction::MdEdit
+                    | MenuAction::MdPreview
+                    | MenuAction::MdSplit
+                    | MenuAction::FileHistory
+            )
+        {
+            cx.notify();
+            return;
+        }
         match action {
             MenuAction::NewTab => self.new_tab(),
             MenuAction::Open => self.pick_open(cx),
@@ -3548,7 +3789,6 @@ impl NoteApp {
         if self.show_settings
             || self.confirm.is_some()
             || self.preview.is_some()
-            || self.diff_view.is_some()
             || self.discard_confirm.is_some()
             || self.explorer.delete_confirm.is_some()
             || self.external_confirm.is_some()
@@ -3557,7 +3797,6 @@ impl NoteApp {
                 self.show_settings = false;
                 self.confirm = None;
                 self.preview = None;
-                self.diff_view = None;
                 self.discard_confirm = None;
                 self.explorer.delete_confirm = None;
                 self.external_confirm = None;
@@ -3608,6 +3847,48 @@ impl NoteApp {
             && !(ctrl && matches!(key, "n" | "o" | "t" | "w" | "tab" | "g" | "e" | "p"))
         {
             return;
+        }
+        // diffタブは読み取り専用。編集系ショートカットは受け付けず、
+        // スクロールキーだけ効かせる（タブ切替・パネル等は通常通り）。
+        if self.target == FocusTarget::Editor && self.tab().is_diff() {
+            if ctrl
+                && matches!(
+                    key,
+                    "s" | "a" | "c" | "x" | "v" | "z" | "y" | "f" | "h" | "/" | "enter"
+                )
+            {
+                return;
+            }
+            if ctrl && shift && matches!(key, "s" | "d" | "k" | "v") {
+                return;
+            }
+            if !ctrl && !alt {
+                let page = self.visible_lines();
+                let tab = self.tab_mut();
+                let max_scroll = tab
+                    .diff_tab
+                    .as_ref()
+                    .map(|d| d.lines.len().saturating_sub(1))
+                    .unwrap_or(0);
+                match key {
+                    "up" => tab.scroll_line = tab.scroll_line.saturating_sub(1),
+                    "down" => tab.scroll_line = (tab.scroll_line + 1).min(max_scroll),
+                    "pageup" => tab.scroll_line = tab.scroll_line.saturating_sub(page),
+                    "pagedown" => tab.scroll_line = (tab.scroll_line + page).min(max_scroll),
+                    "home" => tab.scroll_line = 0,
+                    "end" => tab.scroll_line = max_scroll,
+                    "left" => tab.scroll_col = tab.scroll_col.saturating_sub(4),
+                    "right" => tab.scroll_col += 4,
+                    _ => {}
+                }
+                if matches!(
+                    key,
+                    "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "left" | "right"
+                ) {
+                    cx.notify();
+                    return;
+                }
+            }
         }
 
         if ctrl {
@@ -3977,7 +4258,10 @@ impl NoteApp {
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / self.line_height(),
         };
         let tab = self.tab_mut();
-        let max_scroll = tab.buffer.line_count().saturating_sub(1);
+        let max_scroll = match &tab.diff_tab {
+            Some(diff) => diff.lines.len().saturating_sub(1),
+            None => tab.buffer.line_count().saturating_sub(1),
+        };
         let next = (tab.scroll_line as f32 - delta).clamp(0.0, max_scroll as f32);
         tab.scroll_line = next as usize;
         cx.notify();
@@ -4029,7 +4313,7 @@ impl NoteApp {
     fn ime_replace(&mut self, range: Range<usize>, text: &str, record_undo: bool) {
         match self.target {
             FocusTarget::Editor => {
-                if self.tab().loading {
+                if self.tab().loading || self.tab().is_diff() {
                     return;
                 }
                 let start = utf16_offset_to_pos(&self.tab().buffer, range.start);
@@ -4782,11 +5066,18 @@ impl NoteApp {
             .overflow_hidden();
         for (index, tab) in self.tabs.iter().enumerate() {
             let selected = index == self.active;
-            let tab_tip = tab
-                .path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| tab.display_title());
+            let tab_tip = match &tab.diff_tab {
+                Some(diff) => diff
+                    .root
+                    .join(&diff.rel_path)
+                    .to_string_lossy()
+                    .into_owned(),
+                None => tab
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tab.display_title()),
+            };
             // 切替時は背景色をフェードさせる（切替先は現れ、切替元は退く）
             let tab_bg = match &self.tab_anim {
                 Some((_, to, tween)) if *to == index && selected => rgb(anim::blend_rgb(
@@ -5487,7 +5778,16 @@ impl NoteApp {
     /// 現在タブの最大行長（文字数）。横スクロールバーのつまみ計算用。
     /// rope の集計から O(1) で取る（全行走査はしない）。
     fn editor_max_cols(&self) -> usize {
-        self.tab().buffer.max_line_chars()
+        match &self.tab().diff_tab {
+            // 長大行でも上限で頭打ち（横スクロール量の見積もり用）
+            Some(diff) => diff
+                .lines
+                .iter()
+                .map(|l| l.text.chars().count().min(10_000))
+                .max()
+                .unwrap_or(0),
+            None => self.tab().buffer.max_line_chars(),
+        }
     }
 
     /// エディタの縦／横スクロールバーのジオメトリ。
@@ -5506,7 +5806,10 @@ impl NoteApp {
             return (None, None);
         }
         let tab = self.tab();
-        let total_lines = tab.buffer.line_count() as f32;
+        let total_lines = match &tab.diff_tab {
+            Some(diff) => diff.lines.len() as f32,
+            None => tab.buffer.line_count() as f32,
+        };
         // pt_1（4px）分を引いた可視行数
         let visible_rows = ((height - 4.0) / self.line_height()).floor().max(1.0);
         let max_cols = self.editor_max_cols() as f32;
@@ -6017,20 +6320,33 @@ impl NoteApp {
                 3.0,
                 0.0,
             ))
-            .child(div().flex_shrink_0().child(tf(
-                "status.line_col",
-                &[
-                    ("line", &(cursor.line + 1).to_string()),
-                    ("col", &(cursor.col + 1).to_string()),
-                ],
-            )))
+            .when(tab.is_diff(), |el| {
+                let diff = tab.diff_tab.as_ref().unwrap();
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("+{} -{}", diff.added, diff.deleted)),
+                )
+                .child(div().flex_shrink_0().child(t("diff.readonly")))
+            })
+            .when(!tab.is_diff(), |el| {
+                el.child(div().flex_shrink_0().child(tf(
+                    "status.line_col",
+                    &[
+                        ("line", &(cursor.line + 1).to_string()),
+                        ("col", &(cursor.col + 1).to_string()),
+                    ],
+                )))
+            })
             .when(tab.buffer.max_line_chars() > LONG_LINE_CHARS, |el| {
                 el.child(div().flex_shrink_0().child(t("status.long_line_limited")))
             })
-            .child(div().flex_shrink_0().child(tf(
-                "status.char_count",
-                &[("count", &tab.buffer.char_count().to_string())],
-            )))
+            .when(!tab.is_diff(), |el| {
+                el.child(div().flex_shrink_0().child(tf(
+                    "status.char_count",
+                    &[("count", &tab.buffer.char_count().to_string())],
+                )))
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -6245,13 +6561,18 @@ impl Render for NoteApp {
                                     .min_h_0()
                                     .flex()
                                     .flex_row()
+                                    .when(self.tab().is_diff(), |el| {
+                                        el.child(ui::render_diff_tab(self, palette, light, cx))
+                                    })
                                     .when(
-                                        !(self.tab().is_markdown()
-                                            && self.tab().md_mode == MdMode::Preview),
+                                        !self.tab().is_diff()
+                                            && !(self.tab().is_markdown()
+                                                && self.tab().md_mode == MdMode::Preview),
                                         |el| el.child(self.render_editor(palette, cx)),
                                     )
                                     .when(
-                                        self.tab().is_markdown()
+                                        !self.tab().is_diff()
+                                            && self.tab().is_markdown()
                                             && self.tab().md_mode != MdMode::Edit,
                                         |el| {
                                             el.child(anim::fade_in(
@@ -6340,9 +6661,6 @@ impl Render for NoteApp {
             })
             .when(self.preview.is_some(), |el| {
                 el.child(ui::render_preview(self, palette, light, cx))
-            })
-            .when(self.diff_view.is_some(), |el| {
-                el.child(ui::render_diff_view(self, palette, light, cx))
             })
             .when(self.explorer.context.is_some(), |el| {
                 el.child(explorer::render_context_menu(self, palette, cx))
