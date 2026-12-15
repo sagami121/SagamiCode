@@ -886,6 +886,8 @@ struct NoteApp {
     segment_anim: Option<(anim::Tween, anim::Tween, anim::Tween)>,
     /// 前フレームの左パネル選択（0=フォルダ、1=ソース管理、None=なし）
     prev_segment: Option<usize>,
+    /// 前フレームのセグメント幅（言語切替・バッジ桁数の変化検知用）
+    prev_segment_widths: Option<[f32; 3]>,
     /// 履歴セグメントの背景フェード（0.0〜1.0）
     history_segment_anim: Option<anim::Tween>,
     prev_history_open: bool,
@@ -979,6 +981,7 @@ impl NoteApp {
             } else {
                 None
             },
+            prev_segment_widths: None,
             history_segment_anim: None,
             prev_history_open: false,
             tab_anim: None,
@@ -1371,6 +1374,22 @@ impl NoteApp {
         }
         // セグメント選択インジケーターの移動検知
         let seg_widths = segment_widths(self.change_count());
+        // 言語切替やバッジの桁数変化でセグメント幅が変わったら、進行中／完了済みの
+        // アニメーションが持つ旧言語の位置・幅を捨て、現在言語の寸法へ即座に合わせる。
+        // （完了したアニメーションを残すと、その最終値が描画され続けてしまう）
+        if self.prev_segment_widths != Some(seg_widths) {
+            self.segment_anim = None;
+            self.prev_segment_widths = Some(seg_widths);
+        }
+        // 終了したインジケーターアニメーションは破棄し、描画側で現在の寸法から
+        // 位置・幅を計算させる（ウィンドウリサイズ等でも常に追従する）。
+        if self
+            .segment_anim
+            .as_ref()
+            .is_some_and(|(x, opacity, width)| x.done() && opacity.done() && width.done())
+        {
+            self.segment_anim = None;
+        }
         let segment = self.left_segment();
         if segment != self.prev_segment {
             if enabled {
