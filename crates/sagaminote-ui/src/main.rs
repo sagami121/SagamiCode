@@ -642,6 +642,9 @@ const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
 const MINIMAP_WIDTH: f32 = 88.0;
 /// ミニマップ内のコード文字の開始X（px、マーカー帯の右）。
 const MINIMAP_CODE_X: f32 = 10.0;
+/// ミニマップ右端で縦スクロールバー用に空ける幅（px）。
+/// コード文字はこの手前でクリップし、つまみと重ならないようにする。
+const MINIMAP_SCROLLBAR_RESERVE: f32 = 13.0;
 
 /// ミニマップのシェイプ済み行キャッシュ。データ（Rc同一性）と
 /// フォントサイズが同じ間は再シェイプせず描画だけ行う。
@@ -7001,10 +7004,16 @@ impl NoteApp {
                             // 行スロット内にクリップする。長文でフォントが
                             // 行間隔より大きいとき、グリフが隣の空白行へ
                             // はみ出して空白を埋めてしまうのを防ぐ。
+                            // 横方向はスクロールバー帯の手前で切り、長い行が
+                            // つまみの下へ潜り込まないようにする（右端で切れてよい）。
                             let mask = gpui::ContentMask {
                                 bounds: Bounds {
-                                    origin: point(px(origin_x), px(y)),
-                                    size: size(px(width), px(row_spacing)),
+                                    origin: point(px(origin_x + MINIMAP_CODE_X), px(y)),
+                                    size: size(
+                                        px((width - MINIMAP_CODE_X - MINIMAP_SCROLLBAR_RESERVE)
+                                            .max(0.0)),
+                                        px(row_spacing),
+                                    ),
                                 },
                             };
                             window.with_content_mask(Some(mask), |window| {

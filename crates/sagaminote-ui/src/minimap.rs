@@ -19,9 +19,11 @@ use sagaminote_syntax::{Language, State, TokenKind, highlight_line};
 /// ミニマップに描く最大行数。これを超えるファイルは間引く。
 pub const MAX_ROWS: usize = 900;
 /// 1行あたり保持するテキストの最大表示幅（半角=1単位）。
-/// ミニマップ幅88px・コード開始10px・右端スクロールバー帯14pxを除く
-/// 約64pxに、極小フォント（2〜3px、半角送り約1.1〜1.65px）で収まる量。
-pub const MAX_TEXT_UNITS: f32 = 42.0;
+/// ミニマップ幅88pxからコード開始10pxと右端スクロールバー帯13pxを
+/// 除いた約65pxを、長文時の最小フォント1.8px（半角送り約0.99px）でも
+/// 幅いっぱいに使える量。フォントが大きい小さいファイルでは、
+/// 描画側のクリップで右端（スクロールバー手前）で切れる。
+pub const MAX_TEXT_UNITS: f32 = 64.0;
 /// 1行あたりの最大ラン数（色の切り替わり）。超えた分は最後のランに吸収する。
 pub const MAX_RUNS_PER_ROW: usize = 32;
 /// トークン化する行の最大バイト数。これを超える行は単色の帯にする。
@@ -245,13 +247,15 @@ pub fn line_to_y(line: usize, total_lines: usize, height: f32) -> f32 {
     line as f32 * line_px(total_lines, height)
 }
 
-/// ミニマップ文字のフォントサイズ（px）。行間隔に比例させる。
-/// 長文で行間隔が1px未満に圧縮されるときはフォントも一緒に
-/// 小さくする。下限を2.4px等に固定すると隣の行のグリフが
-/// 空白行を埋めてしまい、空白が機能しなくなるため。
+/// ミニマップ文字のフォントサイズ（px）。行間隔に比例させるが、
+/// 下限は1.8px。長文で行間隔が1px未満に圧縮されても、文字の横幅が
+/// 縮みすぎてミニマップ右側に大きな空きが残らないようにする
+/// （半角送り約0.99px × [`MAX_TEXT_UNITS`] 単位でコード幅約65pxを埋める）。
+/// グリフの縦のはみ出しは描画側が行スロットへクリップするので、
+/// 隣の空白行を埋めることはない。
 /// 小さいファイルでは最大3.0px（VSCodeのミニマップ相当）。
 pub fn font_px(row_spacing: f32) -> f32 {
-    (row_spacing * 1.8).clamp(1.0, 3.0)
+    (row_spacing * 1.8).clamp(1.8, 3.0)
 }
 
 /// 表示範囲の枠の高さ（px）。最小12pxを確保し、内容全体と
@@ -481,6 +485,8 @@ mod tests {
             .map(|ch| char_display_width(ch, 0.0))
             .sum();
         assert!(width <= MAX_TEXT_UNITS, "width={width}");
+        // 右側に空きが残らないよう、旧上限42単位より長く保持する
+        assert!(width > 42.0, "width={width}");
         assert!(data.rows[0].text.starts_with("[{\"code\""));
     }
 
@@ -526,10 +532,14 @@ mod tests {
     fn font_px_shrinks_for_dense_rows() {
         // 小さいファイル（行間隔4px）は上限3.0px
         assert_eq!(font_px(4.0), 3.0);
-        // 長文で行間隔が圧縮されたらフォントも小さくなり、
-        // 隣の空白行を埋めない（旧仕様の下限2.4pxへの回帰防止）
-        assert!(font_px(0.66) < 1.3, "font={}", font_px(0.66));
-        assert!(font_px(0.2) >= 1.0);
+        // 長文で行間隔が圧縮されても下限1.8pxで止まり、文字の横幅が
+        // 縮みすぎて右側に空きが残らない（縦のはみ出しは描画側で
+        // 行スロットへクリップするので空白行は埋まらない）
+        assert_eq!(font_px(0.66), 1.8);
+        assert_eq!(font_px(0.2), 1.8);
+        // 最小フォントでも保持テキストがコード幅（約65px）を埋める
+        let half_advance = font_px(0.66) * 0.55;
+        assert!(MAX_TEXT_UNITS * half_advance >= 60.0);
     }
 
     #[test]
