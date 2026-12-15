@@ -4,6 +4,7 @@
 
 mod anim;
 mod explorer;
+mod file_assoc;
 mod file_dialog;
 mod minimap;
 mod palette;
@@ -1023,6 +1024,17 @@ impl NoteApp {
         let config = config::load();
         // 設定の言語（既定はシステム言語に従う）を最初に適用する
         apply_language_pref(&config.language);
+        // ファイル関連付けが有効なら、exe の現在の場所で再登録する
+        // （exe を移動しても「プログラムから開く」が追従する。失敗しても
+        // 起動は止めない）
+        #[cfg(windows)]
+        if config.file_associations {
+            let _ = file_assoc::set_enabled(
+                true,
+                t("settings.file_assoc_type_name"),
+                t("settings.file_assoc_app_desc"),
+            );
+        }
         let show_scm = config.show_source_control && !config.show_explorer;
         let show_explorer = config.show_explorer;
         let encoding = Encoding::from_name(&config.save_encoding).unwrap_or(Encoding::Utf8);
@@ -1243,6 +1255,37 @@ impl NoteApp {
     fn save_config(&mut self) {
         if let Err(e) = config::save(&self.config) {
             self.status = tf("msg.settings_save_failed", &[("error", &e.to_string())]);
+        }
+    }
+
+    /// Windows のファイル関連付けトグル。レジストリ登録／解除に成功した
+    /// ときだけ設定値を切り替える（失敗時は元の状態のまま理由を表示）。
+    fn toggle_file_associations(&mut self) {
+        let enabled = !self.config.file_associations;
+        match file_assoc::set_enabled(
+            enabled,
+            t("settings.file_assoc_type_name"),
+            t("settings.file_assoc_app_desc"),
+        ) {
+            Ok(()) => {
+                self.config.file_associations = enabled;
+                self.status = t(if enabled {
+                    "msg.file_assoc_on"
+                } else {
+                    "msg.file_assoc_off"
+                })
+                .to_string();
+            }
+            Err(e) => {
+                self.status = tf("msg.file_assoc_failed", &[("error", &e)]);
+            }
+        }
+    }
+
+    /// Windows の「既定のアプリ」設定画面を開く。
+    fn open_default_apps_settings(&mut self) {
+        if let Err(e) = file_assoc::open_default_apps_settings() {
+            self.status = tf("msg.file_assoc_failed", &[("error", &e)]);
         }
     }
 

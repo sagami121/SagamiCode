@@ -130,6 +130,33 @@ const JA: Table = &[
         "新しく開くターミナルで使うシェル（Windows: 自動はpwshがあればpwsh、なければWindows PowerShell。Unix: 自動は$SHELL）",
     ),
     ("settings.terminal_shell_auto", "自動"),
+    ("settings.file_assoc", "ファイル関連付け"),
+    (
+        "settings.file_assoc_desc",
+        "テキストファイル（.txt / .md / .rs 等）を「プログラムから開く」の候補に SagamiCode を追加します（Windowsのみ）。既定アプリは変更しません",
+    ),
+    ("settings.file_assoc_type_name", "テキストファイル"),
+    (
+        "settings.file_assoc_app_desc",
+        "git連動のメモ帳／軽量コードエディタ",
+    ),
+    (
+        "settings.default_apps_open",
+        "Windowsの既定アプリ設定を開く",
+    ),
+    (
+        "settings.default_apps_open_tip",
+        "既定アプリの変更はWindowsの設定画面で行います",
+    ),
+    (
+        "msg.file_assoc_on",
+        "ファイル関連付けを登録しました。「プログラムから開く」から選べます",
+    ),
+    ("msg.file_assoc_off", "ファイル関連付けの登録を解除しました"),
+    (
+        "msg.file_assoc_failed",
+        "ファイル関連付けを変更できませんでした: {error}",
+    ),
     ("find.next", "次へ"),
     ("find.next_tip", "次の一致へ (Enter)"),
     ("find.previous", "前へ"),
@@ -694,6 +721,33 @@ const EN: Table = &[
         "Shell for newly opened terminals (Windows: Auto uses pwsh if available, otherwise Windows PowerShell. Unix: Auto uses $SHELL)",
     ),
     ("settings.terminal_shell_auto", "Auto"),
+    ("settings.file_assoc", "File associations"),
+    (
+        "settings.file_assoc_desc",
+        "Add SagamiCode to the “Open with” list for text files (.txt / .md / .rs, etc.) on Windows. This does not change your default app",
+    ),
+    ("settings.file_assoc_type_name", "Text file"),
+    (
+        "settings.file_assoc_app_desc",
+        "Git-aware notepad / lightweight code editor",
+    ),
+    (
+        "settings.default_apps_open",
+        "Open Windows default apps settings",
+    ),
+    (
+        "settings.default_apps_open_tip",
+        "Change the default app in Windows Settings",
+    ),
+    (
+        "msg.file_assoc_on",
+        "File associations registered. SagamiCode now appears under “Open with”",
+    ),
+    ("msg.file_assoc_off", "File associations removed"),
+    (
+        "msg.file_assoc_failed",
+        "Could not change file associations: {error}",
+    ),
     ("find.next", "Next"),
     ("find.next_tip", "Next Match (Enter)"),
     ("find.previous", "Previous"),
@@ -1231,6 +1285,27 @@ const ZH_CN: Table = &[
         "新打开的终端所用的 shell（Windows: 自动时优先 pwsh，否则用 Windows PowerShell。Unix: 自动时用 $SHELL）",
     ),
     ("settings.terminal_shell_auto", "自动"),
+    ("settings.file_assoc", "文件关联"),
+    (
+        "settings.file_assoc_desc",
+        "将 SagamiCode 添加到文本文件（.txt / .md / .rs 等）的「打开方式」列表（仅 Windows）。不会更改默认应用",
+    ),
+    ("settings.file_assoc_type_name", "文本文件"),
+    (
+        "settings.file_assoc_app_desc",
+        "与 git 联动的记事本／轻量代码编辑器",
+    ),
+    ("settings.default_apps_open", "打开 Windows 默认应用设置"),
+    (
+        "settings.default_apps_open_tip",
+        "在 Windows 设置中更改默认应用",
+    ),
+    (
+        "msg.file_assoc_on",
+        "已注册文件关联，可从「打开方式」中选择 SagamiCode",
+    ),
+    ("msg.file_assoc_off", "已解除文件关联注册"),
+    ("msg.file_assoc_failed", "无法更改文件关联：{error}"),
     ("find.next", "下一个"),
     ("find.next_tip", "下一个匹配项 (Enter)"),
     ("find.previous", "上一个"),
@@ -1684,6 +1759,30 @@ const KO: Table = &[
         "새로 여는 터미널에서 사용할 셸 (Windows: 자동은 pwsh가 있으면 pwsh, 없으면 Windows PowerShell. Unix: 자동은 $SHELL)",
     ),
     ("settings.terminal_shell_auto", "자동"),
+    ("settings.file_assoc", "파일 연결"),
+    (
+        "settings.file_assoc_desc",
+        "텍스트 파일(.txt / .md / .rs 등)의 “연결 프로그램” 목록에 SagamiCode를 추가합니다(Windows 전용). 기본 앱은 변경하지 않습니다",
+    ),
+    ("settings.file_assoc_type_name", "텍스트 파일"),
+    (
+        "settings.file_assoc_app_desc",
+        "git 연동 메모장 / 경량 코드 편집기",
+    ),
+    ("settings.default_apps_open", "Windows 기본 앱 설정 열기"),
+    (
+        "settings.default_apps_open_tip",
+        "기본 앱 변경은 Windows 설정에서 합니다",
+    ),
+    (
+        "msg.file_assoc_on",
+        "파일 연결을 등록했습니다. “연결 프로그램”에서 선택할 수 있습니다",
+    ),
+    ("msg.file_assoc_off", "파일 연결 등록을 해제했습니다"),
+    (
+        "msg.file_assoc_failed",
+        "파일 연결을 변경할 수 없습니다: {error}",
+    ),
     ("find.next", "다음"),
     ("find.next_tip", "다음 일치 항목 (Enter)"),
     ("find.previous", "이전"),

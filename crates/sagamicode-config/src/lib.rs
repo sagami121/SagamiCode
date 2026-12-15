@@ -75,6 +75,9 @@ pub struct Config {
     pub terminal_shell: String,
     /// ターミナルパネルの高さ（px）
     pub terminal_height: f32,
+    /// Windows のファイル関連付け（「プログラムから開く」候補への登録）を
+    /// 有効にするか。起動時に exe の場所へ合わせて再登録する
+    pub file_associations: bool,
     /// 最近使ったコマンドパレットのコマンドID（新しい順、最大10件）
     pub recent_commands: Vec<String>,
     /// 最近開いたファイル（新しい順、最大10件）
@@ -103,6 +106,7 @@ impl Default for Config {
             language: "system".to_string(),
             terminal_shell: "auto".to_string(),
             terminal_height: TERMINAL_HEIGHT_DEFAULT,
+            file_associations: false,
             recent_commands: Vec::new(),
             recent: Vec::new(),
         }
@@ -265,6 +269,7 @@ fn parse_legacy_config_txt(text: &str) -> Config {
                 "syntax_highlight" => config.syntax_highlight = value == "true",
                 "animations" => config.animations = value == "true",
                 "show_minimap" => config.show_minimap = value == "true",
+                "file_associations" => config.file_associations = value == "true",
                 "language" => {
                     if matches!(value, "system" | "ja" | "en" | "zh-CN" | "ko") {
                         config.language = value.to_string();
@@ -630,6 +635,7 @@ mod tests {
             language: "en".to_string(),
             terminal_shell: "pwsh".to_string(),
             terminal_height: 320.0,
+            file_associations: true,
             explorer_root: r"D:\dev\sagamicode".to_string(),
             ..Config::default()
         };

@@ -903,6 +903,39 @@ pub fn render_settings(
             cx,
         ));
     }
+    // 「Windowsの既定アプリ設定を開く」ボタン（Windowsのみ表示するカード用）
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let default_apps_button = {
+        let label = t("settings.default_apps_open");
+        div()
+            .id(label)
+            .tooltip(text_tooltip(t("settings.default_apps_open_tip"), palette))
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_sm()
+            .cursor_pointer()
+            .bg(app.hover_bg(
+                label,
+                Some(palette.hover),
+                anim::blend_rgb(palette.hover, palette.text, 0.14),
+            ))
+            .text_color(rgb(palette.text))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(label, *hovered);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_default_apps_settings();
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
     let content = match tab {
         0 => div()
             .flex()
@@ -1028,6 +1061,23 @@ pub fn render_settings(
                 "terminal",
                 terminal_shell_chips,
             ))
+            // ファイル関連付けは Windows のみ（他OSでは項目自体を出さない）
+            .when(cfg!(windows), |el| {
+                el.child(toggle(
+                    t("settings.file_assoc"),
+                    t("settings.file_assoc_desc"),
+                    "description",
+                    app.config.file_associations,
+                    |this| this.toggle_file_associations(),
+                    cx,
+                ))
+                .child(chip_card(
+                    t("settings.file_assoc"),
+                    t("settings.default_apps_open_tip"),
+                    "settings",
+                    vec![default_apps_button],
+                ))
+            })
             .child(toggle(
                 t("common.word_wrap"),
                 t("settings.word_wrap_desc"),

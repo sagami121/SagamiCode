@@ -1,0 +1,477 @@
+//! Windows のファイル関連付け（HKCU への登録、管理者権限不要）。
+//!
+//! 設定画面のトグル ON で、テキスト系拡張子を「プログラムから開く」の
+//! 候補に追加する。既定アプリは強制変更しない（Windows の仕様上、
+//! 既定の変更はユーザー自身が選ぶ必要がある）。代わりに
+//! `RegisteredApplications` + `Capabilities` も登録し、Windows の
+//! 「既定のアプリ」設定画面に SagamiCode が並ぶようにする。
+//!
+//! OFF では自分が登録したものだけを外す。`OpenWithProgids` はキーごと
+//! 消さず自分の値だけを消す（他アプリの候補を消さないため。
+//! SagamiArchive で学んだ教訓）。拡張子キーの既定値（他アプリの
+//! 関連付け）には一切触れない。
+
+// 非Windowsでは登録計画（定数・純関数）はテストでのみ使う。
+#![cfg_attr(not(windows), allow(dead_code))]
+
+/// 登録する ProgID。
+pub const PROG_ID: &str = "SagamiCode.Text";
+
+/// 「プログラムから開く」候補に追加する拡張子。
+/// シンタックスハイライト対応言語＋一般的なテキスト形式。
+pub const EXTENSIONS: &[&str] = &[
+    ".txt",
+    ".text",
+    ".md",
+    ".markdown",
+    ".rs",
+    ".toml",
+    ".json",
+    ".jsonc",
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".yaml",
+    ".yml",
+    ".sh",
+    ".bash",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".lua",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cs",
+    ".java",
+    ".go",
+    ".rb",
+    ".php",
+    ".xml",
+    ".csv",
+    ".tsv",
+    ".log",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+];
+
+const CLASSES: &str = r"Software\Classes";
+const CAPABILITIES_KEY: &str = r"Software\SagamiCode\Capabilities";
+
+/// レジストリへ書く値ひとつ分（登録計画。テストで中身を検証できるよう
+/// 実際の書き込みと分けてある）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegValue {
+    subkey: String,
+    /// None はキーの既定値。
+    name: Option<String>,
+    value: String,
+}
+
+fn reg(subkey: String, name: Option<&str>, value: &str) -> RegValue {
+    RegValue {
+        subkey,
+        name: name.map(str::to_string),
+        value: value.to_string(),
+    }
+}
+
+/// exe パスからファイル名部分を取り出す（Applications キー名用）。
+fn exe_file_name(exe: &str) -> &str {
+    exe.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("sagami-code.exe")
+}
+
+/// 登録時に書く値の一覧。拡張子キーの既定値は書かない
+/// （既定アプリを強制変更しない）。
+fn registration_values(exe: &str, type_name: &str, app_description: &str) -> Vec<RegValue> {
+    let prog_key = format!(r"{CLASSES}\{PROG_ID}");
+    let command = format!("\"{exe}\" \"%1\"");
+    let icon = format!("\"{exe}\",0");
+    let app_key = format!(r"{CLASSES}\Applications\{}", exe_file_name(exe));
+    let mut values = vec![
+        // ProgID 本体（表示名・アイコン・開くコマンド）
+        reg(prog_key.clone(), None, type_name),
+        reg(prog_key.clone(), Some("FriendlyTypeName"), type_name),
+        reg(format!(r"{prog_key}\DefaultIcon"), None, &icon),
+        reg(
+            format!(r"{prog_key}\shell\open"),
+            Some("FriendlyAppName"),
+            "SagamiCode",
+        ),
+        reg(format!(r"{prog_key}\shell\open\command"), None, &command),
+        // Applications 登録（「プログラムから開く」一覧の表示用）
+        reg(app_key.clone(), Some("FriendlyAppName"), "SagamiCode"),
+        reg(format!(r"{app_key}\DefaultIcon"), None, &icon),
+        reg(format!(r"{app_key}\shell\open\command"), None, &command),
+        // 「既定のアプリ」設定画面に並べるための Capabilities 登録
+        reg(
+            CAPABILITIES_KEY.to_string(),
+            Some("ApplicationName"),
+            "SagamiCode",
+        ),
+        reg(
+            CAPABILITIES_KEY.to_string(),
+            Some("ApplicationDescription"),
+            app_description,
+        ),
+        reg(
+            r"Software\RegisteredApplications".to_string(),
+            Some("SagamiCode"),
+            CAPABILITIES_KEY,
+        ),
+    ];
+    for ext in EXTENSIONS {
+        // 「プログラムから開く」候補へ追加（既定値は変えない）
+        values.push(reg(
+            format!(r"{CLASSES}\{ext}\OpenWithProgids"),
+            Some(PROG_ID),
+            "",
+        ));
+        values.push(reg(format!(r"{app_key}\SupportedTypes"), Some(ext), ""));
+        values.push(reg(
+            format!(r"{CAPABILITIES_KEY}\FileAssociations"),
+            Some(ext),
+            PROG_ID,
+        ));
+    }
+    values
+}
+
+/// 解除時に `OpenWithProgids` から消す自分の値の置き場所一覧。
+fn open_with_progids_keys() -> Vec<String> {
+    EXTENSIONS
+        .iter()
+        .map(|ext| format!(r"{CLASSES}\{ext}\OpenWithProgids"))
+        .collect()
+}
+
+/// ファイル関連付けを登録／解除する。`type_name` はエクスプローラーで
+/// 表示されるファイルの種類名、`app_description` は「既定のアプリ」
+/// 画面での説明（どちらも現在の UI 言語で渡す）。
+pub fn set_enabled(enabled: bool, type_name: &str, app_description: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::set(enabled, type_name, app_description)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, type_name, app_description);
+        Err("file associations are only supported on Windows".to_string())
+    }
+}
+
+/// Windows の「既定のアプリ」設定画面を開く（SagamiCode の項目へ直接）。
+pub fn open_default_apps_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::open_default_apps_settings()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("default apps settings are only available on Windows".to_string())
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{CAPABILITIES_KEY, CLASSES, PROG_ID, exe_file_name, open_with_progids_keys};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_value(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+        // SAFETY: ポインタはすべて呼び出し中だけ生きるローカルバッファを指す。
+        unsafe {
+            let mut key: HKEY = std::ptr::null_mut();
+            let subkey_w = wide(subkey);
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                return Err(format!("レジストリ作成に失敗しました ({status})"));
+            }
+            let data = wide(value);
+            let name_w = name.map(wide);
+            let status = RegSetValueExW(
+                key,
+                name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                0,
+                REG_SZ,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            );
+            RegCloseKey(key);
+            if status != 0 {
+                return Err(format!("レジストリ書き込みに失敗しました ({status})"));
+            }
+            Ok(())
+        }
+    }
+
+    fn read_value(subkey: &str, name: Option<&str>) -> Option<String> {
+        // SAFETY: ポインタはすべて呼び出し中だけ生きるローカルバッファを指す。
+        unsafe {
+            let mut key: HKEY = std::ptr::null_mut();
+            let subkey_w = wide(subkey);
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            ) != 0
+            {
+                return None;
+            }
+            let name_w = name.map(wide);
+            let name_ptr = name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+            let mut size: u32 = 0;
+            RegQueryValueExW(
+                key,
+                name_ptr,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+            let status = RegQueryValueExW(
+                key,
+                name_ptr,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr() as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(key);
+            if status != 0 {
+                return None;
+            }
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            Some(String::from_utf16_lossy(&buffer[..len]))
+        }
+    }
+
+    /// 値ひとつだけを消す。キー自体は消さない
+    /// （OpenWithProgids には他アプリの登録も入っているため）。
+    fn delete_value(subkey: &str, name: Option<&str>) {
+        // SAFETY: ポインタはすべて呼び出し中だけ生きるローカルバッファを指す。
+        unsafe {
+            let mut key: HKEY = std::ptr::null_mut();
+            let subkey_w = wide(subkey);
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            ) == 0
+            {
+                let name_w = name.map(wide);
+                RegDeleteValueW(
+                    key,
+                    name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                );
+                RegCloseKey(key);
+            }
+        }
+    }
+
+    fn delete_tree(subkey: &str) {
+        // SAFETY: subkey_w は呼び出し中だけ生きるローカルバッファ。
+        unsafe {
+            let subkey_w = wide(subkey);
+            RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+        }
+    }
+
+    /// エクスプローラーへ関連付けの変更を通知する（アイコン等の即時反映用）。
+    fn notify_assoc_changed() {
+        // SAFETY: SHCNE_ASSOCCHANGED は item ポインタを使わない。
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+
+    pub fn set(enabled: bool, type_name: &str, app_description: &str) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        if enabled {
+            for value in super::registration_values(&exe, type_name, app_description) {
+                set_value(&value.subkey, value.name.as_deref(), &value.value)?;
+            }
+            notify_assoc_changed();
+            return Ok(());
+        }
+        // 解除: 自分が登録したものだけを外す。
+        for key in open_with_progids_keys() {
+            delete_value(&key, Some(PROG_ID));
+        }
+        delete_tree(&format!(r"{CLASSES}\{PROG_ID}"));
+        // Applications キーは自分のものと確認できたときだけ消す
+        // （同名 exe の他アプリの登録を消さないため）。
+        let app_key = format!(r"{CLASSES}\Applications\{}", exe_file_name(&exe));
+        let friendly = read_value(&app_key, Some("FriendlyAppName"));
+        let command = read_value(&format!(r"{app_key}\shell\open\command"), None);
+        let is_ours = friendly.as_deref() == Some("SagamiCode")
+            || command
+                .as_deref()
+                .is_some_and(|c| c.to_lowercase().contains(&exe.to_lowercase()));
+        if is_ours {
+            delete_tree(&app_key);
+        }
+        // RegisteredApplications は自分の Capabilities を指しているときだけ消す。
+        if read_value(r"Software\RegisteredApplications", Some("SagamiCode")).as_deref()
+            == Some(CAPABILITIES_KEY)
+        {
+            delete_value(r"Software\RegisteredApplications", Some("SagamiCode"));
+        }
+        delete_tree(CAPABILITIES_KEY);
+        notify_assoc_changed();
+        Ok(())
+    }
+
+    pub fn open_default_apps_settings() -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        // Windows 11 では registeredAppUser で SagamiCode の項目へ直接開ける。
+        // 対応していない環境では既定のアプリ画面のトップが開く。
+        let uri = wide("ms-settings:defaultapps?registeredAppUser=SagamiCode");
+        // SAFETY: uri は呼び出し中だけ生きるローカルバッファ。
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                uri.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("設定画面を開けませんでした ({})", result as isize))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_are_unique_and_dotted() {
+        let mut seen = std::collections::HashSet::new();
+        for ext in EXTENSIONS {
+            assert!(ext.starts_with('.'), "{ext}");
+            assert!(seen.insert(ext), "duplicate: {ext}");
+        }
+        for required in [".txt", ".md", ".rs", ".toml", ".json", ".py", ".html"] {
+            assert!(EXTENSIONS.contains(&required), "{required}");
+        }
+    }
+
+    #[test]
+    fn registration_never_sets_extension_default() {
+        let values = registration_values(r"C:\dev\sagami-code.exe", "Text", "desc");
+        for ext in EXTENSIONS {
+            // 拡張子キーの既定値（既定アプリ）には触れない
+            assert!(
+                !values
+                    .iter()
+                    .any(|v| v.subkey == format!(r"Software\Classes\{ext}") && v.name.is_none()),
+                "{ext}"
+            );
+            // 「プログラムから開く」候補には入る
+            assert!(values.iter().any(|v| {
+                v.subkey == format!(r"Software\Classes\{ext}\OpenWithProgids")
+                    && v.name.as_deref() == Some(PROG_ID)
+            }));
+        }
+    }
+
+    #[test]
+    fn registration_has_command_icon_and_capabilities() {
+        let values = registration_values(
+            r"C:\Program Files\SagamiCode\sagami-code.exe",
+            "Text",
+            "desc",
+        );
+        let command = values
+            .iter()
+            .find(|v| v.subkey == r"Software\Classes\SagamiCode.Text\shell\open\command")
+            .expect("open command");
+        assert_eq!(
+            command.value,
+            r#""C:\Program Files\SagamiCode\sagami-code.exe" "%1""#
+        );
+        let icon = values
+            .iter()
+            .find(|v| v.subkey == r"Software\Classes\SagamiCode.Text\DefaultIcon")
+            .expect("default icon");
+        assert_eq!(
+            icon.value,
+            r#""C:\Program Files\SagamiCode\sagami-code.exe",0"#
+        );
+        assert!(values.iter().any(|v| {
+            v.subkey == r"Software\RegisteredApplications"
+                && v.name.as_deref() == Some("SagamiCode")
+                && v.value == CAPABILITIES_KEY
+        }));
+        assert!(values.iter().any(|v| {
+            v.subkey == format!(r"{CAPABILITIES_KEY}\FileAssociations")
+                && v.name.as_deref() == Some(".rs")
+                && v.value == PROG_ID
+        }));
+        assert!(values.iter().any(|v| {
+            v.subkey == r"Software\Classes\Applications\sagami-code.exe\SupportedTypes"
+                && v.name.as_deref() == Some(".md")
+        }));
+    }
+
+    #[test]
+    fn exe_file_name_extraction() {
+        assert_eq!(exe_file_name(r"C:\dev\sagami-code.exe"), "sagami-code.exe");
+        assert_eq!(exe_file_name("sagami-code.exe"), "sagami-code.exe");
+        assert_eq!(exe_file_name(""), "sagami-code.exe");
+    }
+}
