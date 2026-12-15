@@ -1,0 +1,6 @@
+[package]
+name = "sagamicode-syntax"
+description = "汎用シンタックスハイライト用トークナイザ（外部クレート依存なし）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

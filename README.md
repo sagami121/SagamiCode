@@ -1,6 +1,6 @@
-# SagamiNote（仮名）
+# SagamiCode
 
-git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメモ帳風（タブバーとタイトルバーが一体、ファイル／編集／表示のメニューバー）で、git操作はVSCode風のソース管理パネル（左サイドバー）から行う。ダーク／ライト両対応。UIは日本語／英語／中国語（簡体字）／韓国語の4言語対応で、既定はシステム言語に自動で従う（設定画面・コマンドパレットで即時切替可）。
+git連動のメモ帳／軽量コードエディタ。Rust + GPUI製、自前UI。見た目はWindows 11のメモ帳風（タブバーとタイトルバーが一体、ファイル／編集／表示のメニューバー）で、git操作はVSCode風のソース管理パネル（左サイドバー）から行う。ダーク／ライト両対応。UIは日本語／英語／中国語（簡体字）／韓国語の4言語対応で、既定はシステム言語に自動で従う（設定画面・コマンドパレットで即時切替可）。
 
 ## 画面構成
 
@@ -23,14 +23,15 @@ git連動のメモ帳。Rust + GPUI製、自前UI。見た目はWindows 11のメ
 - 最近開いたファイル履歴（最大10件、ファイルメニューから）
 - **Markdownプレビュー**：.mdファイルで編集／分割（左右）／プレビューの3モード（Ctrl+Shift+Vで順に切替、表示メニュー、メニューバー右端のアイコン）。見出し・太字／斜体／打ち消し・インラインコード・リンク（クリックでブラウザ／相対.mdを開く）・画像（ローカル相対パス表示）・リスト・チェックリスト・引用・コードブロック・表・水平線に対応。編集中の内容をリアルタイム反映
 - **ファイルエクスプローラー**（Ctrl+Shift+E）：現在のファイルのリポジトリルート（なければファイルのフォルダ）を起点にツリー表示。展開時に読み込む遅延方式で大きなフォルダでも固まらない。クリックで開く、現在のファイルをハイライト、.gitは除外、バイナリは薄表示。右クリックで新規ファイル／フォルダ、名前変更、削除（確認付き）、エクスプローラーで表示、ルート変更。ヘッダーの「すべて折りたたむ」で展開と選択を初期状態に戻せる。表示状態とルートは次回起動時に復元
-- **シンタックスハイライト**（設定でON/OFF）：Rust / TOML / JSON / Markdown / Python / JavaScript・TypeScript / C・C++ / HTML / CSS / YAML / シェル / Lua を拡張子で判定し、キーワード・文字列・コメント・数値・型名／関数名・キー等を色分け（ダーク／ライト対応）。トークナイザは汎用クレート `sagaminote-syntax`
+- **シンタックスハイライト**（設定でON/OFF）：Rust / TOML / JSON / Markdown / Python / JavaScript・TypeScript / C・C++ / HTML / CSS / YAML / シェル / Lua を拡張子で判定し、キーワード・文字列・コメント・数値・型名／関数名・キー等を色分け（ダーク／ライト対応）。トークナイザは汎用クレート `sagamicode-syntax`
 - **外部変更の検知**：開いているファイルが他アプリや `git pull` で変更されたら、未編集タブは自動で再読込（カーソル・スクロール維持）、未保存変更のあるタブは「再読込／自分の変更を保持」を選ぶダイアログを表示。削除された場合も通知する（保存で再作成）
 - **コマンドパレット**（Ctrl+Shift+P）：全機能をあいまい検索して実行（最近使ったコマンドを上位表示）。**ファイル検索**（Ctrl+P）：エクスプローラーのルート配下を再帰走査（.gitignore対象は除外）してファイル名であいまい検索、Enterで開く
 - **アニメーション**（設定でON/OFF、既定ON）：パネルの開閉スライド、メニュー・ダイアログ・コマンドパレットのフェード、セグメント選択インジケーターとトグルつまみの移動、ボタンのホバーフェードなど、Windows 11 / Fluent風の滑らかな動き
+- **ターミナルパネル**（Ctrl+`／表示メニュー／メニューバー右端のアイコン／コマンドパレット）：下部パネルにシェルを複数タブで開ける（＋で追加、タブの×で閉じる）。Windowsでは自動でpwshがあればpwsh、なければWindows PowerShell（設定でpwsh／Windows PowerShell／cmdを選択可）、Unixでは$SHELL。作業ディレクトリはエクスプローラーのルート、なければ現在ファイルのフォルダ、なければホーム。16/256/truecolor・太字・下線・反転等の属性、代替画面（vim等）、スクロールバック（ホイール／スクロールバー、入力で最下部へ）、マウスドラッグ選択＋Ctrl+Shift+Cコピー、Ctrl+Shift+V／右クリック貼り付け（bracketed paste対応）、IME入力、パネル上辺ドラッグで高さ変更（設定に保存、ダブルクリックで既定）。プロセス終了時は終了コード表示＋Enter／ボタンで再起動。大量出力でも1フレームの処理量に上限を設けてUIを塞がない。PTY（Windows: ConPTY、Unix: openpty）とANSI/VTエミュレーションは汎用クレート `sagamicode-terminal`
 - **ミニマップ**（設定でON/OFF、既定ON）：エディタ右端にファイル全体の縮小表示（シンタックスハイライト色の実文字（極小フォント）、表示範囲の枠、git変更と検索ヒットのマーカー付き）。クリック／ドラッグでスクロール。10万行でも間引き表示で軽量。diffタブ・Markdownプレビューでは非表示
 - **行操作**：行複製（Ctrl+Shift+D）、行移動（Alt+↑/↓）、コメント切り替え（Ctrl+/、拡張子で記号判定）、行削除（Ctrl+Shift+K）、下／上に行を挿入（Ctrl+Enter / Ctrl+Shift+Enter）。すべてUndo 1回で戻る
 - 設定：言語（システムに従う／日本語／English／简体中文／한국어、即時切替）、フォントサイズ、行番号、折り返し、ダーク/ライト、アニメーション、前回のタブを復元、自動保存、git自動コミット、ソース管理パネルの表示状態（次回起動時に復元）
-- **多言語対応**：メニュー・設定・パネル・ダイアログ・ツールチップ・ステータスメッセージ・コマンドパレット等を4言語化。コマンドパレットは表示言語以外の言語名でも検索できる（英語表示でも「保存」で引ける）。無題タブ名・行/列・文字数・コミット日時も言語に合わせて表示。翻訳の仕組みは汎用クレート `sagaminote-i18n`（システム言語検出：Windowsは `GetUserDefaultLocaleName`、非Windowsは `LC_ALL` / `LC_MESSAGES` / `LANG`。繁体字ロケールは簡体字に寄せる）で、SagamiNote固有の文字列テーブルはUI側（`translations.rs`）に置く。エディタフォントのフォールバックに Microsoft YaHei / Malgun Gothic 等を追加し、中国語・韓国語も表示できる
+- **多言語対応**：メニュー・設定・パネル・ダイアログ・ツールチップ・ステータスメッセージ・コマンドパレット等を4言語化。コマンドパレットは表示言語以外の言語名でも検索できる（英語表示でも「保存」で引ける）。無題タブ名・行/列・文字数・コミット日時も言語に合わせて表示。翻訳の仕組みは汎用クレート `sagamicode-i18n`（システム言語検出：Windowsは `GetUserDefaultLocaleName`、非Windowsは `LC_ALL` / `LC_MESSAGES` / `LANG`。繁体字ロケールは簡体字に寄せる）で、SagamiCode固有の文字列テーブルはUI側（`translations.rs`）に置く。エディタフォントのフォールバックに Microsoft YaHei / Malgun Gothic 等を追加し、中国語・韓国語も表示できる
 
 ## git連動（ソース管理パネル）
 
@@ -66,6 +67,8 @@ gitコマンドを呼び出す方式（libgit2は使わない）。開いたフ�
 | Ctrl+P | ファイル検索 |
 | Ctrl+Shift+E | エクスプローラーパネル開閉 |
 | Ctrl+Shift+G | ソース管理パネル開閉 |
+| Ctrl+` | ターミナルパネル開閉 |
+| Ctrl+Shift+C / Ctrl+Shift+V | ターミナルでコピー / 貼り付け（右クリックでも貼り付け） |
 | Ctrl+Shift+V | Markdown表示モード切替（編集→分割→プレビュー） |
 | Ctrl+Shift+D | 行を複製 |
 | Alt+↑ / Alt+↓ | 行を上／下へ移動 |
@@ -76,26 +79,27 @@ gitコマンドを呼び出す方式（libgit2は使わない）。開いたフ�
 | Alt+F / E / V | ファイル / 編集 / 表示メニュー |
 | 矢印 / Home / End / PageUp / PageDown | カーソル移動（Shiftで選択） |
 
-設定ファイルは `%APPDATA%/SagamiNote/config.toml`（Windows以外は `~/.config/SagamiNote/config.toml`、TOML形式。旧 `config.txt` は自動で移行される）。セッション（`session.toml`）とクラッシュ復旧用ファイル（`recovery.toml`）も同じフォルダに置かれる（いずれもTOML形式。旧 `session.txt` / `recovery.txt` は自動で移行される）。
+設定ファイルは `%APPDATA%/SagamiCode/config.toml`（Windows以外は `~/.config/SagamiCode/config.toml`、TOML形式。旧 `config.txt` は自動で移行される）。セッション（`session.toml`）とクラッシュ復旧用ファイル（`recovery.toml`）も同じフォルダに置かれる（いずれもTOML形式。旧 `session.txt` / `recovery.txt` は自動で移行される）。SagamiNoteから改名したため、新フォルダにこれらのファイルが無く旧 `SagamiNote` フォルダにあれば、初回起動時に自動で引き継いで新フォルダへコピーする（旧フォルダは残る。復旧ファイルだけは復旧・破棄時に新旧両方を消す）。
 
 ## 開発
 
 ```sh
-cargo run -p sagaminote-ui   # バイナリ名は sagami-note
-cargo test -p sagaminote-core -p sagaminote-md -p sagaminote-git -p sagaminote-syntax -p sagaminote-i18n
+cargo run -p sagamicode-ui   # バイナリ名は sagami-code
+cargo test --workspace
 ```
 
 Cargoワークスペース構成：
 
-- `crates/sagaminote-core` — 編集エンジン、文字コード判定、表示幅計算
-- `crates/sagaminote-md` — Markdownパーサ（プレビュー用AST）
-- `crates/sagaminote-git` — git連携（gitコマンド呼び出し）
-- `crates/sagaminote-config` — 設定・履歴の永続化
-- `crates/sagaminote-syntax` — シンタックスハイライトのトークナイザ（汎用、他プロジェクトでも利用可）
-- `crates/sagaminote-i18n` — 多言語対応の汎用機構（言語検出・翻訳テーブル引き・パラメータ埋め込み、他プロジェクトでも利用可）
-- `crates/sagaminote-ui` — GPUIアプリ本体（バイナリ `sagami-note`、アイコンアセット含む）
+- `crates/sagamicode-core` — 編集エンジン、文字コード判定、表示幅計算
+- `crates/sagamicode-md` — Markdownパーサ（プレビュー用AST）
+- `crates/sagamicode-git` — git連携（gitコマンド呼び出し）
+- `crates/sagamicode-config` — 設定・履歴の永続化
+- `crates/sagamicode-syntax` — シンタックスハイライトのトークナイザ（汎用、他プロジェクトでも利用可）
+- `crates/sagamicode-i18n` — 多言語対応の汎用機構（言語検出・翻訳テーブル引き・パラメータ埋め込み、他プロジェクトでも利用可）
+- `crates/sagamicode-terminal` — ターミナルのPTYセッション＋ANSI/VTエミュレーション（GPUI非依存、他プロジェクトでも利用可）
+- `crates/sagamicode-ui` — GPUIアプリ本体（バイナリ `sagami-code`、アイコンアセット含む）
 
-gpui依存はuiクレートだけに閉じてあり、core/md/git/config/syntax/i18nはgpuiなしで単体テストが回る。
+gpui依存はuiクレートだけに閉じてあり、core/md/git/config/syntax/i18n/terminalはgpuiなしで単体テストが回る。
 
 ## ライセンス
 

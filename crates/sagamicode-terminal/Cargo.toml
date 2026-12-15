@@ -1,0 +1,23 @@
+[package]
+name = "sagamicode-terminal"
+description = "SagamiCodeのターミナル（PTY＋ANSI/VTエミュレーション、GPUI非依存）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# ConPTY: CreatePseudoConsole等は Win32_System_Console、
+# CreatePipeは Win32_System_Pipes + Win32_Security（SECURITY_ATTRIBUTESでゲート）、
+# CreateProcessW/属性リスト/Wait系は Win32_System_Threading、
+# ジョブオブジェクトは Win32_System_JobObjects。
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

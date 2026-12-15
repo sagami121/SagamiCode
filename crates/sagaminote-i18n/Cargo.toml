@@ -1,9 +1,0 @@
-[package]
-name = "sagaminote-i18n"
-description = "汎用多言語対応（言語検出・翻訳テーブル・パラメータ埋め込み）"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Globalization"] }
