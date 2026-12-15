@@ -1304,11 +1304,31 @@ impl NoteApp {
         cx.notify();
     }
 
+    /// タブをアクティブ化する（クリック確定時）。
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.active = index;
+        self.target = FocusTarget::Editor;
+        self.close_history();
+        self.open_menu = None;
+        self.scm_stale = true;
+        if self.show_scm {
+            self.refresh_scm(cx);
+        }
+    }
+
     /// タブドラッグの確定。並び替え済みなので、セッションへ順序を保存する。
+    /// ドラッグに至らなかった場合は通常のクリックとして、そのタブを開く。
+    /// ドラッグ確定時はアクティブタブを切り替えない（掴んだタブも
+    /// 通過・ドロップ先のタブも開かない）。
     fn on_tab_drag_end(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.tab_drag.take() {
             if drag.active {
                 self.write_session(cx, false);
+            } else if let Some(index) = self.tabs.iter().position(|tab| tab.id == drag.id) {
+                self.activate_tab(index, cx);
             }
             cx.notify();
         }
@@ -5562,6 +5582,9 @@ impl NoteApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
+                        if this.tab_drag.as_ref().is_some_and(|drag| drag.active) {
+                            return;
+                        }
                         this.new_tab();
                         cx.notify();
                     }),
@@ -5678,14 +5701,14 @@ impl NoteApp {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.active = index;
-                    this.target = FocusTarget::Editor;
-                    this.close_history();
-                    this.open_menu = None;
-                    this.scm_stale = true;
-                    if this.show_scm {
-                        this.refresh_scm(cx);
+                    // ドラッグ確定中に他のタブへマウスダウンが届いても
+                    // そのタブを開かない（通過・ドロップ先の誤クリック防止）
+                    if this.tab_drag.as_ref().is_some_and(|drag| drag.active) {
+                        return;
                     }
+                    // アクティブ化はここではしない。ドラッグに至らなければ
+                    // マウスアップ時にクリックとして開き、ドラッグ確定時は
+                    // 開かずに並び替えだけ行う
                     // ドラッグ並び替えの候補として記録する（しきい値を
                     // 超えるまではただのクリックとして扱う）
                     let x = f32::from(event.position.x);
@@ -5738,6 +5761,9 @@ impl NoteApp {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            if this.tab_drag.as_ref().is_some_and(|drag| drag.active) {
+                                return;
+                            }
                             this.request_close_tab(index);
                             cx.notify();
                         }),
