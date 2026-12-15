@@ -1196,6 +1196,14 @@ impl NoteApp {
         }
     }
 
+    /// ソース管理の変更件数（セグメントのバッジ・幅計算用）。
+    fn change_count(&self) -> usize {
+        self.scm
+            .as_ref()
+            .map(|scm| scm.status.changes.len())
+            .unwrap_or(0)
+    }
+
     /// 左パネルの現在の選択（セグメント表示用。閉じる途中は「なし」）。
     fn left_segment(&self) -> Option<usize> {
         if self.left_panel_closing {
@@ -1362,29 +1370,34 @@ impl NoteApp {
             self.history_closing = None;
         }
         // セグメント選択インジケーターの移動検知
+        let seg_widths = segment_widths(self.change_count());
         let segment = self.left_segment();
         if segment != self.prev_segment {
             if enabled {
                 let (from_x, from_opacity, from_width) = match &self.segment_anim {
                     Some((x, opacity, width)) => (x.value(), opacity.value(), width.value()),
                     None => (
-                        self.prev_segment.map(segment_offset).unwrap_or(0.0),
+                        self.prev_segment
+                            .map(|i| segment_offset(&seg_widths, i))
+                            .unwrap_or(0.0),
                         if self.prev_segment.is_some() {
                             1.0
                         } else {
                             0.0
                         },
                         self.prev_segment
-                            .map(|index| SEGMENT_WIDTHS[index])
-                            .unwrap_or(SEGMENT_WIDTHS[0]),
+                            .map(|index| seg_widths[index])
+                            .unwrap_or(seg_widths[0]),
                     ),
                 };
                 let to_x = segment
-                    .map(segment_offset)
-                    .unwrap_or_else(|| self.prev_segment.map(segment_offset).unwrap_or(from_x));
-                let to_width = segment
-                    .map(|index| SEGMENT_WIDTHS[index])
-                    .unwrap_or(from_width);
+                    .map(|index| segment_offset(&seg_widths, index))
+                    .unwrap_or_else(|| {
+                        self.prev_segment
+                            .map(|index| segment_offset(&seg_widths, index))
+                            .unwrap_or(from_x)
+                    });
+                let to_width = segment.map(|index| seg_widths[index]).unwrap_or(from_width);
                 self.segment_anim = Some((
                     anim::Tween::new(from_x, to_x, anim::DUR).ease_in_out(),
                     anim::Tween::new(
@@ -4928,11 +4941,8 @@ impl NoteApp {
         }
         // パネル切替（ピル型セグメント）＋設定。
         // VSCode風の左端アクティビティバーは使わず、メニューバー右側に置く。
-        let change_count = self
-            .scm
-            .as_ref()
-            .map(|scm| scm.status.changes.len())
-            .unwrap_or(0);
+        let change_count = self.change_count();
+        let seg_widths = segment_widths(change_count);
         // 選択インジケーター（左パネル分）はスライド移動する。
         // 履歴は左パネルと同時表示できるため、背景フェードで示す。
         let (pill_x, pill_opacity, pill_width) = match &self.segment_anim {
@@ -4940,15 +4950,17 @@ impl NoteApp {
                 (x.value(), opacity.value().clamp(0.0, 1.0), width.value())
             }
             None => (
-                self.left_segment().map(segment_offset).unwrap_or(0.0),
+                self.left_segment()
+                    .map(|index| segment_offset(&seg_widths, index))
+                    .unwrap_or(0.0),
                 if self.left_segment().is_some() {
                     1.0
                 } else {
                     0.0
                 },
                 self.left_segment()
-                    .map(|index| SEGMENT_WIDTHS[index])
-                    .unwrap_or(SEGMENT_WIDTHS[0]),
+                    .map(|index| seg_widths[index])
+                    .unwrap_or(seg_widths[0]),
             ),
         };
         let history_factor = match &self.history_segment_anim {
@@ -4990,7 +5002,7 @@ impl NoteApp {
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .w(px(SEGMENT_WIDTHS[index]))
+                .w(px(seg_widths[index]))
                 .h(px(24.0))
                 .px_2()
                 .rounded_full()
@@ -5023,7 +5035,7 @@ impl NoteApp {
                     },
                     14.0,
                 ))
-                .child(label)
+                .child(div().flex_shrink_0().child(label))
                 .when(badge > 0, |el| {
                     el.child(
                         div()
@@ -6573,14 +6585,29 @@ fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoEle
         .when(visible, |el| el.bg(rgb(palette.accent)))
 }
 
-/// セグメント（フォルダ／ソース管理／履歴）の固定幅。
-/// 選択インジケーターをスライドさせるため、幅を固定して位置を決める。
-const SEGMENT_WIDTHS: [f32; 3] = [88.0, 118.0, 72.0];
+/// セグメント（フォルダ／ソース管理／履歴）の幅を現在の言語のラベルから決める。
+/// 選択インジケーターをスライドさせるため描画前に幅を確定させる必要があるが、
+/// 日本語前提の固定幅だと中国語「历史记录」等がはみ出すため、表示幅から計算する。
+fn segment_widths(change_count: usize) -> [f32; 3] {
+    // text_xs（12px）でのラベル幅の概算。全角=12px、半角=6.6px。
+    let label_px = |label: &str| sagaminote_core::width::display_width(label) * 6.6;
+    // 左右パディング16 + アイコン14 + 間隔4 + 余裕4
+    let base = |label: &str| (38.0 + label_px(label)).ceil().max(64.0);
+    // ソース管理は件数バッジの場所を常に確保し、件数の増減で幅が動かないようにする
+    // （2桁まで。3桁以上はその分だけ広げる）。
+    let digits = change_count.to_string().len().max(2) as f32;
+    let badge = 4.0 + (digits * 7.0 + 8.0).max(16.0);
+    [
+        base(t("panel.folder")),
+        base(t("common.source_control")) + badge,
+        base(t("panel.history")),
+    ]
+}
 
 /// セグメント選択インジケーターの左位置（コンテナ内、px）。
-fn segment_offset(index: usize) -> f32 {
+fn segment_offset(widths: &[f32; 3], index: usize) -> f32 {
     // 左パディング2px + 前のセグメント幅 + 間隔2pxずつ
-    2.0 + SEGMENT_WIDTHS[..index].iter().sum::<f32>() + 2.0 * index as f32
+    2.0 + widths[..index].iter().sum::<f32>() + 2.0 * index as f32
 }
 
 impl Render for NoteApp {
