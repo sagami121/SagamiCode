@@ -1,7 +1,9 @@
-//! 設定の保存（key=value 形式、設定ディレクトリ配下）。
+//! 設定の保存（TOML形式、設定ディレクトリ配下）。
 //!
-//! Windows では `%APPDATA%/SagamiNote/config.txt`、
-//! 非 Windows では `~/.config/SagamiNote/config.txt` に保存する。
+//! Windows では `%APPDATA%/SagamiNote/config.toml`、
+//! 非 Windows では `~/.config/SagamiNote/config.toml` に保存する。
+//! 旧形式の `config.txt`（key=value）が残っていて `config.toml` が無い場合は、
+//! 読み込んで TOML へ移行する（旧ファイルは残すが、以降は TOML が優先）。
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,7 +18,8 @@ pub const PANEL_WIDTH_MIN: f32 = 160.0;
 /// 左パネル幅の最大値（px）。
 pub const PANEL_WIDTH_MAX: f32 = 600.0;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Config {
     /// ダークテーマか
     pub dark: bool,
@@ -97,13 +100,62 @@ pub fn config_dir() -> PathBuf {
     base.join("SagamiNote")
 }
 
-fn config_path() -> PathBuf {
-    config_dir().join("config.txt")
+fn config_path_in(dir: &std::path::Path) -> PathBuf {
+    dir.join("config.toml")
+}
+
+fn legacy_config_path_in(dir: &std::path::Path) -> PathBuf {
+    dir.join("config.txt")
+}
+
+/// 読み込んだ値を安全な範囲に整える（手編集されたTOMLでも壊れないように）。
+fn normalize(mut config: Config) -> Config {
+    if !config.font_size.is_finite() || config.font_size <= 0.0 {
+        config.font_size = Config::default().font_size;
+    }
+    if !config.panel_width.is_finite() {
+        config.panel_width = PANEL_WIDTH_DEFAULT;
+    }
+    config.panel_width = config.panel_width.clamp(PANEL_WIDTH_MIN, PANEL_WIDTH_MAX);
+    if !matches!(
+        config.language.as_str(),
+        "system" | "ja" | "en" | "zh-CN" | "ko"
+    ) {
+        config.language = "system".to_string();
+    }
+    if config.save_encoding.is_empty() {
+        config.save_encoding = "utf-8".to_string();
+    }
+    config.recent_commands.retain(|c| !c.is_empty());
+    config.recent_commands.truncate(RECENT_MAX);
+    config.recent.retain(|r| !r.is_empty());
+    config.recent.truncate(RECENT_MAX);
+    config
 }
 
 pub fn load() -> Config {
+    load_from(&config_dir())
+}
+
+fn load_from(dir: &std::path::Path) -> Config {
+    // TOMLがあればそれを優先する。壊れていたら .bak に退避して既定値で起動する。
+    if let Ok(text) = std::fs::read_to_string(config_path_in(dir)) {
+        return match toml::from_str::<Config>(&text) {
+            Ok(config) => normalize(config),
+            Err(_) => {
+                let _ = std::fs::rename(
+                    config_path_in(dir),
+                    config_path_in(dir).with_extension("toml.bak"),
+                );
+                Config::default()
+            }
+        };
+    }
+    // 旧txt形式からの移行: 読み込んでTOMLに書き出す（旧ファイルは残す）。
     let mut config = Config::default();
-    if let Ok(text) = std::fs::read_to_string(config_path()) {
+    let mut migrated = false;
+    if let Ok(text) = std::fs::read_to_string(legacy_config_path_in(dir)) {
+        migrated = true;
         for line in text.lines() {
             if let Some((key, value)) = line.split_once('=') {
                 let value = value.trim();
@@ -160,40 +212,24 @@ pub fn load() -> Config {
             }
         }
     }
+    let config = normalize(config);
+    if migrated {
+        let _ = save_to(dir, &config);
+    }
     config
 }
 
 pub fn save(config: &Config) -> std::io::Result<()> {
-    let path = config_path();
+    save_to(&config_dir(), config)
+}
+
+fn save_to(dir: &std::path::Path, config: &Config) -> std::io::Result<()> {
+    let path = config_path_in(dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut text = format!(
-        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\nsyntax_highlight={}\nanimations={}\nshow_minimap={}\nlanguage={}\n",
-        config.dark,
-        config.font_size,
-        config.show_line_numbers,
-        config.word_wrap,
-        config.autosave,
-        config.autosave_secs,
-        config.git_auto_commit,
-        config.save_encoding,
-        config.show_source_control,
-        config.show_explorer,
-        config.explorer_root,
-        config.panel_width,
-        config.restore_session,
-        config.syntax_highlight,
-        config.animations,
-        config.show_minimap,
-        config.language
-    );
-    for command in config.recent_commands.iter().take(RECENT_MAX) {
-        text.push_str(&format!("recent_command={command}\n"));
-    }
-    for recent in config.recent.iter().take(RECENT_MAX) {
-        text.push_str(&format!("recent={recent}\n"));
-    }
+    let text = toml::to_string_pretty(config)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     // 途中で失敗しても既存の設定が壊れないよう、一時ファイルへ書いてから置き換える。
     let temp = path.with_extension(format!("tmp.{}", std::process::id()));
     let result = (|| -> std::io::Result<()> {
@@ -222,5 +258,82 @@ impl Config {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());
         self.recent.truncate(RECENT_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_round_trip() {
+        let mut config = Config {
+            dark: false,
+            font_size: 16.0,
+            language: "en".to_string(),
+            explorer_root: r"D:\dev\sagaminote".to_string(),
+            ..Config::default()
+        };
+        config.push_recent(r"D:\dev\メモ.txt");
+        config.push_recent_command("toggle-minimap");
+        let text = toml::to_string_pretty(&config).unwrap();
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(normalize(loaded), config);
+    }
+
+    #[test]
+    fn partial_toml_uses_defaults() {
+        let loaded: Config = toml::from_str("dark = false\n").unwrap();
+        assert!(!loaded.dark);
+        assert_eq!(loaded.font_size, Config::default().font_size);
+    }
+
+    #[test]
+    fn legacy_txt_migrates_to_toml() {
+        let dir =
+            std::env::temp_dir().join(format!("sagaminote-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.txt"),
+            "dark=false\nfont_size=18\nlanguage=ko\nrecent=D:\\メモ.txt\n",
+        )
+        .unwrap();
+        let config = load_from(&dir);
+        assert!(!config.dark);
+        assert_eq!(config.font_size, 18.0);
+        assert_eq!(config.language, "ko");
+        assert_eq!(config.recent, vec![r"D:\メモ.txt".to_string()]);
+        // TOMLが書かれ、次回はTOML優先（旧txtを書き換えても戻らない）
+        assert!(dir.join("config.toml").exists());
+        std::fs::write(dir.join("config.txt"), "dark=true\n").unwrap();
+        assert!(!load_from(&dir).dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_toml_falls_back_and_backs_up() {
+        let dir =
+            std::env::temp_dir().join(format!("sagaminote-config-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "dark = [broken").unwrap();
+        let config = load_from(&dir);
+        assert_eq!(config, Config::default());
+        assert!(dir.join("config.toml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_clamps_and_fixes() {
+        let config = normalize(Config {
+            panel_width: 9999.0,
+            language: "xx".to_string(),
+            font_size: f32::NAN,
+            ..Config::default()
+        });
+        assert_eq!(config.panel_width, PANEL_WIDTH_MAX);
+        assert_eq!(config.language, "system");
+        assert_eq!(config.font_size, Config::default().font_size);
     }
 }

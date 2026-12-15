@@ -76,7 +76,7 @@ gitコマンドを呼び出す方式（libgit2は使わない）。開いたフ�
 | Alt+F / E / V | ファイル / 編集 / 表示メニュー |
 | 矢印 / Home / End / PageUp / PageDown | カーソル移動（Shiftで選択） |
 
-設定ファイルは `%APPDATA%/SagamiNote/config.txt`（Windows以外は `~/.config/SagamiNote/config.txt`）。セッション（`session.txt`）とクラッシュ復旧用ファイルも同じフォルダに置かれる。
+設定ファイルは `%APPDATA%/SagamiNote/config.toml`（Windows以外は `~/.config/SagamiNote/config.toml`、TOML形式。旧 `config.txt` は自動で移行される）。セッション（`session.txt`）とクラッシュ復旧用ファイルも同じフォルダに置かれる。
 
 ## 開発
 
