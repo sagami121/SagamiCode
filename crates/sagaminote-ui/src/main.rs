@@ -6719,12 +6719,23 @@ impl NoteApp {
                             }
                             // グリフが行の中心に来るよう縦位置を合わせる
                             let text_y = y - (font_size - row_spacing).max(0.0) / 2.0;
-                            let _ = shaped.paint(
-                                point(px(origin_x + MINIMAP_CODE_X), px(text_y)),
-                                px(font_size),
-                                window,
-                                cx,
-                            );
+                            // 行スロット内にクリップする。長文でフォントが
+                            // 行間隔より大きいとき、グリフが隣の空白行へ
+                            // はみ出して空白を埋めてしまうのを防ぐ。
+                            let mask = gpui::ContentMask {
+                                bounds: Bounds {
+                                    origin: point(px(origin_x), px(y)),
+                                    size: size(px(width), px(row_spacing)),
+                                },
+                            };
+                            window.with_content_mask(Some(mask), |window| {
+                                let _ = shaped.paint(
+                                    point(px(origin_x + MINIMAP_CODE_X), px(text_y)),
+                                    px(font_size),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }
                         // diffマーカー（左端の帯）。同じピクセル行は1つに間引く
                         let marker_height = (line_px * data.stride as f32).clamp(2.0, 4.0);

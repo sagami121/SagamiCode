@@ -98,16 +98,10 @@ pub fn build(
     let mut bucket_start = 0usize;
     while bucket_start < total_lines {
         let bucket_end = (bucket_start + stride).min(total_lines);
-        // 代表行は範囲内の最初の非空行（最大4行まで探す）。
-        // 空行ばかりの範囲は帯なしの行になる。
-        let mut representative = bucket_start;
-        for line in bucket_start..bucket_end.min(bucket_start + 4) {
-            representative = line;
-            if !buffer.line(line).trim().is_empty() {
-                break;
-            }
-        }
-        let text = buffer.line(representative);
+        // 代表行は範囲の先頭行そのもの。空行を避けて非空行を選ぶと、
+        // 長文で空白行の帯が消えて全体が詰まって見えるため、
+        // 空行は空行のまま描く（空白の分布を忠実に残す）。
+        let text = buffer.line(bucket_start);
         let (text, runs) = line_text(text, language, plain_color, color_of, &mut state, stride);
         rows.push(Row {
             line: bucket_start,
@@ -251,12 +245,13 @@ pub fn line_to_y(line: usize, total_lines: usize, height: f32) -> f32 {
     line as f32 * line_px(total_lines, height)
 }
 
-/// ミニマップ文字のフォントサイズ（px）。行間隔に比例させ、
-/// 2.4〜3.0pxに収める（VSCodeのミニマップ相当の極小表示）。
-/// 行が圧縮される大きなファイルでは行間隔より大きくなるが、
-/// 文字の形が残るテクスチャとして読める。
+/// ミニマップ文字のフォントサイズ（px）。行間隔に比例させる。
+/// 長文で行間隔が1px未満に圧縮されるときはフォントも一緒に
+/// 小さくする。下限を2.4px等に固定すると隣の行のグリフが
+/// 空白行を埋めてしまい、空白が機能しなくなるため。
+/// 小さいファイルでは最大3.0px（VSCodeのミニマップ相当）。
 pub fn font_px(row_spacing: f32) -> f32 {
-    (row_spacing * 1.8).clamp(2.4, 3.0)
+    (row_spacing * 1.8).clamp(1.0, 3.0)
 }
 
 /// 表示範囲の枠の高さ（px）。最小12pxを確保し、内容全体と
@@ -487,6 +482,54 @@ mod tests {
             .sum();
         assert!(width <= MAX_TEXT_UNITS, "width={width}");
         assert!(data.rows[0].text.starts_with("[{\"code\""));
+    }
+
+    #[test]
+    fn sampled_rows_keep_indent_and_blank_lines() {
+        // 長文（間引きあり）でも、インデントと空白行が保持されること。
+        // 空行を避けて代表行を選ぶと空白の帯が消える回帰の防止。
+        let mut lines = Vec::new();
+        for i in 0..20_000 {
+            match i % 4 {
+                0 => lines.push(String::new()),
+                1 => lines.push("    indented();".to_string()),
+                2 => lines.push("\t\tdeep();".to_string()),
+                _ => lines.push("top();".to_string()),
+            }
+        }
+        let buffer = Buffer::from_text(&lines.join("\n"));
+        let data = build(&buffer, Some(Language::Rust), 0xf0f0f0, &color_of);
+        assert!(data.stride > 1);
+        // 空行の行は空のまま（何も描かない）
+        assert!(
+            data.rows.iter().any(|row| row.text.is_empty()),
+            "blank rows must stay blank"
+        );
+        // インデント行は先頭空白を保持する（タブ展開含む）
+        assert!(
+            data.rows
+                .iter()
+                .any(|row| row.text.starts_with("    ") && row.text.trim() == "indented();")
+        );
+        assert!(
+            data.rows
+                .iter()
+                .any(|row| row.text.starts_with("        ") && row.text.trim() == "deep();")
+        );
+        // 行内の空白も保持される
+        let buffer = Buffer::from_text("let  x   =   1;\n");
+        let data = build(&buffer, Some(Language::Rust), 0xf0f0f0, &color_of);
+        assert_eq!(data.rows[0].text, "let  x   =   1;");
+    }
+
+    #[test]
+    fn font_px_shrinks_for_dense_rows() {
+        // 小さいファイル（行間隔4px）は上限3.0px
+        assert_eq!(font_px(4.0), 3.0);
+        // 長文で行間隔が圧縮されたらフォントも小さくなり、
+        // 隣の空白行を埋めない（旧仕様の下限2.4pxへの回帰防止）
+        assert!(font_px(0.66) < 1.3, "font={}", font_px(0.66));
+        assert!(font_px(0.2) >= 1.0);
     }
 
     #[test]
