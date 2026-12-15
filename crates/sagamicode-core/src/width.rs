@@ -1,0 +1,331 @@
+//! 表示幅（半角=1、全角≈1.82）の計算。
+//
+// クリック位置→列変換、IME候補ウィンドウ位置、横スクロール判定は
+// すべてこの「表示幅」単位で計算する。1単位は半角1文字の幅。
+// Consolasの送り幅は約0.55em、メイリオの全角は1.0emなので、全角は
+// 半角のちょうど2倍ではなく約1.82倍になる。実機でずれるようなら
+// 下の2つの係数だけ調整すればよい。外部クレートは足さず、東アジアの
+// Wide / Fullwidth の主な範囲だけを自前で判定する（Ambiguous は半角扱い）。
+
+/// 半角1文字の幅（font_sizeに対する比）。Consolasの送り幅は約0.55em。
+pub const HALF_CHAR_WIDTH_RATIO: f32 = 0.55;
+
+/// 全角1文字の幅（font_sizeに対する比）。メイリオの全角は1.0em。
+pub const FULL_CHAR_WIDTH_RATIO: f32 = 1.0;
+
+/// 全角1文字の表示幅（半角=1の単位で約1.82）。
+pub const FULL_CHAR_UNITS: f32 = FULL_CHAR_WIDTH_RATIO / HALF_CHAR_WIDTH_RATIO;
+
+/// 半角1文字分のピクセル幅（表示幅1単位）。
+pub fn char_width_px(font_size: f32) -> f32 {
+    (font_size * HALF_CHAR_WIDTH_RATIO).max(4.0)
+}
+
+/// タブストップ幅（表示幅単位）。
+pub const TAB_WIDTH: f32 = 4.0;
+
+/// 横スクロールで見えているとみなす表示幅（半角80文字分）。
+pub const VISIBLE_WIDTH: f32 = 80.0;
+
+/// 1文字の表示幅。`width_so_far` は行頭からその文字の直前までの表示幅で、
+/// タブは次のタブストップ（4の倍数）まで進む幅を返す。
+pub fn char_display_width(ch: char, width_so_far: f32) -> f32 {
+    if ch == '\t' {
+        return TAB_WIDTH - (width_so_far % TAB_WIDTH);
+    }
+    let cp = ch as u32;
+    // 制御文字・結合文字・異体字セレクタ・ZWJ等は幅を持たない
+    if cp < 0x20
+        || (0x7f..0xa0).contains(&cp)
+        || (0x0300..=0x036f).contains(&cp)
+        || (0x20d0..=0x20f0).contains(&cp)
+        || (0xfe00..=0xfe0f).contains(&cp)
+        || (0xe0100..=0xe01ef).contains(&cp)
+        || cp == 0x200d
+    {
+        return 0.0;
+    }
+    // 東アジア Wide / Fullwidth の主な範囲（半角カタカナ U+FF61.. は含まない）
+    let wide = matches!(cp,
+        0x1100..=0x115f     // ハングル字母
+        | 0x2e80..=0x303e   // CJK部首・漢字構成要素・CJK記号（、。等）
+        | 0x3041..=0x33ff   // ひらがな・カタカナ・漢字・囲み文字
+        | 0x3400..=0x4dbf   // CJK統合漢字拡張A
+        | 0x4e00..=0x9fff   // CJK統合漢字
+        | 0xa000..=0xa4cf   // イ文字
+        | 0xac00..=0xd7a3   // ハングル音節
+        | 0xf900..=0xfaff   // CJK互換漢字
+        | 0xfe10..=0xfe19   // 縦書き用形式
+        | 0xfe30..=0xfe6f   // CJK互換形式・小形式
+        | 0xff00..=0xff60   // 全角英数字・記号
+        | 0xffe0..=0xffe6   // 全角通貨記号等
+        | 0x16fe0..=0x16fe4
+        | 0x17000..=0x187f7 // 西夏文字
+        | 0x18800..=0x18cd5
+        | 0x1b000..=0x1b152 // 仮名拡張
+        | 0x1f200..=0x1f2ff // 囲み漢字
+        | 0x1f300..=0x1f64f // 絵文字
+        | 0x1f900..=0x1f9ff // 絵文字（補助）
+        | 0x20000..=0x2fffd // CJK統合漢字拡張B以降
+        | 0x30000..=0x3fffd
+    );
+    if wide { FULL_CHAR_UNITS } else { 1.0 }
+}
+
+/// 行頭から `col` 文字目（その文字を含まない）までの表示幅。
+/// `col` が行の文字数を超えたら行全体の幅を返す。
+pub fn display_width_up_to(text: &str, col: usize) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars().take(col) {
+        width += char_display_width(ch, width);
+    }
+    width
+}
+
+/// 行全体の表示幅。
+pub fn display_width(text: &str) -> f32 {
+    display_width_up_to(text, usize::MAX)
+}
+
+/// 表示幅 `target`（行頭からの単位、小数可）に対応する列を返す。
+/// 文字の前半を指していればその文字の前、後半（中央含む）なら後ろに丸める。
+pub fn col_for_display_width(text: &str, target: f32) -> usize {
+    if target <= 0.0 {
+        return 0;
+    }
+    let mut width = 0.0f32;
+    for (col, ch) in text.chars().enumerate() {
+        let w = char_display_width(ch, width);
+        if w == 0.0 {
+            // 結合文字等は単独では止まらず、直前の文字と一緒に扱う
+            continue;
+        }
+        if target < width + w / 2.0 {
+            return col;
+        }
+        width += w;
+    }
+    text.chars().count()
+}
+
+/// 実測した送り幅（半角 `half_px`・全角 `full_px`）での1文字の幅px。
+/// `width_so_far_px` は行頭からその文字の直前までの幅pxで、
+/// タブは半角4文字分のタブストップまで進む。
+/// フォントの実際の送り幅が想定比率（半角0.55em・全角1.0em）と
+/// ずれる環境でも、描画・クリック・カーソル位置を一致させるために使う。
+pub fn char_width_px_measured(ch: char, width_so_far_px: f32, half_px: f32, full_px: f32) -> f32 {
+    if ch == '\t' {
+        let tab_px = TAB_WIDTH * half_px;
+        if tab_px <= 0.0 {
+            return 0.0;
+        }
+        return tab_px - (width_so_far_px % tab_px);
+    }
+    let units = char_display_width(ch, 0.0);
+    if units == 0.0 {
+        0.0
+    } else if units == FULL_CHAR_UNITS {
+        full_px
+    } else {
+        half_px
+    }
+}
+
+/// 行頭から `col` 文字目（その文字を含まない）までの幅px（実測送り幅）。
+pub fn text_width_px_up_to(text: &str, col: usize, half_px: f32, full_px: f32) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars().take(col) {
+        width += char_width_px_measured(ch, width, half_px, full_px);
+    }
+    width
+}
+
+/// 行頭からの幅px `target_px` に対応する列を返す（実測送り幅）。
+/// 文字の前半を指していればその文字の前、後半（中央含む）なら後ろに丸める。
+pub fn col_for_text_width_px(text: &str, target_px: f32, half_px: f32, full_px: f32) -> usize {
+    if target_px <= 0.0 {
+        return 0;
+    }
+    let mut width = 0.0f32;
+    for (col, ch) in text.chars().enumerate() {
+        let w = char_width_px_measured(ch, width, half_px, full_px);
+        if w == 0.0 {
+            continue;
+        }
+        if target_px < width + w / 2.0 {
+            return col;
+        }
+        width += w;
+    }
+    text.chars().count()
+}
+
+/// カーソルが見えるよう横スクロール位置（文字単位の列）を調整する。
+/// `scroll_col` 自体は描画側の col_offset と同じ「列」のままにし、
+/// 見えているかどうかの判定だけを表示幅で行う。
+pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> usize {
+    if cursor_col < scroll_col {
+        return cursor_col;
+    }
+    // scroll_col..=cursor_col の各列における表示幅を1回走査で集める
+    // （長い行でも列ごとに先頭から数え直さない）。
+    // ただし長大行でカーソルが遠い場合に全列分を確保しないよう、
+    // 保持するのはカーソル直前の一定列数だけにする（表示幅80分は
+    // その範囲に十分収まる。幅0の文字が大量に続く場合だけ近似になる）。
+    const KEEP_COLS: usize = 4096;
+    let keep_from = scroll_col.max(cursor_col.saturating_sub(KEEP_COLS));
+    let mut width = 0.0f32;
+    let mut widths = Vec::with_capacity(cursor_col - keep_from + 1);
+    for (col, ch) in text.chars().enumerate() {
+        if (keep_from..=cursor_col).contains(&col) {
+            widths.push(width);
+        }
+        if col == cursor_col {
+            break;
+        }
+        width += char_display_width(ch, width);
+    }
+    if widths.len() < cursor_col - keep_from + 1 {
+        // 行がカーソル列より短い場合は行末の幅で締める
+        widths.push(width);
+    }
+    let cursor_width = widths[widths.len() - 1];
+    let mut advance = 0;
+    while advance + 1 < widths.len() && cursor_width > widths[advance] + VISIBLE_WIDTH {
+        advance += 1;
+    }
+    keep_from + advance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 表示幅の近似比較（全角は約1.82単位の小数になる）。
+    fn assert_width(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn display_width_half_and_full() {
+        let f = FULL_CHAR_UNITS; // 全角1文字 ≈ 1.82（メイリオ1.0em / Consolas0.55em）
+        // 英数字・記号は半角=1
+        assert_width(display_width("abc XYZ 123 !?"), 14.0);
+        // 日本語（ひらがな・カタカナ・漢字・句読点）は全角
+        assert_width(display_width("あいうえお"), 5.0 * f);
+        assert_width(display_width("カタカナ"), 4.0 * f);
+        assert_width(display_width("日本語、。"), 5.0 * f);
+        // 全角英数字は全角、半角カタカナは半角
+        assert_width(display_width("ＡＢ１２"), 4.0 * f);
+        assert_width(display_width("ｱｲｳ"), 3.0);
+        // 混在
+        assert_width(display_width("aあbいc"), 3.0 + 2.0 * f);
+        assert_width(display_width("Rustで作る"), 4.0 + 3.0 * f);
+        assert_width(display_width(""), 0.0);
+    }
+
+    #[test]
+    fn display_width_tab_and_combining() {
+        // タブは4幅のタブストップまで進む
+        assert_width(char_display_width('\t', 0.0), 4.0);
+        assert_width(char_display_width('\t', 1.0), 3.0);
+        assert_width(char_display_width('\t', 4.0), 4.0);
+        assert_width(display_width("\tab"), 6.0);
+        assert_width(display_width("a\tb"), 5.0);
+        // 全角の後でもタブストップ（4の倍数）に揃う
+        assert_width(display_width("あ\tb"), 5.0);
+        // 結合文字は幅0
+        assert_width(display_width("e\u{301}"), 1.0);
+    }
+
+    #[test]
+    fn display_width_up_to_col() {
+        let f = FULL_CHAR_UNITS;
+        assert_width(display_width_up_to("aあbい", 0), 0.0);
+        assert_width(display_width_up_to("aあbい", 1), 1.0);
+        assert_width(display_width_up_to("aあbい", 2), 1.0 + f);
+        assert_width(display_width_up_to("aあbい", 4), 2.0 + 2.0 * f);
+        // 行の文字数を超えたら行全体の幅
+        assert_width(display_width_up_to("aあ", 99), 1.0 + f);
+    }
+
+    #[test]
+    fn col_for_display_width_rounds_at_char_midpoint() {
+        // 全角のみ: 各文字は幅約1.82、中央は約0.91 / 2.73 / 4.55
+        assert_eq!(col_for_display_width("あいう", 0.0), 0);
+        assert_eq!(col_for_display_width("あいう", 0.9), 0);
+        assert_eq!(col_for_display_width("あいう", 1.0), 1);
+        assert_eq!(col_for_display_width("あいう", 2.7), 1);
+        assert_eq!(col_for_display_width("あいう", 2.8), 2);
+        assert_eq!(col_for_display_width("あいう", 99.0), 3);
+        assert_eq!(col_for_display_width("あいう", -1.0), 0);
+        // 半角のみ: 従来の round() と同じ丸め
+        assert_eq!(col_for_display_width("abcd", 0.4), 0);
+        assert_eq!(col_for_display_width("abcd", 0.5), 1);
+        assert_eq!(col_for_display_width("abcd", 2.5), 3);
+        // 混在 "aあb": a=[0,1) あ=[1,2.82) b=[2.82,3.82)、中央は0.5 / 1.91 / 3.32
+        assert_eq!(col_for_display_width("aあb", 0.4), 0);
+        assert_eq!(col_for_display_width("aあb", 0.5), 1);
+        assert_eq!(col_for_display_width("aあb", 1.9), 1);
+        assert_eq!(col_for_display_width("aあb", 2.0), 2);
+        assert_eq!(col_for_display_width("aあb", 3.3), 2);
+        assert_eq!(col_for_display_width("aあb", 3.4), 3);
+        // タブ入り "\ta": タブ=[0,4) a=[4,5)
+        assert_eq!(col_for_display_width("\ta", 1.9), 0);
+        assert_eq!(col_for_display_width("\ta", 2.0), 1);
+        assert_eq!(col_for_display_width("\ta", 4.5), 2);
+        assert_eq!(col_for_display_width("", 3.0), 0);
+    }
+
+    #[test]
+    fn measured_px_widths_follow_actual_advance() {
+        // 想定比率と違うフォント（半角0.6em・全角1.0em、14px）でも
+        // 描画位置とクリック列が一致すること
+        let half = 8.4;
+        let full = 14.0;
+        assert_width(text_width_px_up_to("abcd", 4, half, full), 4.0 * half);
+        assert_width(text_width_px_up_to("あいう", 3, half, full), 3.0 * full);
+        assert_width(
+            text_width_px_up_to("aあb", 3, half, full),
+            2.0 * half + full,
+        );
+        // タブは半角4文字分のストップまで
+        assert_width(text_width_px_up_to("\ta", 2, half, full), 5.0 * half);
+        assert_width(text_width_px_up_to("a\tb", 3, half, full), 5.0 * half);
+        // 往復: 各列の左端pxをクリックしたらその列に戻る
+        let text = "abあいcd\tえ";
+        for col in 0..=text.chars().count() {
+            let x = text_width_px_up_to(text, col, half, full);
+            assert_eq!(col_for_text_width_px(text, x, half, full), col, "col={col}");
+        }
+        // 文字の中央より右は次の列
+        assert_eq!(col_for_text_width_px("abcd", half * 0.6, half, full), 1);
+        assert_eq!(col_for_text_width_px("あい", full * 0.6, half, full), 1);
+        assert_eq!(col_for_text_width_px("abcd", -1.0, half, full), 0);
+        assert_eq!(col_for_text_width_px("abcd", 9999.0, half, full), 4);
+    }
+
+    #[test]
+    fn adjusted_scroll_col_uses_display_width() {
+        // 半角100文字・カーソル末尾: 従来どおり 100-80=20
+        let half = "a".repeat(100);
+        assert_eq!(adjusted_scroll_col(&half, 0, 100), 20);
+        // 全角100文字（幅約181.8）・カーソル末尾: 幅80分が見える位置まで送る
+        // （56文字送ると残り44文字=幅80が収まる）
+        let full = "あ".repeat(100);
+        assert_eq!(adjusted_scroll_col(&full, 0, 100), 56);
+        // 見えている範囲内なら動かさない
+        assert_eq!(adjusted_scroll_col(&full, 56, 100), 56);
+        assert_eq!(adjusted_scroll_col(&half, 0, 80), 0);
+        assert_eq!(adjusted_scroll_col(&full, 0, 40), 0);
+        // カーソルが左に戻ったらそこまで戻す
+        assert_eq!(adjusted_scroll_col(&full, 56, 10), 10);
+        // 長大行（16万文字）でカーソル末尾でも正しく送れる
+        let huge = "a".repeat(160_000);
+        assert_eq!(adjusted_scroll_col(&huge, 0, 160_000), 160_000 - 80);
+        // 混在: 半角40+全角40（幅約112.7）、カーソル末尾。
+        // 半角33文字分送れば残り（幅約79.7）が収まる
+        let mixed = format!("{}{}", "a".repeat(40), "あ".repeat(40));
+        assert_eq!(adjusted_scroll_col(&mixed, 0, 80), 33);
+    }
+}

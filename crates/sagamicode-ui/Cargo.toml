@@ -1,0 +1,41 @@
+[package]
+name = "sagamicode-ui"
+description = "SagamiCode — git連動のメモ帳／軽量コードエディタ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sagami-code"
+path = "src/main.rs"
+
+[package.metadata.winresource]
+ProductName = "SagamiCode"
+FileDescription = "SagamiCode"
+OriginalFilename = "sagami-code.exe"
+LegalCopyright = "Copyright (c) 2026 3aGaM1"
+
+[dependencies]
+gpui = "0.2.2"
+sagamicode-core = { path = "../sagamicode-core" }
+sagamicode-md = { path = "../sagamicode-md" }
+sagamicode-git = { path = "../sagamicode-git" }
+sagamicode-config = { path = "../sagamicode-config" }
+sagamicode-syntax = { path = "../sagamicode-syntax" }
+sagamicode-i18n = { path = "../sagamicode-i18n" }
+sagamicode-terminal = { path = "../sagamicode-terminal" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+# 独自タイトルバーのドラッグ（HWND取得）用
+raw-window-handle = "0.6"
+# 開く／保存ダイアログの拡張子フィルタ用（GPUIのPathPromptOptionsにフィルタがないため）
+windows = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-core = "0.59"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+
+
+

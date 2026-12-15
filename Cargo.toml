@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/sagaminote-core",
-    "crates/sagaminote-md",
-    "crates/sagaminote-git",
-    "crates/sagaminote-config",
-    "crates/sagaminote-ui",
-    "crates/sagaminote-syntax",
-    "crates/sagaminote-i18n",
+    "crates/sagamicode-core",
+    "crates/sagamicode-md",
+    "crates/sagamicode-git",
+    "crates/sagamicode-config",
+    "crates/sagamicode-ui",
+    "crates/sagamicode-syntax",
+    "crates/sagamicode-i18n",
+    "crates/sagamicode-terminal",
 ]
 
 [workspace.package]
