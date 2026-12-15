@@ -384,6 +384,13 @@ pub struct RepoStatus {
     pub ahead: usize,
     /// 上流ブランチより遅れているコミット数（上流がなければ0）。
     pub behind: usize,
+    /// HEADのコミットハッシュ（初回コミット前・取得不能なら `None`）。
+    /// pull（fast-forward）やコミットでは変更一覧・ahead/behindが
+    /// 変わらないことがあるため、履歴グラフのキャッシュ判定に使う。
+    pub head: Option<String>,
+    /// HEAD・全ref・indexの状態を表すスタンプ（[`repo_stamp`] と同じ値）。
+    /// fetchでリモート追跡ブランチだけが動いた場合も変わる。
+    pub stamp: u64,
 }
 
 /// リポジトリ全体の状態を取得する。
@@ -475,11 +482,124 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
             .as_deref()
             .and_then(parse_branch_name)
             .unwrap_or_else(|| branch_name(&repo.root)),
+        head: head_hash(&repo.root),
+        stamp: stamp_for_root(&repo.root),
         root: repo.root,
         changes,
         ahead,
         behind,
     })
+}
+
+/// リポジトリのgit状態スタンプを、gitプロセスなしで取得する。
+///
+/// `.git/HEAD`・`packed-refs`・`refs/` 配下の全refの内容と、
+/// `.git/index` の更新時刻・サイズをハッシュする。外部（ターミナル等）で
+/// pull / commit / checkout / stage / fetch が行われると値が変わるので、
+/// 定期ポーリングで変化を検知してパネルを再取得する用途に使う。
+/// リポジトリ外・`.git` が読めない場合は `None`。
+pub fn repo_stamp(path: &Path) -> Option<u64> {
+    let root = repo_root_for(path)?;
+    Some(stamp_for_root(&root))
+}
+
+/// gitディレクトリの共通部分（worktreeでは `commondir` の先）。
+fn common_git_dir(dir: &Path) -> PathBuf {
+    if let Ok(text) = std::fs::read_to_string(dir.join("commondir")) {
+        let target = PathBuf::from(text.trim());
+        return if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        };
+    }
+    dir.to_path_buf()
+}
+
+/// HEADのコミットハッシュをファイル読みだけで解決する。
+fn head_hash(root: &Path) -> Option<String> {
+    let dir = git_dir(root)?;
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let common = common_git_dir(&dir);
+        if let Ok(hash) = std::fs::read_to_string(common.join(reference)) {
+            let hash = hash.trim();
+            if !hash.is_empty() {
+                return Some(hash.to_string());
+            }
+        }
+        if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+            for line in packed.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(hash), Some(name)) = (parts.next(), parts.next())
+                    && name == reference
+                {
+                    return Some(hash.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(head.to_string());
+    }
+    None
+}
+
+/// ルートに対するスタンプ計算本体（[`repo_stamp`] 参照）。
+fn stamp_for_root(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let Some(dir) = git_dir(root) else {
+        return 0;
+    };
+    let common = common_git_dir(&dir);
+    // HEAD（ブランチ切替・detached化）
+    if let Ok(head) = std::fs::read(dir.join("HEAD")) {
+        head.hash(&mut hasher);
+    }
+    // packed-refs（fetch・gc等でrefがまとめられた場合）
+    if let Ok(packed) = std::fs::read(common.join("packed-refs")) {
+        packed.hash(&mut hasher);
+    }
+    // loose refs（ブランチ・タグ・リモート追跡ブランチの移動）
+    let mut refs = Vec::new();
+    collect_ref_files(&common.join("refs"), &mut refs);
+    refs.sort();
+    for path in refs {
+        path.hash(&mut hasher);
+        if let Ok(content) = std::fs::read(&path) {
+            content.hash(&mut hasher);
+        }
+    }
+    // index（ステージ操作）。内容は大きいので更新時刻とサイズだけ見る。
+    // worktreeではindexは各worktreeのgitディレクトリ側にある。
+    if let Ok(meta) = std::fs::metadata(dir.join("index")) {
+        meta.len().hash(&mut hasher);
+        if let Ok(modified) = meta.modified()
+            && let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            elapsed.as_nanos().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// `refs/` 配下のファイルパスを再帰的に集める（深さ・件数は通常小さい）。
+fn collect_ref_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ref_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
 }
 
 /// コミット履歴の1件（リポジトリ全体、ソース管理パネル用）。
@@ -2241,6 +2361,41 @@ mod tests {
             .changes
             .iter()
             .any(|c| c.rel_path == rel_path && c.status == kind && c.staged == staged)
+    }
+
+    #[test]
+    fn repo_stamp_and_head_change_on_commit_and_stage() {
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let file = repo.write("a.txt", "v1\n");
+        exec_git(&repo.dir, &["add", "-A"]);
+        exec_git(&repo.dir, &["commit", "-m", "初回"]);
+
+        let status = repo_status(&file).expect("リポジトリ内");
+        assert!(status.head.is_some(), "{status:?}");
+        assert_eq!(repo_stamp(&file), Some(status.stamp));
+        let stamp = status.stamp;
+        let head = status.head.clone();
+
+        // ステージ操作（index変化）でスタンプが変わる。
+        repo.write("a.txt", "v2\n");
+        stage_file(&repo.dir, "a.txt").expect("ステージできる");
+        let staged_stamp = repo_stamp(&file).expect("スタンプ取得");
+        assert_ne!(staged_stamp, stamp);
+
+        // コミット（HEAD移動）でheadとスタンプが変わる。
+        // 変更一覧・ahead/behindが同じでも履歴グラフを再取得できる。
+        exec_git(&repo.dir, &["commit", "-m", "v2"]);
+        let status = repo_status(&file).expect("リポジトリ内");
+        assert_ne!(status.head, head);
+        assert_ne!(status.stamp, staged_stamp);
+        assert!(status.changes.is_empty(), "{status:?}");
+        assert_eq!((status.ahead, status.behind), (0, 0));
+
+        // リポジトリ外は None。
+        let plain = TempDir::new();
+        let outside = plain.write("memo.txt", "x\n");
+        assert_eq!(repo_stamp(&outside), None);
     }
 
     #[test]

@@ -16,8 +16,8 @@ mod ui;
 
 use sagaminote_config as config;
 use sagaminote_core::width::{
-    adjusted_scroll_col, char_display_width, char_width_px, col_for_display_width, display_width,
-    display_width_up_to,
+    adjusted_scroll_col, char_display_width, char_width_px, char_width_px_measured,
+    col_for_text_width_px, display_width, text_width_px_up_to,
 };
 use sagaminote_core::{editor, textio};
 use sagaminote_git as git;
@@ -895,6 +895,15 @@ struct NoteApp {
     scm_stale: bool,
     /// 古い非同期取得結果を捨てるための世代番号
     scm_generation: u64,
+    /// 取得中に再取得が要求された（完了後にもう一度取得する）。
+    /// 取得開始前の状態で完了してしまう競合を防ぐ。
+    scm_refresh_queued: bool,
+    /// 最後に把握したgit状態スタンプ（外部git操作の検知用）
+    scm_stamp: Option<u64>,
+    /// 実測した半角1文字の送り幅px（0=未計測。描画時にシェイプして更新）
+    measured_half_px: f32,
+    /// 実測した全角1文字の送り幅px（0=未計測）
+    measured_full_px: f32,
     commit_message: String,
     /// コミットボタンの∨ドロップダウンを開いているか
     commit_menu_open: bool,
@@ -1023,6 +1032,10 @@ impl NoteApp {
             scm_loading: false,
             scm_stale: true,
             scm_generation: 0,
+            scm_refresh_queued: false,
+            scm_stamp: None,
+            measured_half_px: 0.0,
+            measured_full_px: 0.0,
             commit_message: String::new(),
             commit_menu_open: false,
             git_busy: None,
@@ -1120,6 +1133,61 @@ impl NoteApp {
 
     fn line_height(&self) -> f32 {
         (self.config.font_size * 1.5).max(16.0)
+    }
+
+    /// エディタフォントの実測送り幅（半角px, 全角px）。
+    /// 未計測時は想定比率（半角0.55em・全角1.0em）で代用する。
+    fn editor_char_widths(&self) -> (f32, f32) {
+        let font_size = self.config.font_size;
+        let half = if self.measured_half_px > 0.0 {
+            self.measured_half_px
+        } else {
+            char_width_px(font_size)
+        };
+        let full = if self.measured_full_px > 0.0 {
+            self.measured_full_px
+        } else {
+            font_size
+        };
+        (half, full)
+    }
+
+    /// 実際のフォント送り幅をシェイプして計測する（描画のたびに呼ぶ。
+    /// GPUIの行レイアウトキャッシュに乗るので実質無料）。
+    /// 想定比率とずれる環境でも、カーソル・クリック・IME候補位置が
+    /// 描画と一致するようにするため。
+    fn measure_editor_font(&mut self, window: &mut Window) {
+        let font_size = self.config.font_size;
+        let measure = |text: &str| -> f32 {
+            let run = TextRun {
+                len: text.len(),
+                font: editor_font(),
+                color: rgb(0xffffff).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(text.to_string()),
+                px(font_size),
+                &[run],
+                None,
+            );
+            f32::from(shaped.width) / text.chars().count() as f32
+        };
+        let half = measure("MMMMMMMMMM");
+        let full = measure("ああああああああああ");
+        // ありえない値（フォント解決失敗等）は想定比率に落とす
+        self.measured_half_px = if (font_size * 0.3..=font_size * 0.9).contains(&half) {
+            half
+        } else {
+            0.0
+        };
+        self.measured_full_px = if (font_size * 0.7..=font_size * 1.3).contains(&full) {
+            full
+        } else {
+            0.0
+        };
     }
 
     /// 画面に見える行数の見積もり。
@@ -1915,6 +1983,21 @@ impl NoteApp {
         // どちらも変化があったときだけバックグラウンドで書き出す。
         self.write_session(cx, false);
         self.write_recovery(cx);
+        // 外部（ターミナル等）でのgit操作を検知する。
+        // .gitのHEAD・refs・indexのスタンプ（ファイル読みのみ、gitプロセス
+        // なし）が変わっていたら、パネル・タブのgit状態を再取得する。
+        if (self.show_scm || self.tabs.iter().any(|t| t.is_diff()))
+            && self.git_busy.is_none()
+            && let Some(path) = self.active_repo_path()
+            && let Some(stamp) = git::repo_stamp(&path)
+            && self.scm_stamp != Some(stamp)
+        {
+            self.scm_stamp = Some(stamp);
+            self.explorer.ignore_dirty = true;
+            let index = self.active;
+            self.refresh_tab_git(index, cx);
+            self.refresh_scm(cx);
+        }
         // タブ切替・保存などで古くなったソース管理パネルを追いつかせる
         if self.show_scm && self.scm_stale && !self.scm_loading {
             self.refresh_scm(cx);
@@ -3013,6 +3096,10 @@ impl NoteApp {
             return;
         };
         if self.scm_loading && self.scm_loading_path.as_ref() == Some(&path) {
+            // 取得中の再要求は捨てず、完了後にもう一度取得する。
+            // （pull完了直後など、取得開始前の古い状態で
+            // 上書きされて更新されない競合を防ぐ）
+            self.scm_refresh_queued = true;
             return;
         }
         self.scm_generation += 1;
@@ -3054,9 +3141,21 @@ impl NoteApp {
                     if root_changed {
                         this.selected_commit = None;
                     }
+                    // 自分の取得（git statusのindex更新等）でスタンプが
+                    // 変わっても外部変更と誤検知しないよう、完了時点の
+                    // スタンプを把握済みにする
+                    if let Some(state) = &result {
+                        this.scm_stamp = Some(state.status.stamp);
+                    }
                     this.scm = result;
                     this.scm_loading = false;
                     this.scm_loading_path = None;
+                    if this.scm_refresh_queued {
+                        this.scm_refresh_queued = false;
+                        this.refresh_scm(cx);
+                        cx.notify();
+                        return;
+                    }
                     if this.diff_refresh_pending {
                         this.diff_refresh_pending = false;
                         this.refresh_diff_tabs(cx);
@@ -4644,7 +4743,7 @@ impl NoteApp {
         };
         let x = f32::from(point.x - bounds.origin.x) - gutter;
         let y = f32::from(point.y - bounds.origin.y);
-        let char_width = char_width_px(self.config.font_size);
+        let (half_px, full_px) = self.editor_char_widths();
         let tab = self.tab();
         let line = (tab.scroll_line as isize + (y / self.line_height()) as isize)
             .clamp(0, tab.buffer.line_count().saturating_sub(1) as isize)
@@ -4652,12 +4751,12 @@ impl NoteApp {
         // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）
         let col_offset = tab.scroll_col;
         let line_text = tab.buffer.line(line);
-        // 表示開始位置までの表示幅に、クリック位置の表示幅を足して列へ戻す。
+        // 表示開始位置までの実測幅にクリック位置を足して列へ戻す。
         // ガター側（x<0）でも隠れた部分の列まで戻れるよう負値もそのまま使う。
-        let target_width = display_width_up_to(line_text, col_offset) + x / char_width;
+        let target_px = text_width_px_up_to(line_text, col_offset, half_px, full_px) + x;
         Pos {
             line,
-            col: col_for_display_width(line_text, target_width),
+            col: col_for_text_width_px(line_text, target_px, half_px, full_px),
         }
     }
 
@@ -5003,25 +5102,24 @@ impl EntityInputHandler for NoteApp {
             } else {
                 16.0
             };
-            let char_width = char_width_px(self.config.font_size);
+            let (half_px, full_px) = self.editor_char_widths();
             // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）。
-            // x座標はカーソルまでの表示幅（半角=1、全角=2）で計算する。
+            // x座標はカーソルまでの実測幅で計算する。
             let col_offset = tab.scroll_col;
             let line_text = tab.buffer.line(cursor.line);
-            let cursor_width = display_width_up_to(line_text, cursor.col);
-            let offset_width = display_width_up_to(line_text, col_offset);
-            let visible_width = (cursor_width - offset_width).max(0.0);
-            let x = bounds.origin.x + px(gutter + visible_width * char_width);
+            let cursor_px = text_width_px_up_to(line_text, cursor.col, half_px, full_px);
+            let offset_px = text_width_px_up_to(line_text, col_offset, half_px, full_px);
+            let visible_px = (cursor_px - offset_px).max(0.0);
+            let x = bounds.origin.x + px(gutter + visible_px);
             let y = bounds.origin.y
                 + px((cursor.line.saturating_sub(tab.scroll_line)) as f32 * self.line_height());
             // 候補ウィンドウの基準矩形はカーソル位置の文字幅（行末なら半角1文字分）
             let caret_width = line_text
                 .chars()
                 .nth(cursor.col)
-                .map(|ch| char_display_width(ch, cursor_width))
+                .map(|ch| char_width_px_measured(ch, cursor_px, half_px, full_px))
                 .filter(|w| *w > 0.0)
-                .unwrap_or(1.0)
-                * char_width;
+                .unwrap_or(half_px);
             return Some(Bounds::new(
                 Point::new(x, y),
                 size(px(caret_width), px(self.line_height())),
@@ -6382,7 +6480,7 @@ impl NoteApp {
         // pt_1（4px）分を引いた可視行数
         let visible_rows = ((height - 4.0) / self.line_height()).floor().max(1.0);
         let max_cols = self.editor_max_cols() as f32;
-        let visible_cols = ((width - gutter_width - 12.0) / char_width_px(self.config.font_size))
+        let visible_cols = ((width - gutter_width - 12.0) / self.editor_char_widths().0)
             .floor()
             .max(1.0);
         // 縦横バーが交差する角で重ならないよう、相手がいる側は余白を広げる
@@ -6539,7 +6637,7 @@ impl NoteApp {
         // 数百MBに膨れるため、描画・ハイライトとも窓内に限定する。
         let bounds_width = f32::from(self.editor_bounds.get().size.width);
         let width_budget = if bounds_width > 0.0 {
-            ((bounds_width - gutter_width - 12.0) / char_width_px(font_size) + 8.0)
+            ((bounds_width - gutter_width - 12.0) / self.editor_char_widths().0 + 8.0)
                 .clamp(40.0, 800.0)
         } else {
             200.0
@@ -6614,6 +6712,7 @@ impl NoteApp {
             let cursor_col_in_view = cursor.col.saturating_sub(col_offset);
 
             let mut text_row = div()
+                .relative()
                 .flex()
                 .flex_row()
                 .items_start()
@@ -6623,60 +6722,41 @@ impl NoteApp {
                 .text_size(px(font_size))
                 .line_height(px(line_height))
                 .text_color(rgb(palette.text));
-            // カーソル表示: カーソル位置の直前に細いバーを挟む
-            let mut rendered_cols = 0usize;
-            let mut cursor_drawn = false;
-            for (segment, selected, marked, color) in segments {
-                let segment_len = segment.chars().count();
-                if is_cursor_line
-                    && !cursor_drawn
-                    && cursor_col_in_view >= rendered_cols
-                    && cursor_col_in_view <= rendered_cols + segment_len
-                {
-                    let split_at = cursor_col_in_view - rendered_cols;
-                    let before: String = segment.chars().take(split_at).collect();
-                    let after: String = segment.chars().skip(split_at).collect();
-                    if !before.is_empty() {
-                        text_row =
-                            text_row.child(segment_div(before, selected, marked, color, palette));
-                    }
-                    text_row = text_row.child(cursor_bar(
-                        line_height,
-                        palette,
-                        self.target == FocusTarget::Editor && self.caret_visible(),
-                    ));
-                    cursor_drawn = true;
-                    if !after.is_empty() {
-                        text_row =
-                            text_row.child(segment_div(after, selected, marked, color, palette));
-                    }
-                } else {
-                    text_row =
-                        text_row.child(segment_div(segment, selected, marked, color, palette));
-                }
-                rendered_cols += segment_len;
-            }
-            if is_cursor_line
-                && !cursor_drawn
-                && cursor.col >= col_offset
-                && cursor.col <= line_end_col
-            {
-                text_row = text_row.child(cursor_bar(
-                    line_height,
-                    palette,
-                    self.target == FocusTarget::Editor && self.caret_visible(),
-                ));
+            if !segments.is_empty() {
+                text_row = text_row.child(styled_line_div(segments, palette));
             }
             if newline_selected {
                 text_row = text_row.child(
                     div()
                         .w(px(8.0))
                         .h(px(line_height))
+                        .flex_shrink_0()
                         .bg(rgb(palette.selection)),
                 );
             }
             if chars.is_empty() && reached_end && col_offset == 0 && !is_cursor_line {
                 text_row = text_row.child(div().h(px(line_height)).child(" "));
+            }
+            // カーソルはレイアウト幅を持たないオーバーレイで描く。
+            // 以前は文字の間に2px幅のバーを挟んでいたため、カーソル位置で
+            // 後続の文字が押し広げられ、文字間隔があいて見えていた。
+            // x位置は実測送り幅で計算し、描画と一致させる。
+            if is_cursor_line && cursor.col <= line_end_col {
+                let (half_px, full_px) = self.editor_char_widths();
+                let cursor_x =
+                    text_width_px_up_to(&window_text, cursor_col_in_view, half_px, full_px);
+                text_row = text_row.child(
+                    div()
+                        .absolute()
+                        .left(px(cursor_x))
+                        .top(px(0.0))
+                        .w(px(2.0))
+                        .h(px(line_height))
+                        .when(
+                            self.target == FocusTarget::Editor && self.caret_visible(),
+                            |el| el.bg(rgb(palette.accent)),
+                        ),
+                );
             }
 
             lines = lines.child(
@@ -7345,30 +7425,32 @@ fn token_color(kind: sagaminote_syntax::TokenKind, dark: bool, palette: Palette)
     }
 }
 
-/// エディタの1セグメント（選択・IME変換中・ハイライト色で分割済み）を
-/// StyledText＋TextRunで描く。
-fn segment_div(
-    text: String,
-    selected: bool,
-    marked: bool,
-    color: u32,
-    palette: Palette,
-) -> impl IntoElement {
-    let run = TextRun {
-        len: text.len(),
-        font: editor_font(),
-        color: rgb(color).into(),
-        background_color: selected.then(|| rgb(palette.selection).into()),
-        underline: marked.then(|| UnderlineStyle {
-            thickness: px(1.0),
-            color: Some(rgb(palette.text).into()),
-            wavy: false,
-        }),
-        strikethrough: None,
-    };
+/// エディタ／diffの1行を、1つのStyledText＋複数TextRunで描く。
+/// セグメントごとに別要素にすると、要素幅のピクセル丸めが積み重なって
+/// 文字間隔があいて見えるため、行全体を1回でシェイプする。
+/// `segments` は (text, selected, marked, color) の並び。
+fn styled_line_div(segments: Vec<(String, bool, bool, u32)>, palette: Palette) -> impl IntoElement {
+    let mut text = String::new();
+    let mut runs = Vec::with_capacity(segments.len());
+    for (segment, selected, marked, color) in segments {
+        runs.push(TextRun {
+            len: segment.len(),
+            font: editor_font(),
+            color: rgb(color).into(),
+            background_color: selected.then(|| rgb(palette.selection).into()),
+            underline: marked.then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(rgb(palette.text).into()),
+                wavy: false,
+            }),
+            strikethrough: None,
+        });
+        text.push_str(&segment);
+    }
     div()
         .whitespace_nowrap()
-        .child(StyledText::new(text).with_runs(vec![run]))
+        .flex_shrink_0()
+        .child(StyledText::new(text).with_runs(runs))
 }
 
 fn cursor_bar(line_height: f32, palette: Palette, visible: bool) -> impl IntoElement {
@@ -7515,6 +7597,7 @@ impl Render for NoteApp {
         }
         self.viewport_height = f32::from(window.viewport_size().height);
         self.viewport_width = f32::from(window.viewport_size().width);
+        self.measure_editor_font(window);
         // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
         self.update_anim_state(cx);
         // .gitignore判定（dirtyなときだけバックグラウンド実行）

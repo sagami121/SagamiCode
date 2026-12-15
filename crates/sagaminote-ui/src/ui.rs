@@ -7,14 +7,13 @@ use crate::tooltip::text_tooltip;
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{
     Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, editor_font, icon,
-    line_window, segment_div, token_color, utf16_to_byte,
+    line_window, styled_line_div, token_color, utf16_to_byte,
 };
 use gpui::{
     Context, Div, IntoElement, MouseButton, ParentElement, ScrollWheelEvent, Stateful, Styled,
     Window, canvas, div, prelude::*, px, relative, rgb,
 };
 use sagaminote_core::textio::Encoding;
-use sagaminote_core::width::char_width_px;
 use sagaminote_git::DiffLineKind;
 use std::path::PathBuf;
 
@@ -2396,7 +2395,7 @@ pub fn render_diff_tab(
     let end = (start + visible).min(diff.lines.len());
     let bounds_width = f32::from(app.editor_bounds.get().size.width);
     let width_budget = if bounds_width > 0.0 {
-        ((bounds_width - gutter_width - 12.0) / char_width_px(font_size) + 8.0).clamp(40.0, 800.0)
+        ((bounds_width - gutter_width - 12.0) / app.editor_char_widths().0 + 8.0).clamp(40.0, 800.0)
     } else {
         200.0
     };
@@ -2567,9 +2566,13 @@ pub fn render_diff_tab(
             .text_size(px(font_size))
             .line_height(px(line_height))
             .text_color(rgb(fg));
-        for (segment, color) in segments {
-            text_row = text_row.child(segment_div(segment, false, false, color, palette));
-        }
+        text_row = text_row.child(styled_line_div(
+            segments
+                .into_iter()
+                .map(|(segment, color)| (segment, false, false, color))
+                .collect(),
+            palette,
+        ));
         if window_text.is_empty() {
             text_row = text_row.child(div().h(px(line_height)).child(" "));
         }
