@@ -1005,6 +1005,13 @@ struct NoteApp {
     tab_drag: Option<TabDrag>,
     /// 並び替えでずれたタブのスライドアニメーション（タブID→左オフセットpx）
     tab_shift_anims: HashMap<u64, anim::Tween>,
+    /// 実測したタブタイトルの描画幅px（タブID→(タイトル, 幅)）。
+    /// UIフォントはプロポーショナルで大文字等が半角7px概算より広いため、
+    /// 概算だけだと「README.m」のように途中で見切れる。描画時に実測する。
+    tab_title_px: HashMap<u64, (String, f32)>,
+    /// タブに実際に描くラベル（タブID→文字列）。幅に収まらない場合は
+    /// 「…」付きで省略済みの文字列が入る。
+    tab_labels: HashMap<u64, String>,
     /// ターミナルパネル（下部パネル）の状態
     terminal: terminal_panel::TerminalPanelState,
     /// 「新しいプロジェクトを作成」ダイアログ（開いているときだけ Some）
@@ -1108,6 +1115,8 @@ impl NoteApp {
             viewport_width: 1280.0,
             tab_drag: None,
             tab_shift_anims: HashMap::new(),
+            tab_title_px: HashMap::new(),
+            tab_labels: HashMap::new(),
             terminal: terminal_panel::TerminalPanelState::default(),
             new_project: None,
         };
@@ -1299,9 +1308,95 @@ impl NoteApp {
         let natural: Vec<f32> = self
             .tabs
             .iter()
-            .map(|tab| tab_natural_width(&tab.display_title(), tab.dirty))
+            .map(|tab| {
+                let title = tab.display_title();
+                // 実測値があればそれを、なければ文字種ごとの概算を使う
+                match self.tab_title_px.get(&tab.id) {
+                    Some((cached, px)) if *cached == title => {
+                        tab_natural_width_from_title_px(*px, tab.dirty)
+                    }
+                    _ => tab_natural_width(&title, tab.dirty),
+                }
+            })
             .collect();
         fit_tab_widths(&natural, self.viewport_width)
+    }
+
+    /// タブタイトルの実描画幅をシェイプして計測し、描画用ラベルを決める
+    /// （描画のたびに呼ぶ。GPUIの行レイアウトキャッシュに乗るので実質無料）。
+    /// 幅に収まらないタイトルは「…」付きで省略し、中途半端な見切れを防ぐ。
+    fn measure_tab_titles(&mut self, window: &mut Window) {
+        let measure = |window: &mut Window, text: &str| -> f32 {
+            let run = TextRun {
+                len: text.len(),
+                font: gpui::font(".SystemUIFont"),
+                color: rgb(0xffffff).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(text.to_string()),
+                px(TAB_LABEL_FONT_PX),
+                &[run],
+                None,
+            );
+            f32::from(shaped.width)
+        };
+        // 閉じたタブのキャッシュを捨てる
+        let live_ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        self.tab_title_px.retain(|id, _| live_ids.contains(id));
+        self.tab_labels.retain(|id, _| live_ids.contains(id));
+        for tab in &self.tabs {
+            let title = tab.display_title();
+            let fresh = self
+                .tab_title_px
+                .get(&tab.id)
+                .is_some_and(|(cached, _)| *cached == title);
+            if !fresh {
+                let width = measure(window, &title);
+                // ありえない値（フォント解決失敗等）は概算に落とす
+                let sane = width.is_finite()
+                    && width > 0.0
+                    && width <= title.chars().count() as f32 * TAB_LABEL_FONT_PX * 2.0;
+                if sane {
+                    self.tab_title_px.insert(tab.id, (title, width));
+                } else {
+                    self.tab_title_px.remove(&tab.id);
+                }
+            }
+        }
+        // 確定したタブ幅に対して、ラベルが収まるか判定して省略する
+        let widths = self.tab_widths();
+        for (tab, width) in self.tabs.iter().zip(&widths) {
+            let title = tab.display_title();
+            let title_px = match self.tab_title_px.get(&tab.id) {
+                Some((cached, px)) if *cached == title => *px,
+                _ => estimate_tab_title_px(&title),
+            };
+            let available = tab_label_available(*width, tab.dirty);
+            let label = if title_px <= available + 0.5 {
+                title
+            } else if measure(window, "…") > available {
+                // 省略記号すら入らない極端な狭さでは、文字を出さない
+                String::new()
+            } else {
+                // 「prefix…」が収まる最大のprefixを二分探索する
+                let chars: Vec<char> = title.chars().collect();
+                let (mut lo, mut hi) = (0usize, chars.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+                    if measure(window, &candidate) <= available {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                chars[..lo].iter().collect::<String>() + "…"
+            };
+            self.tab_labels.insert(tab.id, label);
+        }
     }
 
     /// タブを `from` から `to` へ移動し、indexを保持する状態を追従させる。
@@ -6044,11 +6139,12 @@ impl NoteApp {
                 }),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(tab.display_title()),
+                div().flex_1().min_w_0().truncate().child(
+                    self.tab_labels
+                        .get(&tab.id)
+                        .cloned()
+                        .unwrap_or_else(|| tab.display_title()),
+                ),
             )
             .when(tab.dirty, |el| {
                 el.child(
@@ -7685,14 +7781,63 @@ const TAB_GAP: f32 = 4.0;
 /// クリックとドラッグを区別する移動量しきい値（px）。
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
 
-/// タブの自然な幅（タイトル長から概算、90〜220px）。
+/// タブ幅の下限・上限（px）。
+const TAB_MIN_WIDTH: f32 = 90.0;
+const TAB_MAX_WIDTH: f32 = 220.0;
+/// タブラベルのフォントサイズ（text_sm = 0.875rem = 14px）。
+const TAB_LABEL_FONT_PX: f32 = 14.0;
+
+/// タブの文字以外の部分の幅（px）。
+/// 左右パディング24 + 間隔4 + 閉じるボタン16（アイコン12+パディング4）+
+/// 余裕2。未保存ドットは間隔4 + 直径7。
+fn tab_chrome_width(dirty: bool) -> f32 {
+    24.0 + 4.0 + 16.0 + 2.0 + if dirty { 11.0 } else { 0.0 }
+}
+
+/// タブの自然な幅（タイトルの描画幅から、90〜220px）。
 /// 描画前に幅を確定させることで、ドラッグ判定のジオメトリを正確にする。
+fn tab_natural_width_from_title_px(title_px: f32, dirty: bool) -> f32 {
+    (tab_chrome_width(dirty) + title_px).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+}
+
+/// タブの自然な幅（タイトル長から概算）。実測値がある場合はそちらを使う。
 fn tab_natural_width(title: &str, dirty: bool) -> f32 {
-    // text_sm（14px）: 半角約7px・全角約14px。左右パディング24 +
-    // 間隔4 + 閉じるボタン16 + 余裕2。未保存ドットは間隔4 + 直径7。
-    let title_px = sagamicode_core::width::display_width(title) * 7.0;
-    let dirty_px = if dirty { 11.0 } else { 0.0 };
-    (24.0 + title_px + 4.0 + 16.0 + 2.0 + dirty_px).clamp(90.0, 220.0)
+    tab_natural_width_from_title_px(estimate_tab_title_px(title), dirty)
+}
+
+/// タブタイトルの描画幅の概算（px、14pxプロポーショナルUIフォント想定）。
+/// 大文字や m/w は半角7pxよりかなり広く、概算が小さいと文字が見切れる
+/// （例: 「README.md」は約80pxで、9文字×7px=63pxでは足りない）。
+fn estimate_tab_title_px(title: &str) -> f32 {
+    title
+        .chars()
+        .map(|ch| {
+            if char_display_width(ch, 0.0) > 1.0 {
+                // 全角は約1em
+                TAB_LABEL_FONT_PX
+            } else {
+                match ch {
+                    'M' | 'W' => 12.5,
+                    'm' | 'w' => 11.5,
+                    'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | ' ' => 4.0,
+                    'A'..='Z' => 9.5,
+                    '0'..='9' | '_' => 8.0,
+                    'f' | 't' | 'r' | '-' | '/' | '\\' | '(' | ')' | '[' | ']' => 5.0,
+                    'a'..='z' => 7.5,
+                    _ => 8.0,
+                }
+            }
+        })
+        .sum()
+}
+
+/// タブ幅の中でラベルに使える幅（px）。閉じるボタンと未保存ドットの
+/// 領域を確保した上で、残りをラベルに割り当てる。
+/// 狭いタブ（64px未満）は左右パディングが6pxずつになる（render_tabと一致）。
+fn tab_label_available(tab_width: f32, dirty: bool) -> f32 {
+    let padding = if tab_width < 64.0 { 12.0 } else { 24.0 };
+    let rest = 4.0 + 16.0 + if dirty { 11.0 } else { 0.0 };
+    (tab_width - padding - rest).max(0.0)
 }
 
 /// タブ幅をウィンドウ幅に収める。はみ出す場合は全体を比例縮小する
@@ -7814,6 +7959,7 @@ impl Render for NoteApp {
         self.viewport_height = f32::from(window.viewport_size().height);
         self.viewport_width = f32::from(window.viewport_size().width);
         self.measure_editor_font(window);
+        self.measure_tab_titles(window);
         // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
         self.update_anim_state(cx);
         // ターミナルのグリッド／PTYサイズをパネルサイズに合わせる
@@ -8085,8 +8231,9 @@ fn main() {
 mod tests {
     use super::{
         AssetSource, Encoding, ICONS, IconAssets, MAX_RENDER_LINE_CHARS, Newline, PathBuf, Pos,
-        SessionTab, fit_tab_widths, line_window, parse_session, remap_tab_index, serialize_session,
-        tab_drag_target, tab_drag_visual_left, tab_lefts, tab_natural_width,
+        SessionTab, estimate_tab_title_px, fit_tab_widths, line_window, parse_session,
+        remap_tab_index, serialize_session, tab_drag_target, tab_drag_visual_left,
+        tab_label_available, tab_lefts, tab_natural_width,
     };
 
     #[test]
@@ -8209,8 +8356,35 @@ mod tests {
     fn tab_width_geometry() {
         // 自然幅は90〜220に収まり、未保存ドット分だけ広い
         assert_eq!(tab_natural_width("a.txt", false), 90.0);
-        assert!(tab_natural_width("a.txt", true) > tab_natural_width("a.txt", false));
+        assert!(tab_natural_width("README.md", true) > tab_natural_width("README.md", false));
         assert_eq!(tab_natural_width(&"あ".repeat(100), false), 220.0);
+        // 大文字混じりのタイトルは半角7px概算より広く見積もる
+        // （「README.md」が「README.m」で見切れた問題の回帰テスト）。
+        // 自然幅から文字以外の部分を引いたラベル領域に、概算幅が収まること
+        for title in [
+            "README.md",
+            "LICENSE",
+            "Cargo.toml",
+            "main.rs",
+            "あいうえお.txt",
+        ] {
+            let width = tab_natural_width(title, false);
+            assert!(
+                estimate_tab_title_px(title) <= tab_label_available(width, false) + 0.5,
+                "{title}: estimate={} available={}",
+                estimate_tab_title_px(title),
+                tab_label_available(width, false)
+            );
+        }
+        assert!(estimate_tab_title_px("README.md") > 9.0 * 7.0);
+        // ラベル領域は閉じるボタン分を確保する（狭いタブはパディング小）
+        assert_eq!(tab_label_available(120.0, false), 120.0 - 24.0 - 4.0 - 16.0);
+        assert_eq!(
+            tab_label_available(120.0, true),
+            120.0 - 24.0 - 4.0 - 16.0 - 11.0
+        );
+        assert_eq!(tab_label_available(50.0, false), 50.0 - 12.0 - 4.0 - 16.0);
+        assert_eq!(tab_label_available(10.0, false), 0.0);
         // 左位置は左パディング8 + 幅 + 間隔4
         assert_eq!(tab_lefts(&[100.0, 120.0, 90.0]), vec![8.0, 112.0, 236.0]);
         // 収まる場合はそのまま、はみ出す場合は比例縮小して収める
