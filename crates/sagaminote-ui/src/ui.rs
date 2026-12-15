@@ -1384,6 +1384,7 @@ fn change_row(
     staged: bool,
     added: Option<usize>,
     deleted: Option<usize>,
+    orig_path: Option<String>,
     palette: Palette,
     light: bool,
     busy: bool,
@@ -1417,7 +1418,7 @@ fn change_row(
             MouseButton::Left,
             cx.listener(move |this, _event: &gpui::MouseDownEvent, _, cx| {
                 // VSCode風: クリックでdiffタブを開く
-                this.open_diff(diff_rel.clone(), staged, cx);
+                this.open_diff(diff_rel.clone(), staged, status, orig_path.clone(), cx);
                 cx.notify();
             }),
         )
@@ -1634,20 +1635,36 @@ pub fn render_scm_panel(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| scm.status.root.to_string_lossy().into_owned());
-    type ChangeRow = (String, char, Option<usize>, Option<usize>);
+    type ChangeRow = (String, char, Option<usize>, Option<usize>, Option<String>);
     let staged: Vec<ChangeRow> = scm
         .status
         .changes
         .iter()
         .filter(|c| c.staged)
-        .map(|c| (c.rel_path.clone(), c.status, c.added, c.deleted))
+        .map(|c| {
+            (
+                c.rel_path.clone(),
+                c.status,
+                c.added,
+                c.deleted,
+                c.orig_path.clone(),
+            )
+        })
         .collect();
     let unstaged: Vec<ChangeRow> = scm
         .status
         .changes
         .iter()
         .filter(|c| !c.staged)
-        .map(|c| (c.rel_path.clone(), c.status, c.added, c.deleted))
+        .map(|c| {
+            (
+                c.rel_path.clone(),
+                c.status,
+                c.added,
+                c.deleted,
+                c.orig_path.clone(),
+            )
+        })
         .collect();
     let totals = |rows: &[ChangeRow]| {
         (
@@ -1915,9 +1932,9 @@ pub fn render_scm_panel(
             palette,
             light,
         ));
-        for (rel_path, status, added, deleted) in staged {
+        for (rel_path, status, added, deleted, orig_path) in staged {
             scroll = scroll.child(change_row(
-                app, rel_path, status, true, added, deleted, palette, light, busy, cx,
+                app, rel_path, status, true, added, deleted, orig_path, palette, light, busy, cx,
             ));
         }
     }
@@ -1940,9 +1957,9 @@ pub fn render_scm_panel(
                 .child(t("scm.no_changes")),
         );
     }
-    for (rel_path, status, added, deleted) in unstaged {
+    for (rel_path, status, added, deleted, orig_path) in unstaged {
         scroll = scroll.child(change_row(
-            app, rel_path, status, false, added, deleted, palette, light, busy, cx,
+            app, rel_path, status, false, added, deleted, orig_path, palette, light, busy, cx,
         ));
     }
 
@@ -2450,6 +2467,8 @@ pub fn render_diff_tab(
         );
     }
 
+    // ハイライト開始状態が未計算の間は、表示範囲の先頭から状態を辿る
+    let mut carry_state = sagaminote_syntax::State::normal();
     for index in start..end {
         let line = &diff.lines[index];
         let (bg, sign, sign_color) = match line.kind {
@@ -2478,13 +2497,15 @@ pub fn render_diff_tab(
                 .states
                 .get(index)
                 .cloned()
-                .unwrap_or_else(sagaminote_syntax::State::normal);
+                .unwrap_or_else(|| carry_state.clone());
             let (source, base_col) = if line.text.len() <= LONG_LINE_CHARS * 4 {
                 (line.text.as_str(), 0usize)
             } else {
                 (window_text.as_str(), col_offset)
             };
-            let (tokens, _) = sagaminote_syntax::highlight_line(language, source, &state);
+            let (tokens, next_state) = sagaminote_syntax::highlight_line(language, source, &state);
+            carry_state = next_state;
+            let window_chars = window_text.chars().count();
             let mut char_pos = base_col;
             for token in tokens {
                 let token_text = &source[token.range.clone()];
@@ -2495,7 +2516,7 @@ pub fn render_diff_tab(
                 if token_end <= col_offset {
                     continue;
                 }
-                if token_start >= col_offset + window_text.chars().count() {
+                if token_start >= col_offset + window_chars {
                     break;
                 }
                 let from = col_offset.saturating_sub(token_start);

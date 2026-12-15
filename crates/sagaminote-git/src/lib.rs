@@ -366,6 +366,9 @@ pub struct ChangeEntry {
     pub added: Option<usize>,
     /// 削除行数。バイナリ・取得不能なら `None`。
     pub deleted: Option<usize>,
+    /// リネーム／コピーの旧パス（ルート相対）。それ以外は `None`。
+    /// diff取得時に全体statusを再実行せずに済むよう保持する。
+    pub orig_path: Option<String>,
 }
 
 /// リポジトリ全体の状態（ソース管理パネル用）。
@@ -392,14 +395,31 @@ pub struct RepoStatus {
 pub fn repo_status(path: &Path) -> Option<RepoStatus> {
     let repo = locate(path)?;
     let (branch_line, entries) = status_entries(&repo.root, None).ok()?;
+    // 追加/削除行数は numstat をステージ済み・未ステージで各1回だけ取る
+    // （ファイルごとに git を呼ばない）。その側に変更がなければ省略し、
+    // 両方必要なときは並列に実行する。失敗しても一覧自体は返す。
+    let need_staged = entries.iter().any(|e| !matches!(e.x, ' ' | '?' | '!'));
+    let need_work = entries
+        .iter()
+        .any(|e| e.y != ' ' && !matches!((e.x, e.y), ('?', '?') | ('!', '!')));
+    let (staged_stats, work_stats) = match (need_staged, need_work) {
+        (true, true) => std::thread::scope(|scope| {
+            let root = &repo.root;
+            let staged = scope.spawn(move || numstat(root, true));
+            let work = scope.spawn(move || numstat(root, false));
+            (
+                staged.join().unwrap_or_default(),
+                work.join().unwrap_or_default(),
+            )
+        }),
+        (true, false) => (numstat(&repo.root, true), HashMap::new()),
+        (false, true) => (HashMap::new(), numstat(&repo.root, false)),
+        (false, false) => (HashMap::new(), HashMap::new()),
+    };
     let (ahead, behind) = branch_line
         .as_deref()
         .map(parse_ahead_behind)
         .unwrap_or((0, 0));
-    // 追加/削除行数は numstat をステージ済み・未ステージで各1回だけ取る
-    // （ファイルごとに git を呼ばない）。失敗しても一覧自体は返す。
-    let staged_stats = numstat(&repo.root, true);
-    let work_stats = numstat(&repo.root, false);
     let mut changes = Vec::new();
     for entry in entries {
         if entry.x == '?' && entry.y == '?' {
@@ -410,6 +430,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
                 staged: false,
                 added,
                 deleted: added.map(|_| 0),
+                orig_path: None,
             });
         } else if entry.x == '!' && entry.y == '!' {
             // ignored は通常表示されないが、念のため除外する。
@@ -422,6 +443,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
                 staged: false,
                 added,
                 deleted,
+                orig_path: entry.orig_path.clone(),
             });
         } else {
             if entry.x != ' ' {
@@ -432,6 +454,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
                     staged: true,
                     added,
                     deleted,
+                    orig_path: entry.orig_path.clone(),
                 });
             }
             if entry.y != ' ' {
@@ -442,6 +465,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
                     staged: false,
                     added,
                     deleted,
+                    orig_path: entry.orig_path.clone(),
                 });
             }
         }
@@ -808,14 +832,45 @@ pub fn diff_text_side(path: &Path, side: DiffSide) -> Result<String, String> {
             diff_specs.push(literal_pathspec(orig));
         }
     }
-    let diff_spec_refs: Vec<&str> = diff_specs.iter().map(|s| s.as_str()).collect();
+    run_diff(&repo.root, side, &diff_specs)
+}
+
+/// 状態が既知の場合の高速版 diff 取得（全体 status を実行しない）。
+///
+/// ソース管理パネルが保持している変更一覧から、未追跡かどうかと
+/// リネーム旧パスが分かっているときに使う。git プロセスは
+/// `git diff` の1回だけ（未追跡はファイル読み取りのみ）になる。
+/// 状態が古い可能性がある場面では [`diff_text_side`] を使うこと。
+pub fn diff_text_known(
+    root: &Path,
+    rel_path: &str,
+    side: DiffSide,
+    untracked: bool,
+    orig_path: Option<&str>,
+) -> Result<String, String> {
+    let rel_path = validate_rel_path(rel_path)?;
+    if side == DiffSide::Worktree && untracked {
+        let bytes = std::fs::read(root.join(&rel_path))
+            .map_err(|e| format!("ファイルを読み取れませんでした: {e}"))?;
+        return Ok(generated_added_diff(&rel_path, &bytes));
+    }
+    let mut diff_specs = vec![literal_pathspec(&rel_path)];
+    if let Some(orig) = orig_path {
+        let orig = validate_rel_path(orig)?;
+        diff_specs.push(literal_pathspec(&orig));
+    }
+    run_diff(root, side, &diff_specs)
+}
+
+/// `git diff` を実行し、バイナリ注記・切り詰めまで行う。
+fn run_diff(root: &Path, side: DiffSide, diff_specs: &[String]) -> Result<String, String> {
     let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if side == DiffSide::Staged {
         args.push("--cached");
     }
     args.push("--");
-    args.extend(&diff_spec_refs);
-    let output = run_git(&repo.root, &args)?;
+    args.extend(diff_specs.iter().map(|s| s.as_str()));
+    let output = run_git(root, &args)?;
     if !output.status.success() {
         return Err(summarize_output(&output));
     }
@@ -865,7 +920,35 @@ pub enum DiffLineKind {
 /// ハンク外の行はヘッダーとしてそのまま保持する（バイナリ注記等の
 /// diff でないテキストもヘッダー行として返る）。
 pub fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
+    parse_unified_diff_limited(text, usize::MAX).0
+}
+
+/// [`parse_unified_diff`] の上限付き版。先頭 `limit` 行だけを保持し、
+/// 総行数と追加／削除行数は全体分を1回の走査で数える
+/// （大きな diff で全行分の文字列確保をしないため）。
+/// 戻り値は (保持した行, 総行数, 追加行数, 削除行数)。
+pub fn parse_unified_diff_limited(
+    text: &str,
+    limit: usize,
+) -> (Vec<DiffLine>, usize, usize, usize) {
     let mut lines = Vec::new();
+    let mut total = 0usize;
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    // 上限を超えた行は数えるだけで保持しない（文字列確保もしない）
+    macro_rules! push_line {
+        ($kind:expr, $old_no:expr, $new_no:expr, $text:expr) => {{
+            total += 1;
+            if lines.len() < limit {
+                lines.push(DiffLine {
+                    kind: $kind,
+                    old_no: $old_no,
+                    new_no: $new_no,
+                    text: $text.to_string(),
+                });
+            }
+        }};
+    }
     let mut old_no = 0usize;
     let mut new_no = 0usize;
     let mut in_hunk = false;
@@ -879,52 +962,29 @@ pub fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
             old_left = old_count;
             new_left = new_count;
             in_hunk = true;
-            lines.push(DiffLine {
-                kind: DiffLineKind::Hunk,
-                old_no: None,
-                new_no: None,
-                text: raw.to_string(),
-            });
+            push_line!(DiffLineKind::Hunk, None, None, raw);
             continue;
         }
         if raw.starts_with('\\') {
             // ハンク行数を消費し終えた直後にも現れるので先に判定する
-            lines.push(DiffLine {
-                kind: DiffLineKind::Note,
-                old_no: None,
-                new_no: None,
-                text: raw.to_string(),
-            });
+            push_line!(DiffLineKind::Note, None, None, raw);
             continue;
         }
         if in_hunk {
             if let Some(rest) = raw.strip_prefix('+') {
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Added,
-                    old_no: None,
-                    new_no: Some(new_no),
-                    text: rest.to_string(),
-                });
+                added += 1;
+                push_line!(DiffLineKind::Added, None, Some(new_no), rest);
                 new_no += 1;
                 new_left = new_left.saturating_sub(1);
             } else if let Some(rest) = raw.strip_prefix('-') {
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Deleted,
-                    old_no: Some(old_no),
-                    new_no: None,
-                    text: rest.to_string(),
-                });
+                deleted += 1;
+                push_line!(DiffLineKind::Deleted, Some(old_no), None, rest);
                 old_no += 1;
                 old_left = old_left.saturating_sub(1);
             } else {
                 // 文脈行（先頭空白）。空行は空白が省略された文脈行として扱う。
                 let rest = raw.strip_prefix(' ').unwrap_or(raw);
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    old_no: Some(old_no),
-                    new_no: Some(new_no),
-                    text: rest.to_string(),
-                });
+                push_line!(DiffLineKind::Context, Some(old_no), Some(new_no), rest);
                 old_no += 1;
                 new_no += 1;
                 old_left = old_left.saturating_sub(1);
@@ -935,14 +995,9 @@ pub fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
             }
             continue;
         }
-        lines.push(DiffLine {
-            kind: DiffLineKind::Header,
-            old_no: None,
-            new_no: None,
-            text: raw.to_string(),
-        });
+        push_line!(DiffLineKind::Header, None, None, raw);
     }
-    lines
+    (lines, total, added, deleted)
 }
 
 /// `git diff --numstat -z`（ステージ済みは `--cached`）を
@@ -2726,5 +2781,42 @@ mod tests {
         // 削除ファイルの未ステージdiff
         let del_diff = diff_text_side(&del, DiffSide::Worktree).expect("deleted diff");
         assert!(del_diff.contains("-x"), "{del_diff}");
+
+        // 高速版（全体statusなし）も同じ結果になる
+        let root = &status.root;
+        assert_eq!(
+            diff_text_known(root, "memo.txt", DiffSide::Staged, false, None).expect("known staged"),
+            staged_diff
+        );
+        assert_eq!(
+            diff_text_known(root, "memo.txt", DiffSide::Worktree, false, None).expect("known work"),
+            work_diff
+        );
+        assert_eq!(
+            diff_text_known(root, "new.txt", DiffSide::Worktree, true, None)
+                .expect("known untracked"),
+            untracked_diff
+        );
+        assert_eq!(
+            diff_text_known(root, "del.txt", DiffSide::Worktree, false, None)
+                .expect("known deleted"),
+            del_diff
+        );
+        // 不正な相対パスは弾く
+        assert!(diff_text_known(root, "../memo.txt", DiffSide::Worktree, false, None).is_err());
+    }
+
+    #[test]
+    fn parse_unified_diff_limited_counts_all() {
+        let text =
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new1\n+new2\n";
+        let (lines, total, added, deleted) = parse_unified_diff_limited(text, 3);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(total, 8);
+        assert_eq!((added, deleted), (2, 1));
+        // 上限なし版と保持内容が一致する
+        let (all, total_all, _, _) = parse_unified_diff_limited(text, usize::MAX);
+        assert_eq!(all, parse_unified_diff(text));
+        assert_eq!(total_all, 8);
     }
 }

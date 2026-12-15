@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use textio::{Encoding, Newline};
 use translations::{apply_language_pref, format_commit_date, localize_git_message, t, tf};
@@ -528,10 +529,19 @@ struct DiffTabState {
     rel_path: String,
     /// ステージ済み（HEAD vs index）か、未ステージ（index vs 作業ツリー）か
     staged: bool,
-    /// 表示行（上限で切り詰め済み）
-    lines: Vec<git::DiffLine>,
-    /// 各行のシンタックスハイライト開始状態（linesと同数）
+    /// 表示行（上限で切り詰め済み）。ハイライト状態の後計算と共有する
+    lines: Arc<Vec<git::DiffLine>>,
+    /// 各行のシンタックスハイライト開始状態（linesと同数）。
+    /// 行の表示後にバックグラウンドで計算するため、空の間は
+    /// 表示範囲内だけ状態を辿る近似描画になる。
     states: Vec<sagaminote_syntax::State>,
+    /// 未追跡ファイルか（ソース管理の変更一覧から得た既知状態。
+    /// 全体statusを再実行せずdiff取得するためのヒント）
+    untracked: bool,
+    /// リネーム旧パス（同上）
+    orig_path: Option<String>,
+    /// 取得時点の `.git/index` の状態（キャッシュ再利用の判定用）
+    index_stamp: Option<(std::time::SystemTime, u64)>,
     /// 切り詰める前の総行数
     total_lines: usize,
     /// 追加/削除行数（統計表示用）
@@ -822,6 +832,9 @@ struct NoteApp {
     git_busy: Option<&'static str>,
     /// 破棄確認中の変更ファイル（相対パス）
     discard_confirm: Option<String>,
+    /// git操作後にdiffタブ再取得が保留中か（ソース管理の再取得完了時に、
+    /// 新しい変更一覧のヒントでまとめて再取得する）
+    diff_refresh_pending: bool,
     /// グラフで詳細表示中のコミット（logのindex）
     selected_commit: Option<usize>,
     find_open: bool,
@@ -928,6 +941,7 @@ impl NoteApp {
             commit_menu_open: false,
             git_busy: None,
             discard_confirm: None,
+            diff_refresh_pending: false,
             selected_commit: None,
             find_open: false,
             replace_open: false,
@@ -2030,7 +2044,7 @@ impl NoteApp {
             }
             let stamp = file_stamp(&diff.root.join(&diff.rel_path));
             if stamp != diff.stamp {
-                self.fetch_diff_tab(index, cx);
+                self.fetch_diff_tab(index, false, cx);
             }
         }
         for index in 0..self.tabs.len() {
@@ -2719,6 +2733,10 @@ impl NoteApp {
             self.scm_loading = false;
             self.scm_loading_path = None;
             self.selected_commit = None;
+            if self.diff_refresh_pending {
+                self.diff_refresh_pending = false;
+                self.refresh_diff_tabs(cx);
+            }
             return;
         };
         if self.scm_loading && self.scm_loading_path.as_ref() == Some(&path) {
@@ -2766,6 +2784,10 @@ impl NoteApp {
                     this.scm = result;
                     this.scm_loading = false;
                     this.scm_loading_path = None;
+                    if this.diff_refresh_pending {
+                        this.diff_refresh_pending = false;
+                        this.refresh_diff_tabs(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -2829,13 +2851,16 @@ impl NoteApp {
                 }
                 let index = this.active;
                 this.refresh_tab_git(index, cx);
-                this.refresh_diff_tabs(cx);
+                // diffタブはソース管理の再取得完了後、新しい変更一覧の
+                // ヒントでまとめて再取得する（全体statusの二重実行を避ける）
+                this.diff_refresh_pending = true;
                 // ステージ／コミット等で追跡状態が変わりうる
                 this.explorer.ignore_dirty = true;
-                if this.show_scm {
+                if this.show_scm || this.tabs.iter().any(|t| t.is_diff()) {
                     this.refresh_scm(cx);
                 } else {
                     this.scm_stale = true;
+                    this.diff_refresh_pending = false;
                 }
                 cx.notify();
             });
@@ -2953,10 +2978,20 @@ impl NoteApp {
             .map(|diff| diff.root.join(&diff.rel_path))
     }
 
-    /// 変更ファイルのdiffタブを開く（VSCode風。既にあれば再利用して再取得）。
-    fn open_diff(&mut self, rel_path: String, staged: bool, cx: &mut Context<Self>) {
+    /// 変更ファイルのdiffタブを開く（VSCode風。既にあれば再利用）。
+    /// `status`/`orig_path` はソース管理の変更一覧が知っている状態で、
+    /// 全体statusを再実行せずにdiffを取得するためのヒント。
+    fn open_diff(
+        &mut self,
+        rel_path: String,
+        staged: bool,
+        status: char,
+        orig_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(scm) = &self.scm else { return };
         let root = scm.status.root.clone();
+        let untracked = status == 'U';
         if let Some(index) = self.tabs.iter().position(|t| {
             t.diff_tab
                 .as_ref()
@@ -2964,7 +2999,21 @@ impl NoteApp {
         }) {
             self.active = index;
             self.target = FocusTarget::Editor;
-            self.fetch_diff_tab(index, cx);
+            // ファイルもindexも変わっていなければ取得済み内容をそのまま出す
+            let diff = self.tabs[index].diff_tab.as_ref().unwrap();
+            let cached = !diff.loading
+                && !diff.lines.is_empty()
+                && diff.untracked == untracked
+                && diff.orig_path == orig_path
+                && diff.stamp == file_stamp(&root.join(&rel_path))
+                && diff.index_stamp.is_some()
+                && diff.index_stamp == index_stamp(&root);
+            if !cached {
+                let diff = self.tabs[index].diff_tab.as_mut().unwrap();
+                diff.untracked = untracked;
+                diff.orig_path = orig_path;
+                self.fetch_diff_tab(index, true, cx);
+            }
             return;
         }
         let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
@@ -2989,10 +3038,13 @@ impl NoteApp {
             reload_seq: 0,
             diff_tab: Some(DiffTabState {
                 stamp: file_stamp(&root.join(&rel_path)),
+                index_stamp: index_stamp(&root),
                 root,
                 rel_path,
                 staged,
-                lines: Vec::new(),
+                untracked,
+                orig_path,
+                lines: Arc::new(Vec::new()),
                 states: Vec::new(),
                 total_lines: 0,
                 added: 0,
@@ -3017,22 +3069,29 @@ impl NoteApp {
         };
         self.target = FocusTarget::Editor;
         self.status = t("msg.fetching_diff").to_string();
-        self.fetch_diff_tab(index, cx);
+        self.fetch_diff_tab(index, true, cx);
     }
 
     /// diffタブの内容を非同期で取得・解析する（表示行数に上限あり）。
-    fn fetch_diff_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// `known` が真なら変更一覧のヒントで全体statusを省略する
+    /// （クリック時・git操作後の再取得）。外部変更検知からの再取得は
+    /// 追跡状態が変わっている可能性があるため全体statusで確認する。
+    /// ハイライト開始状態は行を表示した後に別途計算する（初回表示を急ぐ）。
+    fn fetch_diff_tab(&mut self, index: usize, known: bool, cx: &mut Context<Self>) {
         let Some(diff) = self.tabs.get(index).and_then(|t| t.diff_tab.as_ref()) else {
             return;
         };
         let root = diff.root.clone();
         let rel_path = diff.rel_path.clone();
         let staged = diff.staged;
-        let path = root.join(&rel_path);
+        let untracked = diff.untracked;
+        let orig_path = diff.orig_path.clone();
         self.tabs[index].diff_tab.as_mut().unwrap().seq += 1;
         let seq = self.tabs[index].diff_tab.as_ref().unwrap().seq;
         self.tabs[index].diff_tab.as_mut().unwrap().loading = true;
         cx.spawn(async move |this, cx| {
+            let fetch_root = root.clone();
+            let fetch_rel = rel_path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -3041,42 +3100,30 @@ impl NoteApp {
                     } else {
                         git::DiffSide::Worktree
                     };
+                    let path = fetch_root.join(&fetch_rel);
                     let stamp = file_stamp(&path);
-                    let text = git::diff_text_side(&path, side)?;
-                    let mut lines = git::parse_unified_diff(&text);
-                    let total_lines = lines.len();
-                    let added = lines
-                        .iter()
-                        .filter(|l| l.kind == git::DiffLineKind::Added)
-                        .count();
-                    let deleted = lines
-                        .iter()
-                        .filter(|l| l.kind == git::DiffLineKind::Deleted)
-                        .count();
-                    lines.truncate(MAX_DIFF_LINES);
-                    // ハイライト開始状態を一度だけ順に計算して保持する
-                    // （描画のたびに先頭から辿らない）。長大行は状態を
-                    // 進めず近似する（エディタ側と同じ方針）。
-                    let language = sagaminote_syntax::language_for_path(&path);
-                    let mut states = Vec::with_capacity(lines.len());
-                    let mut state = sagaminote_syntax::State::normal();
-                    for line in &lines {
-                        states.push(state.clone());
-                        if let Some(language) = language
-                            && matches!(
-                                line.kind,
-                                git::DiffLineKind::Context
-                                    | git::DiffLineKind::Added
-                                    | git::DiffLineKind::Deleted
-                            )
-                            && line.text.chars().count() <= LONG_LINE_CHARS
-                        {
-                            let (_, next) =
-                                sagaminote_syntax::highlight_line(language, &line.text, &state);
-                            state = next;
-                        }
-                    }
-                    Ok::<_, String>((lines, states, total_lines, added, deleted, stamp))
+                    let idx_stamp = index_stamp(&fetch_root);
+                    let text = if known {
+                        git::diff_text_known(
+                            &fetch_root,
+                            &fetch_rel,
+                            side,
+                            untracked,
+                            orig_path.as_deref(),
+                        )?
+                    } else {
+                        git::diff_text_side(&path, side)?
+                    };
+                    let (lines, total_lines, added, deleted) =
+                        git::parse_unified_diff_limited(&text, MAX_DIFF_LINES);
+                    Ok::<_, String>((
+                        Arc::new(lines),
+                        total_lines,
+                        added,
+                        deleted,
+                        stamp,
+                        idx_stamp,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3093,15 +3140,18 @@ impl NoteApp {
                 let diff = tab.diff_tab.as_mut().unwrap();
                 diff.loading = false;
                 match result {
-                    Ok((lines, states, total_lines, added, deleted, stamp)) => {
-                        diff.lines = lines;
-                        diff.states = states;
+                    Ok((lines, total_lines, added, deleted, stamp, idx_stamp)) => {
+                        diff.lines = lines.clone();
+                        diff.states = Vec::new();
                         diff.total_lines = total_lines;
                         diff.added = added;
                         diff.deleted = deleted;
                         diff.stamp = stamp;
+                        diff.index_stamp = idx_stamp;
                         tab.scroll_line = tab.scroll_line.min(diff.lines.len().saturating_sub(1));
                         this.status = tf("msg.diff_title", &[("path", &rel_path)]);
+                        // ハイライト開始状態は表示後にバックグラウンドで計算
+                        this.compute_diff_states(root, rel_path, staged, seq, lines, cx);
                     }
                     Err(e) => {
                         this.status =
@@ -3114,12 +3164,93 @@ impl NoteApp {
         .detach();
     }
 
-    /// 開いているdiffタブをすべて再取得する（git操作後など）。
+    /// diffタブのハイライト開始状態をバックグラウンドで計算する。
+    /// 完了までは表示範囲内だけ状態を辿る近似描画になる。
+    fn compute_diff_states(
+        &mut self,
+        root: PathBuf,
+        rel_path: String,
+        staged: bool,
+        seq: u64,
+        lines: Arc<Vec<git::DiffLine>>,
+        cx: &mut Context<Self>,
+    ) {
+        let path = root.join(&rel_path);
+        cx.spawn(async move |this, cx| {
+            let states = cx
+                .background_executor()
+                .spawn(async move {
+                    let language = sagaminote_syntax::language_for_path(&path);
+                    let mut states = Vec::with_capacity(lines.len());
+                    let mut state = sagaminote_syntax::State::normal();
+                    for line in lines.iter() {
+                        states.push(state.clone());
+                        // 長大行は状態を進めず近似する（エディタ側と同じ方針）。
+                        // バイト数が上限以下なら文字数も上限以下なので数えない。
+                        if let Some(language) = language
+                            && matches!(
+                                line.kind,
+                                git::DiffLineKind::Context
+                                    | git::DiffLineKind::Added
+                                    | git::DiffLineKind::Deleted
+                            )
+                            && (line.text.len() <= LONG_LINE_CHARS
+                                || (line.text.len() <= LONG_LINE_CHARS * 4
+                                    && line.text.chars().count() <= LONG_LINE_CHARS))
+                        {
+                            let (_, next) =
+                                sagaminote_syntax::highlight_line(language, &line.text, &state);
+                            state = next;
+                        }
+                    }
+                    states
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| {
+                    t.diff_tab.as_ref().is_some_and(|d| {
+                        d.root == root
+                            && d.rel_path == rel_path
+                            && d.staged == staged
+                            && d.seq == seq
+                    })
+                }) {
+                    tab.diff_tab.as_mut().unwrap().states = states;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 開いているdiffタブをすべて再取得する（ソース管理の再取得完了後）。
+    /// 変更一覧の最新ヒントに合わせてから取得する。
     fn refresh_diff_tabs(&mut self, cx: &mut Context<Self>) {
         for index in 0..self.tabs.len() {
-            if self.tabs[index].is_diff() {
-                self.fetch_diff_tab(index, cx);
+            if !self.tabs[index].is_diff() {
+                continue;
             }
+            if let Some(scm) = &self.scm {
+                let diff = self.tabs[index].diff_tab.as_ref().unwrap();
+                let entry = scm
+                    .status
+                    .changes
+                    .iter()
+                    .find(|c| c.rel_path == diff.rel_path && c.staged == diff.staged);
+                let diff = self.tabs[index].diff_tab.as_mut().unwrap();
+                match entry {
+                    Some(entry) => {
+                        diff.untracked = entry.status == 'U';
+                        diff.orig_path = entry.orig_path.clone();
+                    }
+                    None => {
+                        // 変更がなくなった（コミット済み等）。通常のdiffとして取る
+                        diff.untracked = false;
+                        diff.orig_path = None;
+                    }
+                }
+            }
+            self.fetch_diff_tab(index, true, cx);
         }
     }
 
@@ -6361,6 +6492,12 @@ impl NoteApp {
 fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
+}
+
+/// `.git/index` の状態（ステージ操作の検知用）。worktree等で
+/// `.git` がファイルの場合は解決せず None（キャッシュ再利用しない）。
+fn index_stamp(root: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    file_stamp(&root.join(".git").join("index"))
 }
 
 /// トークン種別ごとの色（ダーク／ライト）。
