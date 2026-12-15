@@ -259,6 +259,29 @@ pub fn font_px(row_spacing: f32) -> f32 {
     (row_spacing * 1.8).clamp(2.4, 3.0)
 }
 
+/// 表示範囲の枠の高さ（px）。最小12pxを確保し、内容全体と
+/// ミニマップ自体の高さを超えない。
+fn frame_height(visible_lines: usize, total_lines: usize, height: f32) -> f32 {
+    let px = line_px(total_lines, height);
+    (visible_lines.max(1) as f32 * px)
+        .max(12.0)
+        .min(content_height(total_lines, height).max(12.0))
+        .min(height.max(0.0))
+}
+
+/// 枠が動ける範囲（px）。枠の下端が内容（またはミニマップ）の
+/// 下端にちょうど合う位置まで。最小高さで枠が比例より大きい
+/// 大きなファイルでは、単純な `scroll_line * line_px` だと
+/// 末尾で枠が下にはみ出して見切れるため、移動範囲で割り振る。
+fn frame_travel(visible_lines: usize, total_lines: usize, height: f32) -> f32 {
+    let content = content_height(total_lines, height).min(height.max(0.0));
+    (content - frame_height(visible_lines, total_lines, height)).max(0.0)
+}
+
+fn max_scroll_line(visible_lines: usize, total_lines: usize) -> usize {
+    total_lines.saturating_sub(visible_lines.max(1).min(total_lines))
+}
+
 /// 現在の表示範囲の枠（Y座標と高さ、px）。
 pub fn viewport_frame(
     scroll_line: usize,
@@ -266,17 +289,24 @@ pub fn viewport_frame(
     total_lines: usize,
     height: f32,
 ) -> (f32, f32) {
-    let px = line_px(total_lines, height);
-    let y = scroll_line.min(total_lines) as f32 * px;
-    let frame_height = (visible_lines.max(1) as f32 * px)
-        .max(12.0)
-        .min(content_height(total_lines, height).max(12.0));
-    (y, frame_height)
+    let frame_height = frame_height(visible_lines, total_lines, height);
+    let max_scroll = max_scroll_line(visible_lines, total_lines);
+    if max_scroll == 0 {
+        return (0.0, frame_height);
+    }
+    // ホイール等で最大スクロールを超えている場合は末尾に張り付ける
+    let fraction = (scroll_line.min(max_scroll) as f32) / max_scroll as f32;
+    (
+        fraction * frame_travel(visible_lines, total_lines, height),
+        frame_height,
+    )
 }
 
 /// ポインタY座標からスクロール先の行を求める。
 /// `grab_offset` は枠の先頭から掴んだ位置までの距離（px）。
 /// クリック時は枠の高さの半分を渡すと、クリック位置が中央に来る。
+/// [`viewport_frame`] の逆変換になるよう、枠の移動範囲で割り振る
+/// （でないと末尾付近を掴んだ瞬間に表示が跳ねる）。
 pub fn scroll_for_y(
     y: f32,
     grab_offset: f32,
@@ -288,13 +318,19 @@ pub fn scroll_for_y(
     if px <= 0.0 {
         return 0;
     }
-    let max_scroll = total_lines.saturating_sub(visible_lines.max(1).min(total_lines));
-    let line = ((y - grab_offset) / px).round();
-    if line <= 0.0 {
-        0
-    } else {
-        (line as usize).min(max_scroll)
+    let max_scroll = max_scroll_line(visible_lines, total_lines);
+    let travel = frame_travel(visible_lines, total_lines, height);
+    if travel <= 0.0 {
+        // 枠が内容全体を覆う等で移動範囲がない場合は比例換算に落とす
+        let line = ((y - grab_offset) / px).round();
+        return if line <= 0.0 {
+            0
+        } else {
+            (line as usize).min(max_scroll)
+        };
     }
+    let fraction = ((y - grab_offset) / travel).clamp(0.0, 1.0);
+    (fraction * max_scroll as f32).round() as usize
 }
 
 // ---------- 検索マーカー ----------
@@ -455,15 +491,20 @@ mod tests {
 
     #[test]
     fn geometry_roundtrip() {
-        // 大きいファイル: 全体がちょうど収まる
+        // 大きいファイル: 枠は最小高さ12pxで、移動範囲588pxに割り振る
         let (y, h) = viewport_frame(5_000, 50, 10_000, 600.0);
-        assert!((y - 300.0).abs() < 0.01);
-        assert!(h >= 12.0);
-        assert_eq!(scroll_for_y(300.0, 0.0, 50, 10_000, 600.0), 5_000);
-        // クリック位置が枠の中央に来る（枠は最小高さ12pxで頭打ち）
-        let (_, frame_h) = viewport_frame(0, 50, 10_000, 600.0);
-        assert_eq!(frame_h, 12.0);
-        assert_eq!(scroll_for_y(300.0, frame_h / 2.0, 50, 10_000, 600.0), 4_900);
+        assert_eq!(h, 12.0);
+        assert!((y - 5_000.0 / 9_950.0 * 588.0).abs() < 0.01);
+        // 枠を掴んで動かす変換は viewport_frame の逆変換
+        assert_eq!(scroll_for_y(y, 0.0, 50, 10_000, 600.0), 5_000);
+        // 中央クリックでは表示範囲の中央が文書の中央に来る
+        assert_eq!(scroll_for_y(300.0, h / 2.0, 50, 10_000, 600.0), 4_975);
+        // 末尾では枠の下端がミニマップの下端にちょうど合う（見切れない）
+        let (y, h) = viewport_frame(9_950, 50, 10_000, 600.0);
+        assert!((y + h - 600.0).abs() < 0.01);
+        // ホイールで最大スクロールを超えても枠は末尾に張り付く
+        let (y_over, _) = viewport_frame(9_999, 50, 10_000, 600.0);
+        assert!((y_over - y).abs() < 0.01);
         // 末尾を超えない
         assert_eq!(scroll_for_y(10_000.0, 0.0, 50, 10_000, 600.0), 9_950);
         assert_eq!(scroll_for_y(-100.0, 0.0, 50, 10_000, 600.0), 0);

@@ -546,6 +546,9 @@ struct DiffTabState {
     index_stamp: Option<(std::time::SystemTime, u64)>,
     /// 切り詰める前の総行数
     total_lines: usize,
+    /// 表示行の最大文字数（上限付き）。横スクロールバーのつまみ計算用に
+    /// 取得時に1回だけ数える（描画のたびに全行を数え直さない）。
+    max_cols: usize,
     /// 追加/削除行数（統計表示用）
     added: usize,
     deleted: usize,
@@ -3121,6 +3124,7 @@ impl NoteApp {
                 lines: Arc::new(Vec::new()),
                 states: Vec::new(),
                 total_lines: 0,
+                max_cols: 0,
                 added: 0,
                 deleted: 0,
                 loading: true,
@@ -3190,9 +3194,17 @@ impl NoteApp {
                     };
                     let (lines, total_lines, added, deleted) =
                         git::parse_unified_diff_limited(&text, MAX_DIFF_LINES);
+                    // 長大行でも上限で頭打ち（横スクロール量の見積もり用）。
+                    // 数えるのも上限までで止める。
+                    let max_cols = lines
+                        .iter()
+                        .map(|l| l.text.chars().take(10_000).count())
+                        .max()
+                        .unwrap_or(0);
                     Ok::<_, String>((
                         Arc::new(lines),
                         total_lines,
+                        max_cols,
                         added,
                         deleted,
                         stamp,
@@ -3214,10 +3226,11 @@ impl NoteApp {
                 let diff = tab.diff_tab.as_mut().unwrap();
                 diff.loading = false;
                 match result {
-                    Ok((lines, total_lines, added, deleted, stamp, idx_stamp)) => {
+                    Ok((lines, total_lines, max_cols, added, deleted, stamp, idx_stamp)) => {
                         diff.lines = lines.clone();
                         diff.states = Vec::new();
                         diff.total_lines = total_lines;
+                        diff.max_cols = max_cols;
                         diff.added = added;
                         diff.deleted = deleted;
                         diff.stamp = stamp;
@@ -3256,9 +3269,16 @@ impl NoteApp {
                 .spawn(async move {
                     let language = sagaminote_syntax::language_for_path(&path);
                     let mut states = Vec::with_capacity(lines.len());
-                    let mut state = sagaminote_syntax::State::normal();
+                    // 旧ファイル側と新ファイル側で状態を分けて進める。
+                    // 1つで共有すると、削除行の `/*` が後続の文脈行まで
+                    // コメント色にしたり、その逆が起きる。
+                    let mut old_state = sagaminote_syntax::State::normal();
+                    let mut new_state = sagaminote_syntax::State::normal();
                     for line in lines.iter() {
-                        states.push(state.clone());
+                        states.push(match line.kind {
+                            git::DiffLineKind::Deleted => old_state.clone(),
+                            _ => new_state.clone(),
+                        });
                         // 長大行は状態を進めず近似する（エディタ側と同じ方針）。
                         // バイト数が上限以下なら文字数も上限以下なので数えない。
                         if let Some(language) = language
@@ -3272,9 +3292,31 @@ impl NoteApp {
                                 || (line.text.len() <= LONG_LINE_CHARS * 4
                                     && line.text.chars().count() <= LONG_LINE_CHARS))
                         {
-                            let (_, next) =
-                                sagaminote_syntax::highlight_line(language, &line.text, &state);
-                            state = next;
+                            match line.kind {
+                                git::DiffLineKind::Added => {
+                                    let (_, next) = sagaminote_syntax::highlight_line(
+                                        language, &line.text, &new_state,
+                                    );
+                                    new_state = next;
+                                }
+                                git::DiffLineKind::Deleted => {
+                                    let (_, next) = sagaminote_syntax::highlight_line(
+                                        language, &line.text, &old_state,
+                                    );
+                                    old_state = next;
+                                }
+                                _ => {
+                                    // 文脈行は両側に存在するので両方進める
+                                    let (_, next_old) = sagaminote_syntax::highlight_line(
+                                        language, &line.text, &old_state,
+                                    );
+                                    let (_, next_new) = sagaminote_syntax::highlight_line(
+                                        language, &line.text, &new_state,
+                                    );
+                                    old_state = next_old;
+                                    new_state = next_new;
+                                }
+                            }
                         }
                     }
                     states
@@ -4581,12 +4623,20 @@ impl NoteApp {
     }
 
     /// IME登録用canvas。エディタ／検索・置換欄／コミットメッセージ欄に重ねて使う。
-    /// GPUIは最後に登録されたハンドラだけを有効にするため、入力対象の欄にだけ置き、
-    /// エディタ側は対象がエディタのときだけ登録する（boundsが欄の矩形になり、
-    /// 変換候補ウィンドウも欄の近くに出る）。
+    /// GPUIは最後に登録されたハンドラだけを有効にするため、入力対象の欄にだけ
+    /// `register_input` を立てて登録する（boundsが欄の矩形になり、変換候補
+    /// ウィンドウも欄の近くに出る）。
     /// `track_bounds` がtrueのときだけエディタ領域としてboundsを記録する
     /// （コミット欄側で上書きするとクリック位置変換が壊れるため）。
-    fn ime_canvas(&self, cx: &mut Context<Self>, track_bounds: bool) -> impl IntoElement + use<> {
+    /// エディタ側は入力対象でない間もbounds記録だけは続ける。検索バーが
+    /// 開いてエディタが縮んだ直後に古いboundsが残ると、ミニマップの
+    /// 表示枠・スクロールバー・最初のクリック位置がずれるため。
+    fn ime_canvas(
+        &self,
+        cx: &mut Context<Self>,
+        track_bounds: bool,
+        register_input: bool,
+    ) -> impl IntoElement + use<> {
         let focus = self.focus.clone();
         let entity = cx.entity();
         let bounds_cell = self.editor_bounds.clone();
@@ -4597,7 +4647,13 @@ impl NoteApp {
                 }
             },
             move |bounds, _, window, cx| {
-                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                if register_input {
+                    window.handle_input(
+                        &focus,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+                }
             },
         )
         .absolute()
@@ -5770,7 +5826,7 @@ impl NoteApp {
             };
             // 入力対象のときだけIME登録用canvasを重ねる（コミット欄と同じ方式）
             let ime = if active {
-                Some(self.ime_canvas(cx, false))
+                Some(self.ime_canvas(cx, false, true))
             } else {
                 None
             };
@@ -6004,13 +6060,8 @@ impl NoteApp {
     /// rope の集計から O(1) で取る（全行走査はしない）。
     fn editor_max_cols(&self) -> usize {
         match &self.tab().diff_tab {
-            // 長大行でも上限で頭打ち（横スクロール量の見積もり用）
-            Some(diff) => diff
-                .lines
-                .iter()
-                .map(|l| l.text.chars().count().min(10_000))
-                .max()
-                .unwrap_or(0),
+            // 取得時に数えた値を再利用する（描画のたびに全行を走査しない）
+            Some(diff) => diff.max_cols,
             None => self.tab().buffer.max_line_chars(),
         }
     }
@@ -6418,11 +6469,10 @@ impl NoteApp {
                 )
             })
             .when(!tab.loading, |el| el.child(lines))
-            // 検索・置換・コミット欄が入力対象のときはIME登録をそちらへ譲る
-            // （最後に登録されたハンドラだけが有効になるため）
-            .when(self.target == FocusTarget::Editor, |el| {
-                el.child(self.ime_canvas(cx, true))
-            })
+            // bounds記録は常に行い、IME登録だけ入力対象のときに限る
+            // （検索・置換・コミット欄が入力対象のときはそちらへ譲る。
+            // 最後に登録されたハンドラだけが有効になるため）
+            .child(self.ime_canvas(cx, true, self.target == FocusTarget::Editor))
             // 横スクロールバー（オーバーレイ。IME canvasより上に置く）
             .child(scrollbar::render_bar(
                 self,
@@ -6516,9 +6566,12 @@ impl NoteApp {
                 palette.text,
                 &|kind| token_color(kind, dark, palette),
             )),
-            search_key: search_key.clone(),
+            // マーカーは空で作るので、キーは実在しない値（バッファID 0）に
+            // しておき、直後の判定で必ず計算させる。現在のキーを入れると
+            // 初回描画時の検索／diffマーカーが空のまま固定されてしまう。
+            search_key: (0, 0, String::new(), false, false),
             search_lines: Rc::new(Vec::new()),
-            diff_key,
+            diff_key: (0, 0, 0),
             diff_markers: Rc::new(Vec::new()),
         });
         if entry.data_key != data_key {

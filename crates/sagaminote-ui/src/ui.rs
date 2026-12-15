@@ -1766,7 +1766,9 @@ pub fn render_scm_panel(
                     )
                 })
         })
-        .when(commit_focused, |el| el.child(app.ime_canvas(cx, false)));
+        .when(commit_focused, |el| {
+            el.child(app.ime_canvas(cx, false, true))
+        });
 
     // コミットボタン（Fluent風ピル型、∨でコミットしてプッシュ／同期）
     let commit_button = div()
@@ -2475,8 +2477,11 @@ pub fn render_diff_tab(
         );
     }
 
-    // ハイライト開始状態が未計算の間は、表示範囲の先頭から状態を辿る
-    let mut carry_state = sagaminote_syntax::State::normal();
+    // ハイライト開始状態が未計算の間は、表示範囲の先頭から状態を辿る。
+    // 計算済み状態と同じく旧／新で分ける（削除行のコメント開始等が
+    // 文脈行へ漏れないように）。
+    let mut carry_old = sagaminote_syntax::State::normal();
+    let mut carry_new = sagaminote_syntax::State::normal();
     for index in start..end {
         let line = &diff.lines[index];
         let (bg, sign, sign_color) = match line.kind {
@@ -2501,18 +2506,29 @@ pub fn render_diff_tab(
                 DiffLineKind::Context | DiffLineKind::Added | DiffLineKind::Deleted
             )
         {
-            let state = diff
-                .states
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| carry_state.clone());
+            let state = diff.states.get(index).cloned().unwrap_or_else(|| {
+                if line.kind == DiffLineKind::Deleted {
+                    carry_old.clone()
+                } else {
+                    carry_new.clone()
+                }
+            });
             let (source, base_col) = if line.text.len() <= LONG_LINE_CHARS * 4 {
                 (line.text.as_str(), 0usize)
             } else {
                 (window_text.as_str(), col_offset)
             };
             let (tokens, next_state) = sagaminote_syntax::highlight_line(language, source, &state);
-            carry_state = next_state;
+            match line.kind {
+                DiffLineKind::Added => carry_new = next_state,
+                DiffLineKind::Deleted => carry_old = next_state,
+                _ => {
+                    // 文脈行は両側に存在する。未計算時の近似では
+                    // 表示用に辿った状態を両方へ引き継ぐ。
+                    carry_old = next_state.clone();
+                    carry_new = next_state;
+                }
+            }
             let window_chars = window_text.chars().count();
             let mut char_pos = base_col;
             for token in tokens {
@@ -2528,7 +2544,10 @@ pub fn render_diff_tab(
                     break;
                 }
                 let from = col_offset.saturating_sub(token_start);
-                let take = token_chars - from;
+                // 表示窓の右端で切る（長い文字列トークン等を窓の外まで
+                // 描画・シェイプしないため）
+                let window_left = (col_offset + window_chars).saturating_sub(token_start + from);
+                let take = (token_chars - from).min(window_left);
                 let piece: String = token_text.chars().skip(from).take(take).collect();
                 if !piece.is_empty() {
                     segments.push((piece, token_color(token.kind, !light, palette)));

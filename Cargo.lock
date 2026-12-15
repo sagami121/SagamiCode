@@ -4642,6 +4642,7 @@ name = "sagaminote-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "libc",
  "raw-window-handle",
  "sagaminote-config",
  "sagaminote-core",

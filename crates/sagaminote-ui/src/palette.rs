@@ -728,7 +728,7 @@ pub fn render_palette(
                                     ),
                             )
                             .when(app.target == FocusTarget::Palette, |el| {
-                                el.child(app.ime_canvas(cx, false))
+                                el.child(app.ime_canvas(cx, false, true))
                             }),
                     )
                     .child(list),

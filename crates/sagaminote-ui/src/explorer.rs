@@ -857,7 +857,7 @@ fn render_input_row(
                     palette,
                     active && app.caret_visible(),
                 ))
-                .when(active, |el| el.child(app.ime_canvas(cx, false))),
+                .when(active, |el| el.child(app.ime_canvas(cx, false, true))),
         )
 }
 
