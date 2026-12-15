@@ -48,6 +48,8 @@ pub struct Config {
     pub syntax_highlight: bool,
     /// UIアニメーション（パネル・メニュー等の開閉）を有効にするか
     pub animations: bool,
+    /// ミニマップ（エディタ右端の縮小表示）を表示するか
+    pub show_minimap: bool,
     /// UI言語（"system" / "ja" / "en" / "zh-CN" / "ko"。"system" はシステム言語に従う）
     pub language: String,
     /// 最近使ったコマンドパレットのコマンドID（新しい順、最大10件）
@@ -74,6 +76,7 @@ impl Default for Config {
             restore_session: true,
             syntax_highlight: true,
             animations: true,
+            show_minimap: true,
             language: "system".to_string(),
             recent_commands: Vec::new(),
             recent: Vec::new(),
@@ -135,6 +138,7 @@ pub fn load() -> Config {
                     "restore_session" => config.restore_session = value == "true",
                     "syntax_highlight" => config.syntax_highlight = value == "true",
                     "animations" => config.animations = value == "true",
+                    "show_minimap" => config.show_minimap = value == "true",
                     "language" => {
                         if matches!(value, "system" | "ja" | "en" | "zh-CN" | "ko") {
                             config.language = value.to_string();
@@ -165,7 +169,7 @@ pub fn save(config: &Config) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut text = format!(
-        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\nsyntax_highlight={}\nanimations={}\nlanguage={}\n",
+        "dark={}\nfont_size={}\nshow_line_numbers={}\nword_wrap={}\nautosave={}\nautosave_secs={}\ngit_auto_commit={}\nsave_encoding={}\nshow_source_control={}\nshow_explorer={}\nexplorer_root={}\npanel_width={}\nrestore_session={}\nsyntax_highlight={}\nanimations={}\nshow_minimap={}\nlanguage={}\n",
         config.dark,
         config.font_size,
         config.show_line_numbers,
@@ -181,6 +185,7 @@ pub fn save(config: &Config) -> std::io::Result<()> {
         config.restore_session,
         config.syntax_highlight,
         config.animations,
+        config.show_minimap,
         config.language
     );
     for command in config.recent_commands.iter().take(RECENT_MAX) {

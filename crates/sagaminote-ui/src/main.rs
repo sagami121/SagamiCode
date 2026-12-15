@@ -5,6 +5,7 @@
 mod anim;
 mod explorer;
 mod file_dialog;
+mod minimap;
 mod palette;
 mod preview;
 mod scrollbar;
@@ -33,7 +34,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollDelta, ScrollWheelEvent, SharedString, Styled, StyledText, TextRun,
     TitlebarOptions, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowOptions, canvas, div, prelude::*, px, rgb, size, svg,
+    WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, rgb, size, svg,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -507,6 +508,7 @@ enum MenuAction {
     Settings,
     ToggleHighlight,
     ToggleAnimations,
+    ToggleMinimap,
     CommandPalette,
     FilePalette,
     /// 言語切替（設定値: "system" / "ja" / "en" / "zh-CN" / "ko"）
@@ -602,6 +604,28 @@ struct HighlightCache {
 }
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
+
+/// ミニマップの幅（px）。左端のマーカー帯を含む。
+const MINIMAP_WIDTH: f32 = 88.0;
+/// ミニマップ内のコード帯の開始X（px、マーカー帯の右）。
+const MINIMAP_CODE_X: f32 = 10.0;
+/// ミニマップの表示幅1単位あたりのpx（半角1文字分）。
+const MINIMAP_CHAR_PX: f32 = 0.9;
+
+/// ミニマップの描画データとマーカーのキャッシュ。
+/// データはバッファ版番号、検索マーカーはクエリ、diffマーカーは
+/// 変更行集合の指紋で再利用を判定する。
+struct MinimapCache {
+    /// （バッファID, 版番号, ダークか, ハイライトONか, 言語）
+    data_key: (u64, u64, bool, bool, Option<sagaminote_syntax::Language>),
+    data: Rc<minimap::MinimapData>,
+    /// （バッファID, 版番号, クエリ, 大文字小文字区別, 検索バー表示中か）
+    search_key: (u64, u64, String, bool, bool),
+    search_lines: Rc<Vec<usize>>,
+    /// （バッファID, 変更行数, 指紋）
+    diff_key: (u64, usize, u64),
+    diff_markers: Rc<Vec<(usize, DiffKind)>>,
+}
 
 /// これより長い行は「長大行」として扱い、ハイライトは表示範囲だけを
 /// 切り出して行う（行全体のトークン化をしない）。改行なし1行JSON
@@ -902,6 +926,12 @@ struct NoteApp {
     anim_ticker_running: bool,
     /// ハイライトの行開始状態キャッシュ（チェックポイント＋表示ウィンドウ）
     highlight_cache: std::cell::RefCell<Option<HighlightCache>>,
+    /// ミニマップの描画データ／マーカーのキャッシュ
+    minimap_cache: std::cell::RefCell<Option<MinimapCache>>,
+    /// ミニマップ領域のbounds（クリック位置→行変換用、canvasで更新）
+    minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// ミニマップをドラッグ中か（枠先頭からの掴み位置オフセットpx）
+    minimap_drag: Option<f32>,
 }
 
 impl NoteApp {
@@ -990,6 +1020,9 @@ impl NoteApp {
             toggle_anims: HashMap::new(),
             anim_ticker_running: false,
             highlight_cache: std::cell::RefCell::new(None),
+            minimap_cache: std::cell::RefCell::new(None),
+            minimap_bounds: Rc::new(Cell::new(Bounds::default())),
+            minimap_drag: None,
         };
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
         // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
@@ -3928,6 +3961,21 @@ impl NoteApp {
                     &[("state", if self.config.animations { "ON" } else { "OFF" })],
                 );
             }
+            MenuAction::ToggleMinimap => {
+                self.config.show_minimap = !self.config.show_minimap;
+                self.save_config();
+                self.status = tf(
+                    "msg.minimap_state",
+                    &[(
+                        "state",
+                        if self.config.show_minimap {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                    )],
+                );
+            }
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
             MenuAction::SetLanguage(pref) => self.set_language(pref),
@@ -5500,6 +5548,12 @@ impl NoteApp {
                     self.config.syntax_highlight,
                     MenuAction::ToggleHighlight,
                 )),
+                Some((
+                    t("common.minimap"),
+                    "",
+                    self.config.show_minimap,
+                    MenuAction::ToggleMinimap,
+                )),
                 None,
                 Some((
                     t("common.command_palette"),
@@ -5960,6 +6014,7 @@ impl NoteApp {
     fn editor_scrollbar_geoms(
         &self,
         gutter_width: f32,
+        minimap_shown: bool,
     ) -> (Option<scrollbar::BarGeom>, Option<scrollbar::BarGeom>) {
         let bounds = self.editor_bounds.get();
         let width = f32::from(bounds.size.width);
@@ -5982,7 +6037,8 @@ impl NoteApp {
         let need_v = total_lines > visible_rows;
         let need_h = max_cols > visible_cols;
         let v_end = if need_h { 14.0 } else { 2.0 };
-        let h_end = if need_v { 14.0 } else { 2.0 };
+        // ミニマップ表示時は横バーがミニマップ手前で終わるので角の余白は不要
+        let h_end = if need_v && !minimap_shown { 14.0 } else { 2.0 };
         let vertical = scrollbar::BarGeom::from_content(
             f32::from(bounds.origin.y) + 2.0,
             height - 2.0 - v_end,
@@ -6308,9 +6364,10 @@ impl NoteApp {
             );
         }
 
-        let (v_bar, h_bar) = self.editor_scrollbar_geoms(gutter_width);
+        let minimap_shown = self.config.show_minimap && !tab.loading;
+        let (v_bar, h_bar) = self.editor_scrollbar_geoms(gutter_width, minimap_shown);
 
-        div()
+        let editor = div()
             .id("editor")
             .relative()
             .flex_1()
@@ -6357,7 +6414,26 @@ impl NoteApp {
             .when(self.target == FocusTarget::Editor, |el| {
                 el.child(self.ime_canvas(cx, true))
             })
-            // スクロールバー（オーバーレイ。IME canvasより上に置く）
+            // 横スクロールバー（オーバーレイ。IME canvasより上に置く）
+            .child(scrollbar::render_bar(
+                self,
+                scrollbar::ScrollTarget::EditorHorizontal,
+                h_bar,
+                palette,
+                cx,
+            ));
+        // ミニマップはエディタの右、縦スクロールバーはそのさらに右端に重ねる
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .child(editor)
+            .when(minimap_shown, |el| {
+                el.child(self.render_minimap(palette, cx))
+            })
             .child(scrollbar::render_bar(
                 self,
                 scrollbar::ScrollTarget::EditorVertical,
@@ -6365,13 +6441,303 @@ impl NoteApp {
                 palette,
                 cx,
             ))
-            .child(scrollbar::render_bar(
-                self,
-                scrollbar::ScrollTarget::EditorHorizontal,
-                h_bar,
-                palette,
-                cx,
-            ))
+    }
+
+    /// エディタ領域の高さから求めた可視行数（スクロールバー・ミニマップ用）。
+    fn editor_visible_rows(&self) -> usize {
+        let height = f32::from(self.editor_bounds.get().size.height);
+        if height <= 0.0 {
+            return self.visible_lines();
+        }
+        (((height - 4.0) / self.line_height()).floor() as usize).max(1)
+    }
+
+    /// ミニマップの描画データとマーカー（キャッシュ付き）。
+    fn minimap_render_data(
+        &self,
+        palette: Palette,
+    ) -> (
+        Rc<minimap::MinimapData>,
+        Rc<Vec<usize>>,
+        Rc<Vec<(usize, DiffKind)>>,
+    ) {
+        let tab = self.tab();
+        let dark = self.config.dark;
+        let language = if self.config.syntax_highlight {
+            tab.path
+                .as_ref()
+                .and_then(|path| sagaminote_syntax::language_for_path(path))
+                .filter(|lang| *lang != sagaminote_syntax::Language::PlainText)
+        } else {
+            None
+        };
+        let data_key = (
+            tab.buffer.id(),
+            tab.buffer.version(),
+            dark,
+            self.config.syntax_highlight,
+            language,
+        );
+        let search_key = (
+            tab.buffer.id(),
+            tab.buffer.version(),
+            self.search_query.clone(),
+            self.case_sensitive,
+            self.find_open,
+        );
+        // diffマーカーの指紋（変更行集合が変わればほぼ確実に変わる）
+        let mut fingerprint = 0u64;
+        for (line, kind) in &tab.diff {
+            let kind_bits = match kind {
+                DiffKind::Added => 1u64,
+                DiffKind::Modified => 2,
+                DiffKind::Deleted => 3,
+            };
+            fingerprint = fingerprint
+                .wrapping_add((*line as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ kind_bits);
+        }
+        let diff_key = (tab.buffer.id(), tab.diff.len(), fingerprint);
+
+        let mut cache = self.minimap_cache.borrow_mut();
+        let entry = cache.get_or_insert_with(|| MinimapCache {
+            data_key,
+            data: Rc::new(minimap::build(
+                &tab.buffer,
+                language,
+                palette.text,
+                &|kind| token_color(kind, dark, palette),
+            )),
+            search_key: search_key.clone(),
+            search_lines: Rc::new(Vec::new()),
+            diff_key,
+            diff_markers: Rc::new(Vec::new()),
+        });
+        if entry.data_key != data_key {
+            entry.data = Rc::new(minimap::build(
+                &tab.buffer,
+                language,
+                palette.text,
+                &|kind| token_color(kind, dark, palette),
+            ));
+            entry.data_key = data_key;
+        }
+        if entry.search_key != search_key {
+            entry.search_lines = Rc::new(if self.find_open && !self.search_query.is_empty() {
+                minimap::search_marker_lines(&tab.buffer, &self.search_query, self.case_sensitive)
+            } else {
+                Vec::new()
+            });
+            entry.search_key = search_key;
+        }
+        if entry.diff_key != diff_key {
+            let mut markers: Vec<(usize, DiffKind)> =
+                tab.diff.iter().map(|(line, kind)| (*line, *kind)).collect();
+            markers.sort_unstable_by_key(|(line, _)| *line);
+            entry.diff_markers = Rc::new(markers);
+            entry.diff_key = diff_key;
+        }
+        (
+            entry.data.clone(),
+            entry.search_lines.clone(),
+            entry.diff_markers.clone(),
+        )
+    }
+
+    /// ミニマップ（エディタ右端の縮小表示）。描画は canvas の
+    /// paint_quad のみで、行ごとに GPUI 要素は作らない。
+    fn render_minimap(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (data, search_lines, diff_markers) = self.minimap_render_data(palette);
+        let scroll_line = self.tab().scroll_line;
+        let visible_rows = self.editor_visible_rows();
+        let bounds_cell = self.minimap_bounds.clone();
+        let text_color = palette.text;
+
+        div()
+            .id("minimap")
+            .relative()
+            .w(px(MINIMAP_WIDTH))
+            .flex_shrink_0()
+            .min_h_0()
+            .bg(rgb(palette.editor))
+            .border_l_1()
+            .border_color(rgb(palette.border))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    this.show_recent = false;
+                    this.begin_minimap_drag(event, cx);
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                this.on_editor_scroll(event, cx);
+            }))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    move |bounds, _, window, _| {
+                        let width = f32::from(bounds.size.width);
+                        let height = f32::from(bounds.size.height);
+                        let total = data.total_lines;
+                        let line_px = minimap::line_px(total, height);
+                        if line_px <= 0.0 || width <= 0.0 {
+                            return;
+                        }
+                        let origin_x = f32::from(bounds.origin.x);
+                        let origin_y = f32::from(bounds.origin.y);
+                        // コード帯は右端のスクロールバー帯（12px）を避ける
+                        let code_right = origin_x + width - 14.0;
+                        let row_px = line_px * data.stride as f32;
+                        let bar_height = if row_px >= 2.0 {
+                            (row_px - 1.0).clamp(1.0, 2.5)
+                        } else {
+                            row_px.max(0.5)
+                        };
+                        for row in &data.rows {
+                            let y = origin_y + minimap::line_to_y(row.line, total, height);
+                            if y > origin_y + height {
+                                break;
+                            }
+                            for segment in &row.segments {
+                                let x = origin_x + MINIMAP_CODE_X + segment.start * MINIMAP_CHAR_PX;
+                                if x >= code_right {
+                                    continue;
+                                }
+                                let w = ((segment.end - segment.start) * MINIMAP_CHAR_PX)
+                                    .max(1.0)
+                                    .min(code_right - x);
+                                let alpha = if segment.color == text_color {
+                                    0x99
+                                } else {
+                                    0xe6
+                                };
+                                window.paint_quad(gpui::fill(
+                                    Bounds {
+                                        origin: point(px(x), px(y)),
+                                        size: size(px(w), px(bar_height)),
+                                    },
+                                    gpui::rgba((segment.color << 8) | alpha),
+                                ));
+                            }
+                        }
+                        // diffマーカー（左端の帯）。同じピクセル行は1つに間引く
+                        let marker_height = (line_px * data.stride as f32).clamp(2.0, 4.0);
+                        let mut last_bucket = [i32::MIN; 3];
+                        for (line, kind) in diff_markers.iter() {
+                            let (index, color) = match kind {
+                                DiffKind::Added => (0, 0x2ea043),
+                                DiffKind::Modified => (1, 0xd29922),
+                                DiffKind::Deleted => (2, 0xf85149),
+                            };
+                            let y = origin_y + minimap::line_to_y(*line, total, height);
+                            let bucket = (y / 2.0) as i32;
+                            if bucket == last_bucket[index] {
+                                continue;
+                            }
+                            last_bucket[index] = bucket;
+                            window.paint_quad(gpui::fill(
+                                Bounds {
+                                    origin: point(px(origin_x + 1.0), px(y)),
+                                    size: size(px(3.0), px(marker_height)),
+                                },
+                                gpui::rgba((color << 8) | 0xff),
+                            ));
+                        }
+                        // 検索ヒットマーカー（黄色）
+                        let mut last_bucket = i32::MIN;
+                        for line in search_lines.iter() {
+                            let y = origin_y + minimap::line_to_y(*line, total, height);
+                            let bucket = (y / 2.0) as i32;
+                            if bucket == last_bucket {
+                                continue;
+                            }
+                            last_bucket = bucket;
+                            window.paint_quad(gpui::fill(
+                                Bounds {
+                                    origin: point(px(origin_x + 5.0), px(y)),
+                                    size: size(px(3.0), px(marker_height)),
+                                },
+                                gpui::rgba(0xe8c547ff),
+                            ));
+                        }
+                        // 現在の表示範囲の枠
+                        let (frame_y, frame_height) =
+                            minimap::viewport_frame(scroll_line, visible_rows, total, height);
+                        window.paint_quad(gpui::quad(
+                            Bounds {
+                                origin: point(px(origin_x + 0.5), px(origin_y + frame_y)),
+                                size: size(px(width - 1.0), px(frame_height)),
+                            },
+                            px(2.0),
+                            gpui::rgba((text_color << 8) | 0x14),
+                            px(1.0),
+                            gpui::rgba((text_color << 8) | 0x40),
+                            gpui::BorderStyle::default(),
+                        ));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+
+    /// ミニマップのクリック／ドラッグ開始。枠内なら掴んで動かし、
+    /// 枠外ならクリック位置が表示範囲の中央に来るようジャンプする。
+    fn begin_minimap_drag(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let bounds = self.minimap_bounds.get();
+        let height = f32::from(bounds.size.height);
+        if height <= 0.0 {
+            return;
+        }
+        let y = f32::from(event.position.y - bounds.origin.y);
+        let total = self.tab().buffer.line_count().max(1);
+        let (frame_y, frame_height) = minimap::viewport_frame(
+            self.tab().scroll_line,
+            self.editor_visible_rows(),
+            total,
+            height,
+        );
+        let grab_offset = if (frame_y..=frame_y + frame_height).contains(&y) {
+            y - frame_y
+        } else {
+            frame_height / 2.0
+        };
+        self.minimap_drag = Some(grab_offset);
+        self.target = FocusTarget::Editor;
+        self.apply_minimap_drag(event.position);
+        cx.notify();
+    }
+
+    fn on_minimap_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.minimap_drag.is_none() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.minimap_drag = None;
+            return;
+        }
+        self.apply_minimap_drag(event.position);
+        cx.notify();
+    }
+
+    fn apply_minimap_drag(&mut self, position: Point<Pixels>) {
+        let Some(grab_offset) = self.minimap_drag else {
+            return;
+        };
+        let bounds = self.minimap_bounds.get();
+        let height = f32::from(bounds.size.height);
+        if height <= 0.0 {
+            return;
+        }
+        let y = f32::from(position.y - bounds.origin.y);
+        let total = self.tab().buffer.line_count().max(1);
+        let visible = self.editor_visible_rows();
+        self.tab_mut().scroll_line = minimap::scroll_for_y(y, grab_offset, visible, total, height);
     }
 
     fn render_status_bar(
@@ -6665,12 +7031,14 @@ impl Render for NoteApp {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.on_panel_drag_move(event, cx);
                 this.on_scrollbar_drag_move(event, cx);
+                this.on_minimap_drag_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.on_panel_drag_end(cx);
                     this.end_scrollbar_drag(cx);
+                    this.minimap_drag = None;
                 }),
             )
             // 上段：アプリマーク＋メニューバー＋タイトルバー一体

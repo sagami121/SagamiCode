@@ -985,6 +985,14 @@ pub fn render_settings(
                 cx,
             ))
             .child(toggle(
+                t("common.minimap"),
+                t("settings.minimap_desc"),
+                "split_screen",
+                app.config.show_minimap,
+                |this| this.config.show_minimap = !this.config.show_minimap,
+                cx,
+            ))
+            .child(toggle(
                 t("common.word_wrap"),
                 t("settings.word_wrap_desc"),
                 "wrap_text",
@@ -2608,7 +2616,7 @@ pub fn render_diff_tab(
         );
     }
 
-    let (v_bar, h_bar) = app.editor_scrollbar_geoms(gutter_width);
+    let (v_bar, h_bar) = app.editor_scrollbar_geoms(gutter_width, false);
     let bounds_cell = app.editor_bounds.clone();
     div()
         .id("diff-tab")

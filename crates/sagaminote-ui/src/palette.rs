@@ -234,6 +234,12 @@ pub const COMMANDS: &[CommandDef] = &[
         CommandAction::ToggleAnimations,
     ),
     cmd(
+        "toggle-minimap",
+        "cmd.toggle_minimap",
+        "",
+        CommandAction::Menu(MenuAction::ToggleMinimap),
+    ),
+    cmd(
         "zoom-in",
         "view.zoom_in",
         "Ctrl++",

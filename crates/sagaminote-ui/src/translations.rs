@@ -40,6 +40,7 @@ const JA: Table = &[
     ("common.word_wrap", "折り返し"),
     ("common.syntax_highlight", "シンタックスハイライト"),
     ("common.animations", "アニメーション"),
+    ("common.minimap", "ミニマップ"),
     ("common.dark_theme", "ダークテーマ"),
     ("common.commit", "コミット"),
     ("common.sync", "同期"),
@@ -69,6 +70,7 @@ const JA: Table = &[
     ("cmd.toggle_word_wrap", "折り返しの切り替え"),
     ("cmd.toggle_highlight", "シンタックスハイライトの切り替え"),
     ("cmd.toggle_animations", "アニメーションのオン／オフ"),
+    ("cmd.toggle_minimap", "ミニマップの表示切り替え"),
     ("cmd.zoom_reset", "ズームをリセット"),
     ("cmd.toggle_dark", "ダーク／ライトテーマ切り替え"),
     ("cmd.file_explorer", "ファイルエクスプローラー"),
@@ -163,6 +165,7 @@ const JA: Table = &[
         "シンタックスハイライト: {state}",
     ),
     ("msg.animations_state", "アニメーション: {state}"),
+    ("msg.minimap_state", "ミニマップ: {state}"),
     ("msg.found_line", "見つかりました: {line}行目"),
     ("msg.not_found", "見つかりません: {query}"),
     ("msg.replaced_count", "{count}件置換しました"),
@@ -300,6 +303,10 @@ const JA: Table = &[
     (
         "settings.animations_desc",
         "パネルやメニュー、ダイアログの開閉に滑らかな動きを付ける",
+    ),
+    (
+        "settings.minimap_desc",
+        "エディタ右端にファイル全体の縮小表示を出す（クリック／ドラッグで移動）",
     ),
     (
         "settings.word_wrap_desc",
@@ -523,6 +530,7 @@ const EN: Table = &[
     ("common.word_wrap", "Word Wrap"),
     ("common.syntax_highlight", "Syntax Highlighting"),
     ("common.animations", "Animations"),
+    ("common.minimap", "Minimap"),
     ("common.dark_theme", "Dark Theme"),
     ("common.commit", "Commit"),
     ("common.sync", "Sync"),
@@ -552,6 +560,7 @@ const EN: Table = &[
     ("cmd.toggle_word_wrap", "Toggle Word Wrap"),
     ("cmd.toggle_highlight", "Toggle Syntax Highlighting"),
     ("cmd.toggle_animations", "Toggle Animations"),
+    ("cmd.toggle_minimap", "Toggle Minimap"),
     ("cmd.zoom_reset", "Reset Zoom"),
     ("cmd.toggle_dark", "Toggle Dark/Light Theme"),
     ("cmd.file_explorer", "File Explorer"),
@@ -640,6 +649,7 @@ const EN: Table = &[
     ),
     ("msg.syntax_highlight_state", "Syntax highlighting: {state}"),
     ("msg.animations_state", "Animations: {state}"),
+    ("msg.minimap_state", "Minimap: {state}"),
     ("msg.found_line", "Found: line {line}"),
     ("msg.not_found", "Not found: {query}"),
     ("msg.replaced_count", "Replaced {count} occurrences"),
@@ -771,6 +781,10 @@ const EN: Table = &[
     (
         "settings.animations_desc",
         "Smooth motion when opening/closing panels, menus, and dialogs",
+    ),
+    (
+        "settings.minimap_desc",
+        "Show a scaled-down overview of the whole file at the right edge of the editor (click/drag to scroll)",
     ),
     (
         "settings.word_wrap_desc",
@@ -979,6 +993,7 @@ const ZH_CN: Table = &[
     ("common.word_wrap", "自动换行"),
     ("common.syntax_highlight", "语法高亮"),
     ("common.animations", "动画"),
+    ("common.minimap", "缩略图"),
     ("common.dark_theme", "深色主题"),
     ("common.commit", "提交"),
     ("common.sync", "同步"),
@@ -1008,6 +1023,7 @@ const ZH_CN: Table = &[
     ("cmd.toggle_word_wrap", "切换自动换行"),
     ("cmd.toggle_highlight", "切换语法高亮"),
     ("cmd.toggle_animations", "切换动画"),
+    ("cmd.toggle_minimap", "切换缩略图"),
     ("cmd.zoom_reset", "重置缩放"),
     ("cmd.toggle_dark", "切换深色/浅色主题"),
     ("cmd.file_explorer", "文件资源管理器"),
@@ -1078,6 +1094,7 @@ const ZH_CN: Table = &[
     ("msg.keep_own_changes", "保留您的更改（保存时将覆盖）"),
     ("msg.syntax_highlight_state", "语法高亮：{state}"),
     ("msg.animations_state", "动画：{state}"),
+    ("msg.minimap_state", "缩略图：{state}"),
     ("msg.found_line", "已找到：第 {line} 行"),
     ("msg.not_found", "未找到：{query}"),
     ("msg.replaced_count", "已替换 {count} 处"),
@@ -1182,6 +1199,10 @@ const ZH_CN: Table = &[
     (
         "settings.animations_desc",
         "为面板、菜单和对话框的打开/关闭添加平滑动画",
+    ),
+    (
+        "settings.minimap_desc",
+        "在编辑器右端显示整个文件的缩略图（点击/拖动滚动）",
     ),
     (
         "settings.word_wrap_desc",
@@ -1354,6 +1375,7 @@ const KO: Table = &[
     ("common.word_wrap", "자동 줄 바꿈"),
     ("common.syntax_highlight", "구문 강조"),
     ("common.animations", "애니메이션"),
+    ("common.minimap", "미니맵"),
     ("common.dark_theme", "다크 테마"),
     ("common.commit", "커밋"),
     ("common.sync", "동기화"),
@@ -1383,6 +1405,7 @@ const KO: Table = &[
     ("cmd.toggle_word_wrap", "자동 줄 바꿈 토글"),
     ("cmd.toggle_highlight", "구문 강조 토글"),
     ("cmd.toggle_animations", "애니메이션 켜기/끄기"),
+    ("cmd.toggle_minimap", "미니맵 표시 전환"),
     ("cmd.zoom_reset", "확대/축소 초기화"),
     ("cmd.toggle_dark", "다크/라이트 테마 토글"),
     ("cmd.file_explorer", "파일 탐색기"),
@@ -1474,6 +1497,7 @@ const KO: Table = &[
     ),
     ("msg.syntax_highlight_state", "구문 강조: {state}"),
     ("msg.animations_state", "애니메이션: {state}"),
+    ("msg.minimap_state", "미니맵: {state}"),
     ("msg.found_line", "찾았습니다: {line}행"),
     ("msg.not_found", "찾을 수 없습니다: {query}"),
     ("msg.replaced_count", "{count}개를 바꿨습니다"),
@@ -1599,6 +1623,10 @@ const KO: Table = &[
     (
         "settings.animations_desc",
         "패널, 메뉴, 대화 상자의 열기/닫기에 부드러운 움직임 적용",
+    ),
+    (
+        "settings.minimap_desc",
+        "편집기 오른쪽 끝에 파일 전체의 축소 표시를 보여줍니다(클릭/드래그로 스크롤)",
     ),
     (
         "settings.word_wrap_desc",
