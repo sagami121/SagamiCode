@@ -957,6 +957,9 @@ struct NoteApp {
     replace_query: String,
     case_sensitive: bool,
     status: String,
+    /// ステータス表示の変化検知用（一定時間で既定表示に戻す）
+    status_last: String,
+    status_since: Instant,
     confirm: Option<Confirm>,
     history: Option<HistoryPanel>,
     preview: Option<CommitPreview>,
@@ -1122,6 +1125,8 @@ impl NoteApp {
             replace_query: String::new(),
             case_sensitive: false,
             status: "SagamiCode".to_string(),
+            status_last: "SagamiCode".to_string(),
+            status_since: Instant::now(),
             confirm: None,
             history: None,
             preview: None,
@@ -2271,6 +2276,18 @@ impl NoteApp {
     }
 
     fn periodic(&mut self, cx: &mut Context<Self>) {
+        // ステータスメッセージは6秒で既定表示に戻す（永久に残さない）
+        if self.status != self.status_last {
+            self.status_last = self.status.clone();
+            self.status_since = Instant::now();
+        } else if self.status != "SagamiCode"
+            && self.status_since.elapsed() >= Duration::from_secs(6)
+        {
+            self.status = "SagamiCode".to_string();
+            self.status_last = self.status.clone();
+            self.status_since = Instant::now();
+            cx.notify();
+        }
         self.check_external_changes(cx);
         // エクスプローラーの外部変更（作成・削除・改名）を反映する
         if self.show_explorer {
