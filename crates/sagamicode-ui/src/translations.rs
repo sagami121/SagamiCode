@@ -471,7 +471,7 @@ const JA: Table = &[
     ("settings.language_system", "システムに従う"),
     (
         "settings.dark_theme_desc",
-        "オフでライトテーマ（Windows 11 Fluent風）",
+        "オフでライトテーマ",
     ),
     ("settings.font_size", "フォントサイズ"),
     ("settings.font_size_desc", "エディタの文字サイズ"),
@@ -1349,7 +1349,7 @@ const EN: Table = &[
     ("settings.language_system", "Follow System"),
     (
         "settings.dark_theme_desc",
-        "Off for light theme (Windows 11 Fluent style)",
+        "Off for light theme",
     ),
     ("settings.font_size", "Font Size"),
     ("settings.font_size_desc", "Editor text size"),
@@ -2131,7 +2131,7 @@ const ZH_CN: Table = &[
     ("settings.language_system", "跟随系统"),
     (
         "settings.dark_theme_desc",
-        "关闭则为浅色主题（Windows 11 Fluent 风格）",
+        "关闭则为浅色主题",
     ),
     ("settings.font_size", "字体大小"),
     ("settings.font_size_desc", "编辑器文字大小"),
@@ -2922,7 +2922,7 @@ const KO: Table = &[
     ("settings.language_system", "시스템 따르기"),
     (
         "settings.dark_theme_desc",
-        "끄면 라이트 테마(Windows 11 Fluent 스타일)",
+        "끄면 라이트 테마",
     ),
     ("settings.font_size", "글꼴 크기"),
     ("settings.font_size_desc", "편집기 글자 크기"),
