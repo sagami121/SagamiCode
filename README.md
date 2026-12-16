@@ -1,5 +1,7 @@
 # SagamiCode
 
+**日本語** | [English](README.en.md)
+
 <p align="center">
   <!-- TODO: スクリーンショットを img/screenshot.png に置く -->
   <img src="img/screenshot.png" width="80%" alt="SagamiCode" />
