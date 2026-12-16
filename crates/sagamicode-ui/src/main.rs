@@ -1081,6 +1081,8 @@ struct NoteApp {
     github_state: github_ui::GithubState,
     /// ログイン処理の世代（キャンセル／ログアウトで古い処理を止める）
     github_generation: u64,
+    /// GitHubダイアログ（Gist選択／Issue・PR一覧）
+    github_dialog: Option<github_ui::GithubDialog>,
 }
 
 impl NoteApp {
@@ -1207,6 +1209,7 @@ impl NoteApp {
             _instance_lock: None,
             github_state: github_ui::GithubState::LoggedOut,
             github_generation: 0,
+            github_dialog: None,
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
@@ -2405,6 +2408,7 @@ impl NoteApp {
             || self.explorer.delete_confirm.is_some()
             || self.recovery_offer
             || self.preview.is_some()
+            || self.github_dialog.is_some()
     }
 
     /// 未使用の無題番号（閉じた番号の再利用による重複表示を防ぐ）。
@@ -3380,6 +3384,8 @@ impl NoteApp {
                 }
                 self.explorer_collapse_all();
             }
+            CA::GithubGist => self.github_open_gist(),
+            CA::GithubIssues => self.github_open_issues(cx),
             CA::OpenCommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             CA::OpenFilePalette => self.open_palette(palette::PaletteMode::File, cx),
         }
@@ -9255,6 +9261,9 @@ impl Render for NoteApp {
             })
             .when(self.new_project.is_some(), |el| {
                 el.child(project::render_new_project(self, palette, light, cx))
+            })
+            .when(self.github_dialog.is_some(), |el| {
+                el.child(ui::render_github_dialog(self, palette, cx))
             })
     }
 }

@@ -2,7 +2,7 @@
 //! 設定画面はWindows 11 Fluent風、ソース管理はカード型のFluent寄り。
 
 use crate::anim;
-use crate::github_ui::GithubState;
+use crate::github_ui::{GithubDialog, GithubState};
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::{CommitCard, commit_tooltip, text_tooltip};
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
@@ -1172,7 +1172,7 @@ pub fn render_settings(
                         .flex_shrink_0()
                         .rounded_full()
                         .overflow_hidden()
-                        .child(img(image.clone()).w(px(32.0)).h(px(32.0))),
+                        .child(img(image.clone()).w(px(32.0)).h(px(32.0)).rounded_full()),
                     None => div()
                         .w(px(32.0))
                         .h(px(32.0))
@@ -3169,4 +3169,201 @@ pub fn render_external_confirm(
                     )),
             ),
     )
+}
+
+/// GitHubダイアログ（Gist公開範囲選択／Issue・PR一覧）。
+pub fn render_github_dialog(
+    app: &NoteApp,
+    palette: Palette,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let backdrop = overlay_backdrop(palette, cx, |this| this.github_close_dialog());
+    let card_base = div()
+        .w(px(520.0))
+        .max_h(px(560.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_lg()
+        .bg(rgb(palette.menu))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let card = match &app.github_dialog {
+        Some(GithubDialog::GistChoice) => card_base
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child(t("github.gist_title")),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(t("github.gist_desc")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(dialog_button(
+                        app,
+                        t("github.cancel"),
+                        false,
+                        palette,
+                        |this, _, _| this.github_close_dialog(),
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        app,
+                        t("github.gist_secret"),
+                        false,
+                        palette,
+                        |this, _, cx| this.github_create_gist(false, cx),
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        app,
+                        t("github.gist_public"),
+                        true,
+                        palette,
+                        |this, _, cx| this.github_create_gist(true, cx),
+                        cx,
+                    )),
+            ),
+        Some(GithubDialog::Issues { repo, items }) => {
+            let title = if repo.is_empty() {
+                t("github.issues_title").to_string()
+            } else {
+                tf("github.issues_repo", &[("repo", repo)])
+            };
+            let mut card = card_base.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(title),
+                    )
+                    .child(dialog_button(
+                        app,
+                        t("github.close"),
+                        false,
+                        palette,
+                        |this, _, _| this.github_close_dialog(),
+                        cx,
+                    )),
+            );
+            match items {
+                None => {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(t("common.loading")),
+                    );
+                }
+                Some(Err(error)) => {
+                    card = card.child(
+                        div()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(tf("github.issues_failed", &[("error", error)])),
+                    );
+                }
+                Some(Ok(list)) if list.is_empty() => {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(t("github.issues_empty")),
+                    );
+                }
+                Some(Ok(list)) => {
+                    let mut rows = div()
+                        .id("github-issues-scroll")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .overflow_y_scroll();
+                    for (index, issue) in list.iter().enumerate() {
+                        let url = issue.html_url.clone();
+                        let kind = if issue.is_pull_request() {
+                            if issue.draft {
+                                t("github.pr_draft")
+                            } else {
+                                t("github.pr")
+                            }
+                        } else {
+                            t("github.issue")
+                        };
+                        rows = rows.child(
+                            div()
+                                .id(gpui::SharedString::from(format!("gh-issue-{index}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .rounded_full()
+                                        .bg(gpui::rgba((palette.accent << 8) | 0x26))
+                                        .text_xs()
+                                        .text_color(rgb(palette.accent))
+                                        .child(kind),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(rgb(palette.text))
+                                        .child(format!("#{} {}", issue.number, issue.title)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child(issue.user.login.clone()),
+                                ),
+                        );
+                    }
+                    card = card.child(rows);
+                }
+            }
+            card
+        }
+        None => card_base,
+    };
+    dialog_overlay("github-dialog", app.animations_enabled(), backdrop, card)
 }

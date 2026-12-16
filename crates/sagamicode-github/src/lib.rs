@@ -218,6 +218,125 @@ pub fn download_avatar(url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+// ---------- Gist / Issue / PR ----------
+
+fn api_get(access_token: &str, url: &str) -> Result<String, String> {
+    let mut response = agent()
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .map_err(|e| e.to_string())?;
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())
+}
+
+/// Gistを作成し、html_urlを返す。
+pub fn create_gist(
+    access_token: &str,
+    filename: &str,
+    content: &str,
+    public: bool,
+    description: &str,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct File<'a> {
+        content: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Body<'a> {
+        description: &'a str,
+        public: bool,
+        files: std::collections::HashMap<&'a str, File<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        html_url: String,
+    }
+    let body = Body {
+        description,
+        public,
+        files: [(filename, File { content })].into_iter().collect(),
+    };
+    let mut response = agent()
+        .post("https://api.github.com/gists")
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send_json(&body)
+        .map_err(|e| e.to_string())?;
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let parsed: Response = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parsed.html_url)
+}
+
+/// Issue / PR の1件。
+#[derive(Clone, Debug, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub html_url: String,
+    pub state: String,
+    pub user: IssueUser,
+    /// PRの場合のみ存在する（Issue一覧APIはPRも混ざる）。
+    #[serde(default)]
+    pub pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    pub draft: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct IssueUser {
+    pub login: String,
+}
+
+impl Issue {
+    pub fn is_pull_request(&self) -> bool {
+        self.pull_request.is_some()
+    }
+}
+
+/// リポジトリのオープンなIssue（PR含む）を最大50件取得する。
+pub fn list_issues(access_token: &str, owner: &str, repo: &str) -> Result<Vec<Issue>, String> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page=50");
+    let body = api_get(access_token, &url)?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// git remote URL から GitHub の (owner, repo) を取り出す。
+/// https / ssh（git@github.com:owner/repo.git）/ ssh:// 形式に対応。
+/// GitHub以外・解析不能なら None。
+pub fn parse_github_remote(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let rest = if let Some(rest) = url.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else if let Some(rest) = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+    {
+        rest
+    } else {
+        return None;
+    };
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
 // ---------- トークン保存 ----------
 
 /// トークンを保存する。`config_dir` は非Windowsでのみ使う。
@@ -361,6 +480,24 @@ mod tests {
         assert_eq!(tokens.refresh_token.as_deref(), Some("ghr_y"));
         assert!(tokens.expires_at.unwrap() > now_unix());
         assert!(!tokens.expiring_soon());
+    }
+
+    #[test]
+    fn parse_remote_forms() {
+        for url in [
+            "https://github.com/sagami121/SagamiCode.git",
+            "https://github.com/sagami121/SagamiCode",
+            "git@github.com:sagami121/SagamiCode.git",
+            "ssh://git@github.com/sagami121/SagamiCode.git",
+        ] {
+            assert_eq!(
+                parse_github_remote(url),
+                Some(("sagami121".to_string(), "SagamiCode".to_string())),
+                "{url}"
+            );
+        }
+        assert_eq!(parse_github_remote("https://example.com/a/b.git"), None);
+        assert_eq!(parse_github_remote("https://github.com/onlyowner"), None);
     }
 
     #[cfg(not(windows))]

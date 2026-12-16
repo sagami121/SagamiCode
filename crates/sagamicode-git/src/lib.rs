@@ -895,6 +895,34 @@ pub fn pull(path: &Path) -> Result<String, String> {
     run_remote(path, "pull", "pullが完了しました")
 }
 
+/// GitHubログインのアクセストークン（push/pullのHTTPS認証用）。
+/// UI側がログイン／ログアウト時に設定する。トークンはコマンドライン
+/// 引数やURLには入れず、git子プロセスの環境変数経由で
+/// credential helper に渡す（プロセス一覧・ログに残さない）。
+static GITHUB_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// push/pull認証に使うGitHubトークンを設定する（Noneで解除）。
+pub fn set_github_token(token: Option<String>) {
+    if let Ok(mut slot) = GITHUB_TOKEN.lock() {
+        *slot = token.filter(|t| !t.is_empty());
+    }
+}
+
+fn github_token() -> Option<String> {
+    GITHUB_TOKEN.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// origin のURLを返す（なければ None）。
+pub fn remote_url(path: &Path) -> Option<String> {
+    let repo = locate(path)?;
+    let output = run_git_query(&repo.root, &["remote", "get-url", "origin"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = decode_text_bytes(&output.stdout).trim().to_string();
+    if url.is_empty() { None } else { Some(url) }
+}
+
 /// 既定のコミットメッセージを作る。
 ///
 /// ローカル日時（UTC+9固定）＋ファイル名。例: `2026-12-14 18:50 memo.txt を更新`。
@@ -3860,6 +3888,8 @@ struct RunOptions {
     kill_on_stdout_overflow: bool,
     stdin: Option<Vec<u8>>,
     env: Vec<(OsString, OsString)>,
+    /// GitHubトークンがあればHTTPS認証に使う（push/pull用）。
+    github_auth: bool,
 }
 
 impl RunOptions {
@@ -3872,6 +3902,7 @@ impl RunOptions {
             kill_on_stdout_overflow: false,
             stdin: None,
             env: Vec::new(),
+            github_auth: false,
         }
     }
     /// 副作用のある操作（コミット・add等。フック実行を考慮して長め）。
@@ -3883,6 +3914,7 @@ impl RunOptions {
             kill_on_stdout_overflow: false,
             stdin: None,
             env: Vec::new(),
+            github_auth: false,
         }
     }
     /// push / pull（ネットワーク待ちを考慮して最長）。
@@ -3894,6 +3926,7 @@ impl RunOptions {
             kill_on_stdout_overflow: false,
             stdin: None,
             env: Vec::new(),
+            github_auth: true,
         }
     }
 }
@@ -3910,7 +3943,7 @@ struct Output {
 
 /// 共通設定済みの git コマンドを組み立てる。
 /// git が解決できない場合は `None`（未インストール）。
-fn git_command(dir: &Path, args: &[OsString]) -> Option<Command> {
+fn git_command(dir: &Path, args: &[OsString], extra_config: &[&str]) -> Option<Command> {
     let exe = resolve_git_executable(Some(dir))?;
     let mut command = Command::new(exe);
     command
@@ -3925,6 +3958,7 @@ fn git_command(dir: &Path, args: &[OsString]) -> Option<Command> {
             "diff.external=",
             "--no-optional-locks",
         ])
+        .args(extra_config)
         .args(args)
         .current_dir(dir)
         // 認証プロンプト・エディタ・ページャで固まらないようにする。
@@ -3962,6 +3996,7 @@ fn git_command(dir: &Path, args: &[OsString]) -> Option<Command> {
         "GIT_ASKPASS",
         "SSH_ASKPASS",
         "GIT_EXTERNAL_DIFF",
+        "SAGAMICODE_GITHUB_TOKEN",
         "GIT_DIFF_OPTS",
     ] {
         command.env_remove(name);
@@ -4005,8 +4040,29 @@ fn run_git_os(dir: &Path, args: &[OsString], options: &RunOptions) -> Result<Out
         .first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut command = git_command(dir, args)
+    // GitHubログイン中は、環境変数経由のcredential helperでHTTPS認証する。
+    // 既存helperは空指定で一度クリアしてから自前helperだけを使う
+    // （SSH remoteではhelperは呼ばれないので影響しない）。
+    let token = if options.github_auth {
+        github_token()
+    } else {
+        None
+    };
+    let extra_config: &[&str] = if token.is_some() {
+        &[
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!f() { echo username=x-access-token; echo \"password=$SAGAMICODE_GITHUB_TOKEN\"; }; f",
+        ]
+    } else {
+        &[]
+    };
+    let mut command = git_command(dir, args, extra_config)
         .ok_or_else(|| "gitがインストールされていないか、PATHに見つかりません".to_string())?;
+    if let Some(token) = &token {
+        command.env("SAGAMICODE_GITHUB_TOKEN", token);
+    }
     for (key, value) in &options.env {
         command.env(key, value);
     }
@@ -5616,7 +5672,7 @@ mod tests {
     fn git_command_env_and_exe_resolution() {
         // リポジトリ差し替え系環境変数が子へ渡らない。
         let dir = TempDir::new();
-        let command = git_command(&dir.dir, &["status".into()]).expect("gitがある");
+        let command = git_command(&dir.dir, &["status".into()], &[]).expect("gitがある");
         let envs: HashMap<String, Option<String>> = command
             .get_envs()
             .map(|(k, v)| {

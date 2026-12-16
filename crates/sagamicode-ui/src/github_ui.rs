@@ -66,6 +66,7 @@ impl NoteApp {
                             }
                         }
                     }
+                    crate::git::set_github_token(Some(tokens.access_token.clone()));
                     fetch_user_and_avatar(&tokens).ok()
                 })
                 .await;
@@ -163,6 +164,7 @@ impl NoteApp {
                             .spawn(async move {
                                 let dir = config::config_dir();
                                 let _ = github::save_tokens(&dir, &tokens);
+                                crate::git::set_github_token(Some(tokens.access_token.clone()));
                                 fetch_user_and_avatar(&tokens)
                             })
                             .await;
@@ -215,6 +217,7 @@ impl NoteApp {
     /// ログアウト（保存済みトークンを削除）。
     pub fn github_logout(&mut self) {
         self.github_generation += 1;
+        crate::git::set_github_token(None);
         self.github_state = GithubState::LoggedOut;
         std::thread::spawn(|| {
             github::delete_tokens(&config::config_dir());
@@ -229,5 +232,150 @@ impl NoteApp {
         {
             cx.open_url(verification_uri);
         }
+    }
+}
+
+/// GitHubダイアログ（Gist公開範囲選択／Issue・PR一覧）。
+pub enum GithubDialog {
+    GistChoice,
+    Issues {
+        repo: String,
+        /// None=取得中、Some(Err)=失敗、Some(Ok)=一覧
+        items: Option<Result<Vec<github::Issue>, String>>,
+    },
+}
+
+impl NoteApp {
+    fn github_logged_in(&self) -> bool {
+        matches!(self.github_state, GithubState::LoggedIn { .. })
+    }
+
+    /// 保存済みトークンを読み、必要なら更新して返す（バックグラウンド用）。
+    fn load_fresh_token() -> Option<String> {
+        let dir = config::config_dir();
+        let mut tokens = github::load_tokens(&dir)?;
+        if tokens.expiring_soon() {
+            if let Some(refresh) = tokens.refresh_token.clone() {
+                if let Ok(refreshed) = github::refresh_tokens(&refresh) {
+                    tokens = refreshed;
+                    let _ = github::save_tokens(&dir, &tokens);
+                    crate::git::set_github_token(Some(tokens.access_token.clone()));
+                }
+            }
+        }
+        Some(tokens.access_token)
+    }
+
+    /// Gist共有ダイアログを開く（公開/非公開選択）。
+    pub fn github_open_gist(&mut self) {
+        if !self.github_logged_in() {
+            self.status = t("github.need_login").to_string();
+            return;
+        }
+        if self.tab().is_diff() {
+            self.status = t("github.gist_no_tab").to_string();
+            return;
+        }
+        self.github_dialog = Some(GithubDialog::GistChoice);
+    }
+
+    /// 現在タブ（選択範囲があればそれ）をGist作成しURLをコピーする。
+    pub fn github_create_gist(&mut self, public: bool, cx: &mut Context<Self>) {
+        self.github_dialog = None;
+        let tab = self.tab();
+        let content = tab
+            .buffer
+            .selected_text()
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| tab.buffer.text());
+        if content.trim().is_empty() {
+            self.status = t("github.gist_empty").to_string();
+            return;
+        }
+        let title = tab.display_title();
+        let filename = if title.contains('.') {
+            title.clone()
+        } else {
+            format!("{title}.txt")
+        };
+        self.status = t("github.gist_creating").to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let token =
+                        Self::load_fresh_token().ok_or_else(|| "not logged in".to_string())?;
+                    github::create_gist(&token, &filename, &content, public, &title)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(url) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                        this.status = tf("github.gist_created", &[("url", &url)]);
+                    }
+                    Err(error) => {
+                        this.status = tf("github.gist_failed", &[("error", &error)]);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 現在リポジトリのIssue/PR一覧ダイアログを開く。
+    pub fn github_open_issues(&mut self, cx: &mut Context<Self>) {
+        if !self.github_logged_in() {
+            self.status = t("github.need_login").to_string();
+            return;
+        }
+        let Some(path) = self
+            .tab()
+            .path
+            .clone()
+            .or_else(|| self.scm.as_ref().map(|scm| scm.status.root.clone()))
+        else {
+            self.status = t("github.no_repo").to_string();
+            return;
+        };
+        self.github_dialog = Some(GithubDialog::Issues {
+            repo: String::new(),
+            items: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let url =
+                        crate::git::remote_url(&path).ok_or_else(|| "no remote".to_string())?;
+                    let (owner, repo) = github::parse_github_remote(&url)
+                        .ok_or_else(|| "not github".to_string())?;
+                    let token =
+                        Self::load_fresh_token().ok_or_else(|| "not logged in".to_string())?;
+                    let items = github::list_issues(&token, &owner, &repo)?;
+                    Ok::<_, String>((format!("{owner}/{repo}"), items))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(GithubDialog::Issues { repo, items }) = &mut this.github_dialog {
+                    match result {
+                        Ok((name, list)) => {
+                            *repo = name;
+                            *items = Some(Ok(list));
+                        }
+                        Err(error) => {
+                            *items = Some(Err(error));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn github_close_dialog(&mut self) {
+        self.github_dialog = None;
     }
 }
