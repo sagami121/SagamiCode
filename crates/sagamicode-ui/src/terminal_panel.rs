@@ -3322,12 +3322,12 @@ impl NoteApp {
                 .bg(self.hover_bg(
                     id,
                     if primary {
-                        Some(palette.commit_button)
+                        Some(palette.button)
                     } else {
                         Some(palette.hover)
                     },
                     if primary {
-                        palette.accent
+                        palette.button_hover
                     } else {
                         palette.border
                     },

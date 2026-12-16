@@ -116,7 +116,7 @@ impl Render for CommitTooltip {
                             .h(px(20.0))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgb(palette.accent))
+                            .bg(rgb(palette.button))
                             .flex()
                             .items_center()
                             .justify_center()

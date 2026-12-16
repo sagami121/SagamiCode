@@ -895,19 +895,15 @@ fn project_button(
         .bg(app.hover_bg(
             id,
             Some(if primary {
-                palette.accent
+                palette.button
             } else {
                 palette.hover
             }),
-            anim::blend_rgb(
-                if primary {
-                    palette.accent
-                } else {
-                    palette.hover
-                },
-                if primary { 0xffffff } else { palette.text },
-                0.14,
-            ),
+            if primary {
+                palette.button_hover
+            } else {
+                anim::blend_rgb(palette.hover, palette.text, 0.14)
+            },
         ))
         .text_color(rgb(if primary { 0xffffff } else { palette.text }))
         .active(|s| s.opacity(0.85))

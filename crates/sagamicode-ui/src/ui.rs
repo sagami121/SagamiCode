@@ -37,19 +37,15 @@ fn dialog_button(
         .bg(app.hover_bg(
             label,
             Some(if primary {
-                palette.accent
+                palette.button
             } else {
                 palette.hover
             }),
-            anim::blend_rgb(
-                if primary {
-                    palette.accent
-                } else {
-                    palette.hover
-                },
-                if primary { 0xffffff } else { palette.text },
-                0.14,
-            ),
+            if primary {
+                palette.button_hover
+            } else {
+                anim::blend_rgb(palette.hover, palette.text, 0.14)
+            },
         ))
         .text_color(rgb(if primary { 0xffffff } else { palette.text }))
         .active(|s| s.opacity(0.85))
@@ -837,7 +833,7 @@ pub fn render_settings(
                     .cursor_pointer()
                     .bg(rgb(anim::blend_rgb(
                         palette.border,
-                        palette.accent,
+                        palette.button,
                         app.toggle_value(label, value),
                     )))
                     .active(|s| s.opacity(0.85))
@@ -884,19 +880,15 @@ pub fn render_settings(
             .bg(app.hover_bg(
                 label,
                 Some(if selected {
-                    palette.accent
+                    palette.button
                 } else {
                     palette.hover
                 }),
-                anim::blend_rgb(
-                    if selected {
-                        palette.accent
-                    } else {
-                        palette.hover
-                    },
-                    if selected { 0xffffff } else { palette.text },
-                    0.14,
-                ),
+                if selected {
+                    palette.button_hover
+                } else {
+                    anim::blend_rgb(palette.hover, palette.text, 0.14)
+                },
             ))
             .text_color(rgb(if selected { 0xffffff } else { palette.text }))
             .active(|s| s.opacity(0.85))
@@ -1053,19 +1045,15 @@ pub fn render_settings(
             .bg(app.hover_bg(
                 label,
                 Some(if primary {
-                    palette.accent
+                    palette.button
                 } else {
                     palette.hover
                 }),
-                anim::blend_rgb(
-                    if primary {
-                        palette.accent
-                    } else {
-                        palette.hover
-                    },
-                    if primary { 0xffffff } else { palette.text },
-                    0.14,
-                ),
+                if primary {
+                    palette.button_hover
+                } else {
+                    anim::blend_rgb(palette.hover, palette.text, 0.14)
+                },
             ))
             .text_color(rgb(if primary { 0xffffff } else { palette.text }))
             .active(|s| s.opacity(0.85))
@@ -1166,7 +1154,7 @@ pub fn render_settings(
                         .h(px(32.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(palette.accent))
+                        .bg(rgb(palette.button))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2186,11 +2174,7 @@ pub fn render_scm_panel(
                 .text_sm()
                 .text_color(rgb(0xffffff))
                 .cursor_pointer()
-                .bg(app.hover_bg(
-                    "commit-button",
-                    Some(palette.commit_button),
-                    anim::blend_rgb(palette.commit_button, 0xffffff, 0.16),
-                ))
+                .bg(app.hover_bg("commit-button", Some(palette.button), palette.button_hover))
                 .when(busy, |el| el.opacity(0.55))
                 .active(|s| s.opacity(0.9))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -2227,8 +2211,8 @@ pub fn render_scm_panel(
                 .cursor_pointer()
                 .bg(app.hover_bg(
                     "commit-menu-button",
-                    Some(palette.commit_button),
-                    anim::blend_rgb(palette.commit_button, 0xffffff, 0.16),
+                    Some(palette.button),
+                    palette.button_hover,
                 ))
                 .when(busy, |el| el.opacity(0.55))
                 .active(|s| s.opacity(0.9))
@@ -3237,7 +3221,7 @@ pub fn render_github_login_dialog(
                         .h(px(36.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(palette.accent))
+                        .bg(rgb(palette.button))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -3955,19 +3939,15 @@ pub fn render_setup(
             .bg(app.hover_bg(
                 id,
                 Some(if selected {
-                    palette.accent
+                    palette.button
                 } else {
                     palette.hover
                 }),
-                anim::blend_rgb(
-                    if selected {
-                        palette.accent
-                    } else {
-                        palette.hover
-                    },
-                    if selected { 0xffffff } else { palette.text },
-                    0.14,
-                ),
+                if selected {
+                    palette.button_hover
+                } else {
+                    anim::blend_rgb(palette.hover, palette.text, 0.14)
+                },
             ))
             .text_color(rgb(if selected { 0xffffff } else { palette.text }))
             .active(|s| s.opacity(0.85))
@@ -4039,7 +4019,7 @@ pub fn render_setup(
                     .cursor_pointer()
                     .bg(rgb(anim::blend_rgb(
                         palette.border,
-                        palette.accent,
+                        palette.button,
                         app.toggle_value(id, value),
                     )))
                     .active(|s| s.opacity(0.85))
@@ -4162,19 +4142,15 @@ pub fn render_setup(
             .bg(app.hover_bg(
                 id,
                 Some(if primary {
-                    palette.accent
+                    palette.button
                 } else {
                     palette.hover
                 }),
-                anim::blend_rgb(
-                    if primary {
-                        palette.accent
-                    } else {
-                        palette.hover
-                    },
-                    if primary { 0xffffff } else { palette.text },
-                    0.14,
-                ),
+                if primary {
+                    palette.button_hover
+                } else {
+                    anim::blend_rgb(palette.hover, palette.text, 0.14)
+                },
             ))
             .text_color(rgb(if primary { 0xffffff } else { palette.text }))
             .active(|s| s.opacity(0.85))
@@ -4406,7 +4382,7 @@ pub fn render_setup(
                             .h(px(32.0))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgb(palette.accent))
+                            .bg(rgb(palette.button))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -4514,7 +4490,7 @@ pub fn render_setup(
                 .h(px(8.0))
                 .rounded_full()
                 .bg(rgb(if i <= step_index {
-                    palette.accent
+                    palette.button
                 } else {
                     palette.border
                 }))

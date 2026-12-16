@@ -827,7 +827,7 @@ pub fn render_panel(
                         .rounded_md()
                         .text_sm()
                         .text_color(rgb(0xffffff))
-                        .bg(rgb(palette.commit_button))
+                        .bg(rgb(palette.button))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.85))
                         .on_mouse_down(

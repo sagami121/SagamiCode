@@ -275,8 +275,12 @@ struct Palette {
     panel: u32,
     /// 入力欄背景
     input: u32,
-    /// コミットボタン等のアクセントボタン背景
-    commit_button: u32,
+    /// 主要ボタン（コミット・ログイン・次へ等）の背景。
+    /// accent（カーソル・リンク用）より落とした落ち着いた青で、
+    /// 白文字とのコントラストを確保する
+    button: u32,
+    /// 主要ボタンのホバー背景（少しだけ明るく）
+    button_hover: u32,
     surface: u32,
     card: u32,
     hover: u32,
@@ -306,7 +310,8 @@ impl Palette {
                 menu: 0x2b2b2b,
                 panel: 0x232323,
                 input: 0x1e1e1e,
-                commit_button: 0x0e639c,
+                button: 0x2a72ac,
+                button_hover: 0x3583c2,
                 surface: 0x2b2b2b,
                 card: 0x2d2d2d,
                 hover: 0x3a3a3a,
@@ -330,7 +335,8 @@ impl Palette {
                 menu: 0xffffff,
                 panel: 0xf3f3f3,
                 input: 0xffffff,
-                commit_button: 0x0078d4,
+                button: 0x1f6fb8,
+                button_hover: 0x2a7cc4,
                 surface: 0xffffff,
                 card: 0xffffff,
                 hover: 0xe9e9e9,
@@ -6838,7 +6844,7 @@ impl NoteApp {
                         .h(px(20.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(rgb(palette.accent))
+                        .bg(rgb(palette.button))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7219,7 +7225,7 @@ impl NoteApp {
                             .h(px(16.0))
                             .px_1()
                             .rounded_full()
-                            .bg(rgb(palette.commit_button))
+                            .bg(rgb(palette.button))
                             .text_xs()
                             .text_color(rgb(0xffffff))
                             .flex()
