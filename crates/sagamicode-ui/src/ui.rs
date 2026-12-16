@@ -2,6 +2,7 @@
 //! 設定画面はWindows 11 Fluent風、ソース管理はカード型のFluent寄り。
 
 use crate::anim;
+use crate::github_ui::GithubState;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::{CommitCard, commit_tooltip, text_tooltip};
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
@@ -11,7 +12,7 @@ use crate::{
 };
 use gpui::{
     Context, Div, IntoElement, MouseButton, ParentElement, ScrollWheelEvent, Stateful, Styled,
-    Window, canvas, div, prelude::*, px, relative, rgb,
+    Window, canvas, div, img, prelude::*, px, relative, rgb,
 };
 use sagamicode_core::textio::Encoding;
 use sagamicode_git::DiffLineKind;
@@ -1034,11 +1035,207 @@ pub fn render_settings(
             )
             .child(label)
     };
+
+    // GitHubログインカード（一般タブ先頭）
+    let github_button = |label: &'static str,
+                         primary: bool,
+                         action: fn(&mut NoteApp, &mut Context<NoteApp>),
+                         cx: &mut Context<NoteApp>| {
+        div()
+            .id(label)
+            .tooltip(text_tooltip(label, palette))
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_sm()
+            .cursor_pointer()
+            .bg(app.hover_bg(
+                label,
+                Some(if primary {
+                    palette.accent
+                } else {
+                    palette.hover
+                }),
+                anim::blend_rgb(
+                    if primary {
+                        palette.accent
+                    } else {
+                        palette.hover
+                    },
+                    if primary { 0xffffff } else { palette.text },
+                    0.14,
+                ),
+            ))
+            .text_color(rgb(if primary { 0xffffff } else { palette.text }))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(label, *hovered);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    action(this, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
+    let github_card = {
+        let mut card = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon("sync", light, 20.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.text))
+                                    .child(t("github.title")),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(t("github.desc")),
+                            ),
+                    ),
+            );
+        card = match &app.github_state {
+            GithubState::LoggedOut => {
+                card.child(div().flex().flex_row().justify_end().child(github_button(
+                    t("github.login"),
+                    true,
+                    |this, cx| this.github_login(cx),
+                    cx,
+                )))
+            }
+            GithubState::Starting => card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(t("common.loading")),
+            ),
+            GithubState::Waiting { user_code, .. } => card
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(rgb(palette.text))
+                        .child(tf("github.waiting", &[("code", user_code)])),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(github_button(
+                            t("github.open_browser"),
+                            false,
+                            |this, cx| this.github_open_browser(cx),
+                            cx,
+                        ))
+                        .child(github_button(
+                            t("github.cancel"),
+                            false,
+                            |this, _| this.github_cancel(),
+                            cx,
+                        )),
+                ),
+            GithubState::LoggedIn { user, avatar } => {
+                let initial = user.login.chars().next().unwrap_or('?').to_string();
+                let avatar_el = match avatar {
+                    Some(image) => div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .child(img(image.clone()).w(px(32.0)).h(px(32.0))),
+                    None => div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(0xffffff))
+                        .child(initial),
+                };
+                let display_name = user
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| user.login.clone());
+                card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(avatar_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(rgb(palette.text))
+                                        .child(display_name),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child(user.login.clone()),
+                                ),
+                        )
+                        .child(github_button(
+                            t("github.logout"),
+                            false,
+                            |this, _| this.github_logout(),
+                            cx,
+                        )),
+                )
+            }
+        };
+        card
+    };
     let content = match tab {
         0 => div()
             .flex()
             .flex_col()
             .gap_2()
+            .child(github_card)
             .child(chip_card(
                 t("settings.language"),
                 t("settings.language_desc"),

@@ -6,6 +6,7 @@ mod anim;
 mod explorer;
 mod file_assoc;
 mod file_dialog;
+mod github_ui;
 mod minimap;
 mod palette;
 mod preview;
@@ -1076,6 +1077,10 @@ struct NoteApp {
     explorer_root_missing_notified: bool,
     /// 単一インスタンス用ロック（保持するだけでよい）
     _instance_lock: Option<std::fs::File>,
+    /// GitHubログイン状態
+    github_state: github_ui::GithubState,
+    /// ログイン処理の世代（キャンセル／ログアウトで古い処理を止める）
+    github_generation: u64,
 }
 
 impl NoteApp {
@@ -1200,6 +1205,8 @@ impl NoteApp {
             last_scm_poll: Instant::now(),
             explorer_root_missing_notified: false,
             _instance_lock: None,
+            github_state: github_ui::GithubState::LoggedOut,
+            github_generation: 0,
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
@@ -1246,6 +1253,7 @@ impl NoteApp {
             }
         }
         app.start_background_loop(cx);
+        app.github_restore(cx);
         if app.show_scm {
             app.refresh_scm(cx);
         }

@@ -9,10 +9,12 @@ members = [
     "crates/sagamicode-syntax",
     "crates/sagamicode-i18n",
     "crates/sagamicode-terminal",
+    "crates/sagamicode-github",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
 

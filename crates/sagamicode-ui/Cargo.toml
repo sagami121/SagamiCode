@@ -24,6 +24,7 @@ sagamicode-config = { path = "../sagamicode-config" }
 sagamicode-syntax = { path = "../sagamicode-syntax" }
 sagamicode-i18n = { path = "../sagamicode-i18n" }
 sagamicode-terminal = { path = "../sagamicode-terminal" }
+sagamicode-github = { path = "../sagamicode-github" }
 
 [target.'cfg(windows)'.dependencies]
 # ファイル関連付け（レジストリ登録・Shell通知・既定アプリ設定画面）用に
