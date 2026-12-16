@@ -1365,7 +1365,7 @@ pub fn repo_log(path: &Path, limit: usize) -> Result<Vec<LogEntry>, String> {
             continue;
         }
         let text = decode_text_bytes(record);
-        let fields: Vec<&str> = text.splitn(4, '\u{1f}').collect();
+        let fields: Vec<&str> = text.splitn(6, '\u{1f}').collect();
         if fields.len() < 6 {
             continue;
         }
