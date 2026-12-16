@@ -15,6 +15,7 @@
 use sagamicode_core::editor::Buffer;
 use sagamicode_core::width::char_display_width;
 use sagamicode_syntax::{Language, State, TokenKind, highlight_line};
+use std::rc::Rc;
 
 /// ミニマップに描く最大行数。これを超えるファイルは間引く。
 pub const MAX_ROWS: usize = 900;
@@ -47,8 +48,9 @@ pub struct Run {
 #[derive(Clone, Debug)]
 pub struct Row {
     pub line: usize,
-    pub text: String,
-    pub runs: Vec<Run>,
+    /// Rc共有で、行の複製（差分更新時のデータ複製）を安くする。
+    pub text: Rc<str>,
+    pub runs: Rc<[Run]>,
 }
 
 /// ミニマップ描画用データ。
@@ -75,7 +77,7 @@ impl MinimapData {
             + self
                 .rows
                 .iter()
-                .map(|row| row.text.capacity() + row.runs.capacity() * std::mem::size_of::<Run>())
+                .map(|row| row.text.len() + row.runs.len() * std::mem::size_of::<Run>())
                 .sum::<usize>()
     }
 }
@@ -107,8 +109,8 @@ pub fn build(
         let (text, runs) = line_text(text, language, plain_color, color_of, &mut state, stride);
         rows.push(Row {
             line: bucket_start,
-            text,
-            runs,
+            text: Rc::from(text),
+            runs: Rc::from(runs),
         });
         bucket_start = bucket_end;
     }
@@ -116,6 +118,32 @@ pub fn build(
         rows,
         total_lines,
         stride,
+    }
+}
+
+/// 間引き表示（stride > 1）の代表行1行分だけを作る。差分更新用。
+/// 間引き時は行ごとに状態を通常から始める近似なので、1行だけ
+/// 作り直しても全体を作り直した場合と一致する。
+pub fn build_row(
+    buffer: &Buffer,
+    line: usize,
+    language: Option<Language>,
+    plain_color: u32,
+    color_of: &dyn Fn(TokenKind) -> u32,
+) -> Row {
+    let mut state = State::normal();
+    let (text, runs) = line_text(
+        buffer.line(line),
+        language,
+        plain_color,
+        color_of,
+        &mut state,
+        2,
+    );
+    Row {
+        line,
+        text: Rc::from(text),
+        runs: Rc::from(runs),
     }
 }
 
@@ -425,7 +453,7 @@ mod tests {
         assert_eq!(data.stride, 1);
         assert_eq!(data.rows.len(), 4);
         // 実文字がそのまま入っている
-        assert_eq!(data.rows[0].text, "fn main() {");
+        assert_eq!(&*data.rows[0].text, "fn main() {");
         // 1行目: キーワード fn のランが先頭にある
         assert_eq!(data.rows[0].runs.first().unwrap().color, 0xc586c0);
         assert_eq!(data.rows[0].runs.first().unwrap().len, 2);
@@ -451,10 +479,10 @@ mod tests {
     fn plain_text_and_tab_expansion() {
         let buffer = Buffer::from_text("hello world\n\tindented line here\n   \n");
         let data = build(&buffer, None, 0xaaaaaa, &color_of);
-        assert_eq!(data.rows[0].text, "hello world");
+        assert_eq!(&*data.rows[0].text, "hello world");
         assert_eq!(data.rows[0].runs.len(), 1);
         // タブはタブストップ（4）まで空白に展開される
-        assert_eq!(data.rows[1].text, "    indented line here");
+        assert_eq!(&*data.rows[1].text, "    indented line here");
         // 空白のみの行は空になる
         assert!(data.rows[2].text.is_empty());
         assert!(
@@ -542,7 +570,24 @@ mod tests {
         // 行内の空白も保持される
         let buffer = Buffer::from_text("let  x   =   1;\n");
         let data = build(&buffer, Some(Language::Rust), 0xf0f0f0, &color_of);
-        assert_eq!(data.rows[0].text, "let  x   =   1;");
+        assert_eq!(&*data.rows[0].text, "let  x   =   1;");
+    }
+
+    #[test]
+    fn build_row_matches_full_build_when_sampled() {
+        // 差分更新（build_row）が全体構築と一致すること
+        let text = (0..5_000)
+            .map(|i| format!("let v{i} = f({i}); // c"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let buffer = Buffer::from_string(text);
+        let data = build(&buffer, Some(Language::Rust), 0xf0f0f0, &color_of);
+        assert!(data.stride > 1);
+        for row in data.rows.iter().step_by(37) {
+            let single = build_row(&buffer, row.line, Some(Language::Rust), 0xf0f0f0, &color_of);
+            assert_eq!(single.text, row.text);
+            assert_eq!(single.runs, row.runs);
+        }
     }
 
     #[test]

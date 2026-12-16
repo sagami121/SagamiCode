@@ -778,6 +778,21 @@ struct HighlightCache {
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
 
+/// 折り返しレイアウトのキャッシュ。行ごとのセグメント数を持ち、
+/// 編集時は編集ジャーナルで影響行だけ数え直す（全行走査は
+/// バッファ切替・幅変更・ジャーナルが途切れたときだけ）。
+/// 大きなファイルでは全行走査が数msかかり、打鍵ごとに走ると
+/// 分割時に2ペイン分重なって体感の重さになるため。
+struct WrapLayoutCache {
+    /// （バッファID, 折り返し幅px丸め）
+    key: (u64, i32),
+    version: u64,
+    /// 行ごとの視覚行数（長さは行数と一致）
+    counts: Vec<u32>,
+    /// 累積視覚行数（counts から再構築、長さは行数+1）
+    cumulative: Rc<Vec<usize>>,
+}
+
 /// ミニマップの幅（px）。左端のマーカー帯を含む。
 const MINIMAP_WIDTH: f32 = 88.0;
 /// ミニマップ内のコード文字の開始X（px、マーカー帯の右）。
@@ -786,12 +801,27 @@ const MINIMAP_CODE_X: f32 = 10.0;
 /// コード文字はこの手前でクリップし、つまみと重ならないようにする。
 const MINIMAP_SCROLLBAR_RESERVE: f32 = 13.0;
 
-/// ミニマップのシェイプ済み行キャッシュ。データ（Rc同一性）と
-/// フォントサイズが同じ間は再シェイプせず描画だけ行う。
+/// ミニマップのシェイプ済み行キャッシュ（行ごと）。
+/// 行の内容ハッシュが同じ行は再シェイプしない。編集でデータが
+/// 作り直されても、変わっていない行（大半）はシェイプ済みのまま使える。
+/// 以前はデータ全体が変わるたび最大900行を再シェイプしていた。
 struct MinimapShaped {
-    data: Rc<minimap::MinimapData>,
     font_bits: u32,
-    lines: Rc<Vec<Option<gpui::ShapedLine>>>,
+    text_color: u32,
+    /// 行ごとの（内容ハッシュ, シェイプ済み行）。空行は None。
+    lines: Vec<Option<(u64, gpui::ShapedLine)>>,
+}
+
+/// ミニマップ1行分の内容ハッシュ（テキスト＋色ラン）。
+fn minimap_row_hash(row: &minimap::Row) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    row.text.hash(&mut hasher);
+    for run in row.runs.iter() {
+        run.len.hash(&mut hasher);
+        run.color.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// ミニマップの描画データとマーカーのキャッシュ。
@@ -807,6 +837,8 @@ struct MinimapCache {
     /// （バッファID, 変更行数, 指紋）
     diff_key: (u64, usize, u64),
     diff_markers: Rc<Vec<(usize, DiffKind)>>,
+    /// データを最後に作り直した時刻（連続打鍵中の再構築デバウンス用）
+    built_at: Instant,
 }
 
 /// これより長い行は「長大行」として扱い、ハイライトは表示範囲だけを
@@ -879,6 +911,18 @@ fn line_window(
         reached_end,
         skipped_width,
     )
+}
+
+/// 行ごとの視覚行数から累積（各行の開始視覚行番号、末尾は総数）を作る。
+fn cumulative_from_counts(counts: &[u32]) -> Vec<usize> {
+    let mut cumulative = Vec::with_capacity(counts.len() + 1);
+    let mut total = 0usize;
+    cumulative.push(0);
+    for count in counts {
+        total += *count as usize;
+        cumulative.push(total);
+    }
+    cumulative
 }
 
 impl HighlightCache {
@@ -1155,8 +1199,16 @@ struct NoteApp {
     highlight_cache: std::cell::RefCell<[Option<HighlightCache>; 2]>,
     /// ミニマップの描画データ／マーカーのキャッシュ
     minimap_cache: std::cell::RefCell<[Option<MinimapCache>; 2]>,
-    /// 折り返しレイアウトのキャッシュ（キー, 累積視覚行数）
-    wrap_layout_cache: std::cell::RefCell<[Option<((u64, u64, i32), Rc<Vec<usize>>)>; 2]>,
+    /// インデント走査のキャッシュ（ペインごと）。
+    /// キー: （バッファID, 版番号, 走査開始行, 走査終了行）
+    indent_scan_cache:
+        std::cell::RefCell<[Option<((u64, u64, usize, usize), Rc<Vec<Option<f32>>>)>; 2]>,
+    /// アクティブインデントガイドのキャッシュ（ペインごと）。
+    /// キー: （バッファID, 版番号, カーソル行, 単位ビット）
+    indent_active_cache:
+        std::cell::RefCell<[Option<((u64, u64, usize, u32), Option<(f32, usize, usize)>)>; 2]>,
+    /// 折り返しレイアウトのキャッシュ（ペインごと、編集は差分更新）
+    wrap_layout_cache: std::cell::RefCell<[Option<WrapLayoutCache>; 2]>,
     /// ミニマップ領域のbounds（ペインごと。クリック位置→行変換用、canvasで更新）
     minimap_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// ミニマップのシェイプ済み行（ペインごと。canvasのpaint側で更新する）
@@ -1353,6 +1405,8 @@ impl NoteApp {
             anim_ticker_running: false,
             highlight_cache: std::cell::RefCell::new([None, None]),
             minimap_cache: std::cell::RefCell::new([None, None]),
+            indent_scan_cache: std::cell::RefCell::new([None, None]),
+            indent_active_cache: std::cell::RefCell::new([None, None]),
             wrap_layout_cache: std::cell::RefCell::new([None, None]),
             minimap_bounds: [
                 Rc::new(Cell::new(Bounds::default())),
@@ -1708,42 +1762,115 @@ impl NoteApp {
     }
 
     /// 折り返しレイアウト（各行の開始視覚行番号の累積、末尾は総数）。
-    /// スクロールバー・ミニマップ・IME位置の換算用。バッファ版と
-    /// 折り返し幅が変わったときだけ再計算する。
+    /// スクロールバー・ミニマップ・IME位置の換算用。編集時は
+    /// 編集ジャーナルで影響行だけ数え直し、全行走査はバッファ切替・
+    /// 幅変更・ジャーナルが途切れた場合だけ行う。
     fn wrap_layout(&self) -> Rc<Vec<usize>> {
         let tab = self.tab();
         let budget = self.wrap_budget_px();
-        let key = (tab.buffer.id(), tab.buffer.version(), budget.round() as i32);
-        if let Some((cached_key, layout)) = &self.wrap_layout_cache.borrow()[tab.pane]
-            && *cached_key == key
-        {
-            return layout.clone();
-        }
+        let key = (tab.buffer.id(), budget.round() as i32);
+        let version = tab.buffer.version();
         let (half_px, full_px) = self.editor_char_widths();
-        let line_count = tab.buffer.line_count();
-        let mut cumulative = Vec::with_capacity(line_count + 1);
-        cumulative.push(0);
-        let mut total = 0usize;
-        tab.buffer.for_each_line(0, line_count, &mut |_, text| {
+        let count_line = |text: &str| -> u32 {
             // 明らかに1行に収まる行は数えずに済ませる
             // （タブは最大で半角4文字分になるため別扱い）
-            let segments = if !text.contains('\t') && text.len() as f32 * full_px <= budget {
+            if !text.contains('\t') && text.len() as f32 * full_px <= budget {
                 1
             } else {
-                wrap_segment_count(text, budget, half_px, full_px)
-            };
-            total += segments;
-            cumulative.push(total);
+                wrap_segment_count(text, budget, half_px, full_px) as u32
+            }
+        };
+        let mut cache = self.wrap_layout_cache.borrow_mut();
+        let entry = &mut cache[tab.pane];
+        if let Some(entry) = entry.as_ref()
+            && entry.key == key
+            && entry.version == version
+        {
+            return entry.cumulative.clone();
+        }
+        // 差分更新を試みる: 同じバッファ・同じ幅で、ジャーナルが
+        // キャッシュ版から現在版まで連続している場合。
+        let mut updated = true;
+        if let Some(entry) = entry.as_mut()
+            && entry.key == key
+            && let Some(journal) = tab.buffer.edit_journal_since(entry.version)
+            // 複数編集の間に描画が挟まらなかった場合、行数が変わる編集が
+            // 混ざると中間状態の行位置で最終テキストを数えてしまうため、
+            // その場合は全再計算に落とす（通常の打鍵は1編集ごとに描画される）
+            && (journal.len() <= 1 || journal.iter().all(|edit| edit.line_delta == 0))
+        {
+            for edit in &journal {
+                let first = edit.first_line;
+                if first > entry.counts.len() {
+                    updated = false;
+                    break;
+                }
+                if edit.last_line == usize::MAX {
+                    // 影響が散らばる編集: first_line 以降を数え直す。
+                    // 行数の増減はジャーナルの delta で合わせる。
+                    let new_len = (entry.counts.len() as isize + edit.line_delta).max(0) as usize;
+                    entry.counts.truncate(first);
+                    let mut counts = Vec::with_capacity(new_len.saturating_sub(first));
+                    tab.buffer.for_each_line(first, new_len, &mut |_, text| {
+                        counts.push(count_line(text));
+                        true
+                    });
+                    while first + counts.len() < new_len {
+                        counts.push(1);
+                    }
+                    entry.counts.extend(counts);
+                } else {
+                    // 編集前の影響範囲 [first, last_before] を、
+                    // 編集後の [first, last_line] の数え直しで置き換える。
+                    let last_before =
+                        (edit.last_line as isize - edit.line_delta).max(first as isize) as usize;
+                    if last_before >= entry.counts.len() && !entry.counts.is_empty() {
+                        // キャッシュと行数が食い違っている（想定外）→全再計算へ
+                        if last_before + 1 != entry.counts.len() {
+                            updated = false;
+                            break;
+                        }
+                    }
+                    let remove_end = (last_before + 1).min(entry.counts.len());
+                    let mut counts = Vec::with_capacity(edit.last_line - first + 1);
+                    tab.buffer
+                        .for_each_line(first, edit.last_line + 1, &mut |_, text| {
+                            counts.push(count_line(text));
+                            true
+                        });
+                    while first + counts.len() <= edit.last_line {
+                        counts.push(1);
+                    }
+                    entry.counts.splice(first..remove_end, counts);
+                }
+            }
+            if entry.counts.len() != tab.buffer.line_count() {
+                updated = false;
+            }
+            if updated {
+                entry.version = version;
+                entry.cumulative = Rc::new(cumulative_from_counts(&entry.counts));
+                return entry.cumulative.clone();
+            }
+        }
+        // 全再計算
+        let line_count = tab.buffer.line_count();
+        let mut counts = Vec::with_capacity(line_count);
+        tab.buffer.for_each_line(0, line_count, &mut |_, text| {
+            counts.push(count_line(text));
             true
         });
-        // for_each_line が最終空行を返さない等のずれを吸収する
-        while cumulative.len() < line_count + 1 {
-            total += 1;
-            cumulative.push(total);
+        while counts.len() < line_count {
+            counts.push(1);
         }
-        let layout = Rc::new(cumulative);
-        self.wrap_layout_cache.borrow_mut()[tab.pane] = Some((key, layout.clone()));
-        layout
+        let cumulative = Rc::new(cumulative_from_counts(&counts));
+        *entry = Some(WrapLayoutCache {
+            key,
+            version,
+            counts,
+            cumulative: cumulative.clone(),
+        });
+        cumulative
     }
 
     /// 現在のスクロール位置の視覚行番号（折り返し時）。
@@ -9247,9 +9374,27 @@ impl NoteApp {
             // 空行補完・単位推定用の走査範囲（表示範囲の前後100行まで）
             let scan_start = first_line.saturating_sub(100);
             let scan_end = (last_line + 101).min(line_count);
-            let indents: Vec<Option<f32>> = (scan_start..scan_end)
-                .map(|line| leading_indent_units(tab.buffer.line(line)))
-                .collect();
+            // 走査結果は（バッファ・版・範囲）でキャッシュする。
+            // カーソル点滅やホバー等の再描画で走査し直さないため。
+            let scan_key = (tab.buffer.id(), tab.buffer.version(), scan_start, scan_end);
+            let indents: Rc<Vec<Option<f32>>> = {
+                let mut cache = self.indent_scan_cache.borrow_mut();
+                let entry = &mut cache[tab.pane];
+                match entry {
+                    Some((key, indents)) if *key == scan_key => indents.clone(),
+                    _ => {
+                        let mut indents = vec![None; scan_end - scan_start];
+                        tab.buffer
+                            .for_each_line(scan_start, scan_end, &mut |line, text| {
+                                indents[line - scan_start] = leading_indent_units(text);
+                                true
+                            });
+                        let indents = Rc::new(indents);
+                        *entry = Some((scan_key, indents.clone()));
+                        indents
+                    }
+                }
+            };
             let unit = detect_indent_unit(&indents);
             // 空行の実効インデント: 前後の非空行のうち深い方に合わせ、
             // ガイドが途切れないようにする（VSCode風）
@@ -9273,12 +9418,16 @@ impl NoteApp {
             }
             // カーソル行の実効インデント（表示範囲外でも判定できるよう
             // カーソル周辺だけ別に走査する）
-            let cursor_indent = {
+            let cursor_indent = if cursor.line >= scan_start && cursor.line < scan_end {
+                effective_of(cursor.line, &indents, scan_start)
+            } else {
                 let start = cursor.line.saturating_sub(100);
                 let end = (cursor.line + 101).min(line_count);
-                let around: Vec<Option<f32>> = (start..end)
-                    .map(|line| leading_indent_units(tab.buffer.line(line)))
-                    .collect();
+                let mut around = vec![None; end - start];
+                tab.buffer.for_each_line(start, end, &mut |line, text| {
+                    around[line - start] = leading_indent_units(text);
+                    true
+                });
                 effective_of(cursor.line, &around, start)
             };
             let cursor_raw = leading_indent_units(tab.buffer.line(cursor.line));
@@ -9297,28 +9446,53 @@ impl NoteApp {
                 Some(indent) => Some(indent),
                 None => active_indent_guide(cursor_indent, unit),
             };
-            let active = active_x.map(|x| {
-                // ブロック範囲: 空行か、インデントがガイドより深い行が
-                // 続く範囲（走査は前後2000行まで）
-                let continues = |line: usize| -> bool {
-                    match leading_indent_units(tab.buffer.line(line)) {
-                        None => true,
-                        Some(indent) => indent > x + 0.01,
-                    }
-                };
-                let mut start = cursor.line;
-                while start > 0 && cursor.line - start < 2000 && continues(start - 1) {
-                    start -= 1;
+            // ブロック範囲の走査は最大4000行に及ぶので、カーソル行と
+            // 版番号が同じ間はキャッシュする（点滅・ホバー再描画対策）。
+            let active_key = (
+                tab.buffer.id(),
+                tab.buffer.version(),
+                cursor.line,
+                unit.to_bits(),
+            );
+            let cached_active = {
+                let cache = self.indent_active_cache.borrow();
+                match &cache[tab.pane] {
+                    Some((key, active)) if *key == active_key => Some(*active),
+                    _ => None,
                 }
-                let mut end = cursor.line;
-                // 閉じ括弧行がブロックの終端なので、下へは伸ばさない
-                if closing_indent.is_none() {
-                    while end + 1 < line_count && end - cursor.line < 2000 && continues(end + 1) {
-                        end += 1;
-                    }
+            };
+            let active = match cached_active {
+                Some(active) => active,
+                None => {
+                    let active = active_x.map(|x| {
+                        // ブロック範囲: 空行か、インデントがガイドより深い行が
+                        // 続く範囲（走査は前後2000行まで）
+                        let continues = |line: usize| -> bool {
+                            match leading_indent_units(tab.buffer.line(line)) {
+                                None => true,
+                                Some(indent) => indent > x + 0.01,
+                            }
+                        };
+                        let mut start = cursor.line;
+                        while start > 0 && cursor.line - start < 2000 && continues(start - 1) {
+                            start -= 1;
+                        }
+                        let mut end = cursor.line;
+                        // 閉じ括弧行がブロックの終端なので、下へは伸ばさない
+                        if closing_indent.is_none() {
+                            while end + 1 < line_count
+                                && end - cursor.line < 2000
+                                && continues(end + 1)
+                            {
+                                end += 1;
+                            }
+                        }
+                        (x, start, end)
+                    });
+                    self.indent_active_cache.borrow_mut()[tab.pane] = Some((active_key, active));
+                    active
                 }
-                (x, start, end)
-            });
+            };
             Some(GuideInfo {
                 unit,
                 effective,
@@ -9704,15 +9878,65 @@ impl NoteApp {
             search_lines: Rc::new(Vec::new()),
             diff_key: (0, 0, 0),
             diff_markers: Rc::new(Vec::new()),
+            built_at: Instant::now(),
         });
         if entry.data_key != data_key {
-            entry.data = Rc::new(minimap::build(
-                &tab.buffer,
-                language,
-                palette.text,
-                &|kind| token_color(kind, dark, palette),
-            ));
-            entry.data_key = data_key;
+            // 差分更新: 同じバッファ・同じ総行数・間引き表示なら、
+            // 編集ジャーナルの影響バケットの代表行だけ作り直す。
+            // （間引き時は行ごとにハイライト状態が独立なので正確）
+            let same_doc = entry.data_key.0 == data_key.0
+                && entry.data_key.2 == data_key.2
+                && entry.data_key.3 == data_key.3
+                && entry.data_key.4 == data_key.4;
+            let mut updated = false;
+            if same_doc
+                && entry.data.stride > 1
+                && entry.data.total_lines == tab.buffer.line_count().max(1)
+                && let Some(journal) = tab.buffer.edit_journal_since(entry.data_key.1)
+                && (journal.len() <= 1 || journal.iter().all(|edit| edit.line_delta == 0))
+                && journal.iter().all(|edit| edit.line_delta == 0)
+            {
+                let stride = entry.data.stride;
+                let data = Rc::make_mut(&mut entry.data);
+                for edit in &journal {
+                    let first_bucket = edit.first_line / stride;
+                    let last_bucket = if edit.last_line == usize::MAX {
+                        data.rows.len().saturating_sub(1)
+                    } else {
+                        (edit.last_line / stride).min(data.rows.len().saturating_sub(1))
+                    };
+                    for bucket in first_bucket..=last_bucket {
+                        if let Some(row) = data.rows.get_mut(bucket) {
+                            *row = minimap::build_row(
+                                &tab.buffer,
+                                row.line,
+                                language,
+                                palette.text,
+                                &|kind| token_color(kind, dark, palette),
+                            );
+                        }
+                    }
+                }
+                entry.data_key = data_key;
+                entry.built_at = Instant::now();
+                updated = true;
+            }
+            if !updated {
+                // 全再構築は連続打鍵中は少し待つ（120ms以内の再構築は
+                // 前のデータをそのまま描き、カーソル点滅等の再描画で
+                // 追いつく）。バッファ切替・テーマ変更は即時。
+                let debounce = same_doc && entry.built_at.elapsed() < Duration::from_millis(120);
+                if !debounce {
+                    entry.data = Rc::new(minimap::build(
+                        &tab.buffer,
+                        language,
+                        palette.text,
+                        &|kind| token_color(kind, dark, palette),
+                    ));
+                    entry.data_key = data_key;
+                    entry.built_at = Instant::now();
+                }
+            }
         }
         if entry.search_key != search_key {
             entry.search_lines = Rc::new(if self.find_open && !self.search_query.is_empty() {
@@ -9804,55 +10028,69 @@ impl NoteApp {
                         // リサイズ中に毎フレーム再シェイプしないよう0.1px刻みに丸める
                         let font_size = (minimap::font_px(row_spacing) * 10.0).round() / 10.0;
                         let font_bits = font_size.to_bits();
-                        let shaped_lines = {
+                        // 行ごとに内容ハッシュでシェイプ結果を再利用する。
+                        // 編集で変わった行だけ再シェイプする。
+                        let shaped_lines: Vec<Option<gpui::ShapedLine>> = {
                             let mut cache = shaped_cell.borrow_mut();
-                            let hit = cache.as_ref().is_some_and(|entry| {
-                                Rc::ptr_eq(&entry.data, &data) && entry.font_bits == font_bits
+                            let entry = cache.get_or_insert_with(|| MinimapShaped {
+                                font_bits,
+                                text_color,
+                                lines: Vec::new(),
                             });
-                            if !hit {
-                                let font = editor_font();
-                                let lines: Vec<Option<gpui::ShapedLine>> = data
-                                    .rows
-                                    .iter()
-                                    .map(|row| {
-                                        if row.text.is_empty() {
-                                            return None;
-                                        }
-                                        let runs: Vec<TextRun> = row
-                                            .runs
-                                            .iter()
-                                            .map(|run| TextRun {
-                                                len: run.len as usize,
-                                                font: font.clone(),
-                                                color: gpui::rgba(
-                                                    (run.color << 8)
-                                                        | if run.color == text_color {
-                                                            0xa6
-                                                        } else {
-                                                            0xf2
-                                                        },
-                                                )
-                                                .into(),
-                                                background_color: None,
-                                                underline: None,
-                                                strikethrough: None,
-                                            })
-                                            .collect();
-                                        Some(window.text_system().shape_line(
-                                            SharedString::from(row.text.clone()),
-                                            px(font_size),
-                                            &runs,
-                                            None,
-                                        ))
-                                    })
-                                    .collect();
-                                *cache = Some(MinimapShaped {
-                                    data: data.clone(),
-                                    font_bits,
-                                    lines: Rc::new(lines),
-                                });
+                            if entry.font_bits != font_bits || entry.text_color != text_color {
+                                entry.font_bits = font_bits;
+                                entry.text_color = text_color;
+                                entry.lines.clear();
                             }
-                            cache.as_ref().unwrap().lines.clone()
+                            entry.lines.resize_with(data.rows.len(), || None);
+                            let font = editor_font();
+                            let mut out = Vec::with_capacity(data.rows.len());
+                            for (index, row) in data.rows.iter().enumerate() {
+                                if row.text.is_empty() {
+                                    entry.lines[index] = None;
+                                    out.push(None);
+                                    continue;
+                                }
+                                let hash = minimap_row_hash(row);
+                                let hit = entry.lines[index]
+                                    .as_ref()
+                                    .is_some_and(|(cached, _)| *cached == hash);
+                                if !hit {
+                                    let runs: Vec<TextRun> = row
+                                        .runs
+                                        .iter()
+                                        .map(|run| TextRun {
+                                            len: run.len as usize,
+                                            font: font.clone(),
+                                            color: gpui::rgba(
+                                                (run.color << 8)
+                                                    | if run.color == text_color {
+                                                        0xa6
+                                                    } else {
+                                                        0xf2
+                                                    },
+                                            )
+                                            .into(),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        })
+                                        .collect();
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(row.text.to_string()),
+                                        px(font_size),
+                                        &runs,
+                                        None,
+                                    );
+                                    entry.lines[index] = Some((hash, shaped));
+                                }
+                                out.push(
+                                    entry.lines[index]
+                                        .as_ref()
+                                        .map(|(_, shaped)| shaped.clone()),
+                                );
+                            }
+                            out
                         };
                         for (row, shaped) in data.rows.iter().zip(shaped_lines.iter()) {
                             let Some(shaped) = shaped else { continue };

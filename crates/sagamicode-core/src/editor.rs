@@ -144,14 +144,26 @@ impl Summary {
 }
 
 /// 行境界で区切られた複数行テキスト。末尾のチャンク以外は `\n` で終わる。
+/// チャンク本文は `Arc<str>` で共有する。rope 全体が永続（persistent）
+/// 構造なので、バッファ複製（分割ペインの同一ファイル同期）は
+/// ルートの Arc を1つ増やすだけで済み、編集は経路上のノードだけを
+/// コピーする（構造共有）。
 #[derive(Clone, Debug)]
 struct Chunk {
-    text: String,
+    text: Arc<str>,
     summary: Summary,
 }
 
 impl Chunk {
     fn new(text: String) -> Self {
+        let summary = Summary::of_chunk(&text);
+        Self {
+            text: Arc::from(text),
+            summary,
+        }
+    }
+
+    fn from_arc(text: Arc<str>) -> Self {
         let summary = Summary::of_chunk(&text);
         Self { text, summary }
     }
@@ -161,15 +173,15 @@ impl Chunk {
 struct Node {
     chunk: Chunk,
     priority: u64,
-    left: Option<Box<Node>>,
-    right: Option<Box<Node>>,
+    left: Option<Arc<Node>>,
+    right: Option<Arc<Node>>,
     summary: Summary,
 }
 
 impl Node {
-    fn new(chunk: Chunk, priority: u64) -> Box<Self> {
+    fn new(chunk: Chunk, priority: u64) -> Arc<Self> {
         let summary = chunk.summary;
-        Box::new(Self {
+        Arc::new(Self {
             chunk,
             priority,
             left: None,
@@ -188,23 +200,31 @@ impl Node {
     }
 }
 
-fn summary_of(node: &Option<Box<Node>>) -> Summary {
+fn summary_of(node: &Option<Arc<Node>>) -> Summary {
     node.as_ref().map_or(Summary::default(), |n| n.summary)
 }
 
 /// treap の merge（左の全要素が右より前）。優先度は小さい方が上。
-fn merge(left: Option<Box<Node>>, right: Option<Box<Node>>) -> Option<Box<Node>> {
+fn merge(left: Option<Arc<Node>>, right: Option<Arc<Node>>) -> Option<Arc<Node>> {
     match (left, right) {
         (None, right) => right,
         (left, None) => left,
-        (Some(mut left), Some(mut right)) => {
+        (Some(left), Some(right)) => {
             if left.priority < right.priority {
-                left.right = merge(left.right.take(), Some(right));
-                left.update();
+                // 共有されているノードはコピーしてから書き換える（永続化）。
+                // 共有がなければ make_mut はそのまま返すので追加コストはない。
+                let mut left = left;
+                let node = Arc::make_mut(&mut left);
+                let right_child = merge(node.right.take(), Some(right));
+                node.right = right_child;
+                node.update();
                 Some(left)
             } else {
-                right.left = merge(Some(left), right.left.take());
-                right.update();
+                let mut right = right;
+                let node = Arc::make_mut(&mut right);
+                let left_child = merge(Some(left), node.left.take());
+                node.left = left_child;
+                node.update();
                 Some(right)
             }
         }
@@ -214,10 +234,10 @@ fn merge(left: Option<Box<Node>>, right: Option<Box<Node>>) -> Option<Box<Node>>
 /// 先頭 `newlines` 個の改行までを左に、それ以降を右に分ける。
 /// 分割点は行境界になるので、両側ともチャンク境界の不変条件を保つ。
 fn split(
-    root: Option<Box<Node>>,
+    root: Option<Arc<Node>>,
     newlines: usize,
     rng: &mut u64,
-) -> (Option<Box<Node>>, Option<Box<Node>>) {
+) -> (Option<Arc<Node>>, Option<Arc<Node>>) {
     let Some(mut node) = root else {
         return (None, None);
     };
@@ -227,20 +247,22 @@ fn split(
     let left_newlines = summary_of(&node.left).newlines;
     let chunk_newlines = node.chunk.summary.newlines;
     if newlines <= left_newlines {
-        let (left, rest) = split(node.left.take(), newlines, rng);
-        node.left = rest;
-        node.update();
+        let node_mut = Arc::make_mut(&mut node);
+        let (left, rest) = split(node_mut.left.take(), newlines, rng);
+        node_mut.left = rest;
+        node_mut.update();
         (left, Some(node))
     } else if newlines > left_newlines + chunk_newlines
         || (newlines == left_newlines + chunk_newlines && node.chunk.text.ends_with('\n'))
     {
+        let node_mut = Arc::make_mut(&mut node);
         let (rest, right) = split(
-            node.right.take(),
+            node_mut.right.take(),
             newlines - left_newlines - chunk_newlines,
             rng,
         );
-        node.right = rest;
-        node.update();
+        node_mut.right = rest;
+        node_mut.update();
         (Some(node), right)
     } else {
         // チャンク内部の行境界で割る。チャンクが改行で終わらない場合
@@ -248,11 +270,15 @@ fn split(
         // 末尾の部分行を右へ回す。
         let in_chunk = newlines - left_newlines; // 1 <= in_chunk <= chunk_newlines
         let byte = byte_after_nth_newline(&node.chunk.text, in_chunk);
-        let right_text = node.chunk.text.split_off(byte);
-        node.chunk.summary = Summary::of_chunk(&node.chunk.text);
-        let right_subtree = node.right.take();
-        node.update();
-        let right_node = Node::new(Chunk::new(right_text), next_priority(rng));
+        // チャンク本文は共有されているので、割った両側を新しい文字列にする
+        // （チャンクは目安2KBなのでコピーは小さい）。
+        let right_text: Arc<str> = Arc::from(&node.chunk.text[byte..]);
+        let left_text: Arc<str> = Arc::from(&node.chunk.text[..byte]);
+        let node_mut = Arc::make_mut(&mut node);
+        node_mut.chunk = Chunk::from_arc(left_text);
+        let right_subtree = node_mut.right.take();
+        node_mut.update();
+        let right_node = Node::new(Chunk::from_arc(right_text), next_priority(rng));
         (Some(node), merge(Some(right_node), right_subtree))
     }
 }
@@ -292,7 +318,7 @@ fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// 所有文字列をチャンク化して treap を作る。1 チャンクならコピーなし。
-fn build_owned(text: String, rng: &mut u64) -> Option<Box<Node>> {
+fn build_owned(text: String, rng: &mut u64) -> Option<Arc<Node>> {
     let ranges = chunk_ranges(&text);
     if ranges.len() <= 1 {
         if text.is_empty() {
@@ -329,7 +355,7 @@ struct Located<'a> {
 
 #[derive(Clone, Debug)]
 struct Rope {
-    root: Option<Box<Node>>,
+    root: Option<Arc<Node>>,
     rng: u64,
 }
 
@@ -600,7 +626,7 @@ impl Rope {
     }
 
     fn collect_all(&self, out: &mut String) {
-        fn walk(node: &Option<Box<Node>>, out: &mut String) {
+        fn walk(node: &Option<Arc<Node>>, out: &mut String) {
             if let Some(node) = node {
                 walk(&node.left, out);
                 out.push_str(&node.chunk.text);
@@ -613,7 +639,7 @@ impl Rope {
     /// バイト範囲 `[start, end)` のテキストを集める（全文コピーはしない）。
     fn collect_range(&self, start: usize, end: usize) -> String {
         let mut out = String::with_capacity(end.saturating_sub(start));
-        fn walk(node: &Option<Box<Node>>, base: usize, start: usize, end: usize, out: &mut String) {
+        fn walk(node: &Option<Arc<Node>>, base: usize, start: usize, end: usize, out: &mut String) {
             let Some(node) = node else { return };
             let left = summary_of(&node.left);
             walk(&node.left, base, start, end, out);
@@ -636,7 +662,7 @@ impl Rope {
     /// 引数は（チャンク, 先頭行番号, 先頭バイトオフセット）。
     fn scan_chunks(&self, callback: &mut dyn FnMut(&Chunk, usize, usize) -> bool) {
         fn walk(
-            node: &Option<Box<Node>>,
+            node: &Option<Arc<Node>>,
             base_line: usize,
             base_byte: usize,
             callback: &mut dyn FnMut(&Chunk, usize, usize) -> bool,
@@ -772,15 +798,30 @@ impl EditRecord {
     }
 }
 
-fn push_capped(stack: &mut Vec<EditRecord>, record: EditRecord) {
+fn push_capped(stack: &mut Vec<Arc<EditRecord>>, record: Arc<EditRecord>) {
     stack.push(record);
     // 件数と合計バイトの両方で古いものから捨てる（最低1件は残す）。
     // 合計はレコード数（最大 201 件）分の整数加算だけで済む。
-    let mut total: usize = stack.iter().map(EditRecord::byte_len).sum();
+    let mut total: usize = stack.iter().map(|record| record.byte_len()).sum();
     while stack.len() > 1 && (stack.len() > UNDO_LIMIT || total > UNDO_BYTE_LIMIT) {
         total -= stack[0].byte_len();
         stack.remove(0);
     }
+}
+
+/// 1回の編集（版番号が1つ進む単位）の影響範囲。
+///
+/// `first_line..=last_line` は編集後文書での影響行範囲。
+/// `line_delta` は行数の増減（編集後 − 編集前）で、編集前の影響範囲は
+/// `first_line..=(last_line - line_delta)` になる。
+/// 影響が文書全体に散らばる編集（全置換・Undo/Redo等）では
+/// `last_line == usize::MAX` として「first_line 以降すべて」を表す。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditJournalEntry {
+    pub version: u64,
+    pub first_line: usize,
+    pub last_line: usize,
+    pub line_delta: isize,
 }
 
 /// rope ベースのテキストバッファ。
@@ -791,14 +832,16 @@ pub struct Buffer {
     rope: Rope,
     cursor: Pos,
     anchor: Option<Pos>,
-    undo_stack: Vec<EditRecord>,
-    redo_stack: Vec<EditRecord>,
+    /// レコードは Arc 共有（バッファ複製時に履歴を深くコピーしないため）。
+    undo_stack: Vec<Arc<EditRecord>>,
+    redo_stack: Vec<Arc<EditRecord>>,
     /// 上下移動で維持したい列。短い行を通っても元の列に戻れるようにする。
     goal_col: Option<usize>,
     /// 内容が変わるたびに増える版番号（復旧・セッション書き出しの差分検出用）。
     version: u64,
-    /// 最近の編集（版番号, 影響を受けた最先行）。古い順。
-    recent_edits: VecDeque<(u64, usize)>,
+    /// 最近の編集ジャーナル。古い順。ハイライト・折り返しレイアウト・
+    /// ミニマップ等の差分更新に使う。
+    recent_edits: VecDeque<EditJournalEntry>,
     /// 複数編集の適用中は rope 再構築を後回しにする。
     defer_rebuild: bool,
 }
@@ -815,9 +858,14 @@ impl std::fmt::Debug for Buffer {
 }
 
 impl Clone for Buffer {
+    /// 複製は同じ文書として扱うため ID を引き継ぐ（分割ペインの
+    /// 同一ファイル同期で、ハイライト等のキャッシュが毎打鍵
+    /// 作り直されないように）。再読込は `Buffer::from_string` 等で
+    /// 新しい ID になるので、そちらとは区別できる。
+    /// rope・Undo履歴は Arc 共有なので複製自体は O(1) に近い。
     fn clone(&self) -> Self {
         Self {
-            id: next_buffer_id(),
+            id: self.id,
             rope: self.rope.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
@@ -1001,25 +1049,57 @@ impl Buffer {
             return Some(0);
         }
         match self.recent_edits.front() {
-            Some(&(oldest_version, _)) if oldest_version <= since_version + 1 => self
+            Some(oldest) if oldest.version <= since_version + 1 => self
                 .recent_edits
                 .iter()
-                .filter(|&&(version, _)| version > since_version)
-                .map(|&(_, line)| line)
+                .filter(|entry| entry.version > since_version)
+                .map(|entry| entry.first_line)
                 .min()
                 .or(Some(0)),
             _ => Some(0),
         }
     }
 
-    fn note_edit(&mut self, min_line: usize) {
-        if let Some(back) = self.recent_edits.back_mut() {
-            if back.0 == self.version {
-                back.1 = back.1.min(min_line);
-                return;
-            }
+    /// `since_version` 以降の編集ジャーナル（古い順）。
+    /// 記録が残っていないほど古い版、または未来の版では `None`
+    /// （呼び出し側は全再計算に落とすこと）。編集がなければ空。
+    pub fn edit_journal_since(&self, since_version: u64) -> Option<Vec<EditJournalEntry>> {
+        if since_version == self.version {
+            return Some(Vec::new());
         }
-        self.recent_edits.push_back((self.version, min_line));
+        if since_version > self.version {
+            return None;
+        }
+        match self.recent_edits.front() {
+            Some(oldest) if oldest.version <= since_version + 1 => Some(
+                self.recent_edits
+                    .iter()
+                    .filter(|entry| entry.version > since_version)
+                    .copied()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// 編集の影響範囲を記録する。`last_line` は編集後文書での最終影響行
+    /// （散らばる編集では `usize::MAX`）、`line_delta` は行数の増減。
+    /// 同じ版で複数回呼ばれたら範囲を広げて1件にまとめる。
+    fn note_edit(&mut self, first_line: usize, last_line: usize, line_delta: isize) {
+        if let Some(back) = self.recent_edits.back_mut()
+            && back.version == self.version
+        {
+            back.first_line = back.first_line.min(first_line);
+            back.last_line = back.last_line.max(last_line);
+            back.line_delta += line_delta;
+            return;
+        }
+        self.recent_edits.push_back(EditJournalEntry {
+            version: self.version,
+            first_line,
+            last_line,
+            line_delta,
+        });
         while self.recent_edits.len() > RECENT_EDIT_LIMIT {
             self.recent_edits.pop_front();
         }
@@ -1122,6 +1202,7 @@ impl Buffer {
             let current_text = self.range_text(start, end);
             match self.undo_stack.last_mut() {
                 Some(top) if top.edits.len() == 1 => {
+                    let top = Arc::make_mut(top);
                     let edit = &mut top.edits[0];
                     if edit.start_before == start_byte
                         && edit.start_before + edit.inserted.len() == end_byte
@@ -1143,7 +1224,7 @@ impl Buffer {
             let deleted = self.range_text(start, end);
             push_capped(
                 &mut self.undo_stack,
-                EditRecord::new(
+                Arc::new(EditRecord::new(
                     vec![Edit {
                         start_before: start_byte,
                         start_after: start_byte,
@@ -1154,7 +1235,7 @@ impl Buffer {
                     self.anchor,
                     cursor_after,
                     None,
-                ),
+                )),
             );
         }
         self.redo_stack.clear();
@@ -1162,7 +1243,11 @@ impl Buffer {
         self.cursor = cursor_after;
         self.anchor = None;
         self.goal_col = None;
-        self.note_edit(start.line);
+        self.note_edit(
+            start.line,
+            cursor_after.line,
+            cursor_after.line as isize - end.line as isize,
+        );
     }
 
     /// 実際の置換を行い、挿入末尾の位置を返す。Undo 記録はしない。
@@ -1350,12 +1435,17 @@ impl Buffer {
             .first()
             .map(|edit| self.rope.byte_to_pos(edit.start_after).line)
             .unwrap_or(0);
+        let lines_before = self.line_count();
         self.apply_record(&record, true);
         self.cursor = self.clamp_pos(record.cursor_before);
         self.anchor = record.anchor_before.map(|pos| self.clamp_pos(pos));
         self.goal_col = None;
         push_capped(&mut self.redo_stack, record);
-        self.note_edit(min_line);
+        self.note_edit(
+            min_line,
+            usize::MAX,
+            self.line_count() as isize - lines_before as isize,
+        );
         true
     }
 
@@ -1368,12 +1458,17 @@ impl Buffer {
             .first()
             .map(|edit| self.rope.byte_to_pos(edit.start_before).line)
             .unwrap_or(0);
+        let lines_before = self.line_count();
         self.apply_record(&record, false);
         self.cursor = self.clamp_pos(record.cursor_after);
         self.anchor = record.anchor_after.map(|pos| self.clamp_pos(pos));
         self.goal_col = None;
         push_capped(&mut self.undo_stack, record);
-        self.note_edit(min_line);
+        self.note_edit(
+            min_line,
+            usize::MAX,
+            self.line_count() as isize - lines_before as isize,
+        );
         true
     }
 
@@ -1702,6 +1797,7 @@ impl Buffer {
         }
 
         let version = self.version;
+        let lines_before = self.line_count();
         if matches.len() > 64 {
             // 一致が多い場合は 1 回の走査で全文を組み立て直す。
             // 一致ごとに置換すると、長大行では行全体のコピーが
@@ -1728,10 +1824,20 @@ impl Buffer {
         self.goal_col = None;
         push_capped(
             &mut self.undo_stack,
-            EditRecord::new(edits, cursor_before, anchor_before, self.cursor, None),
+            Arc::new(EditRecord::new(
+                edits,
+                cursor_before,
+                anchor_before,
+                self.cursor,
+                None,
+            )),
         );
         self.redo_stack.clear();
-        self.note_edit(first_line);
+        self.note_edit(
+            first_line,
+            usize::MAX,
+            self.line_count() as isize - lines_before as isize,
+        );
         total
     }
 
@@ -1767,13 +1873,14 @@ impl Buffer {
         let deleted = self.range_text(start, end);
         let cursor_before = self.cursor;
         let anchor_before = self.anchor;
+        let insert_end = insertion_end(start, text);
         self.replace_range_inner(start, end, text);
         self.cursor = self.clamp_pos(cursor);
         self.anchor = anchor.map(|pos| self.clamp_pos(pos));
         self.goal_col = None;
         push_capped(
             &mut self.undo_stack,
-            EditRecord::new(
+            Arc::new(EditRecord::new(
                 vec![Edit {
                     start_before: start_byte,
                     start_after: start_byte,
@@ -1784,10 +1891,14 @@ impl Buffer {
                 anchor_before,
                 self.cursor,
                 self.anchor,
-            ),
+            )),
         );
         self.redo_stack.clear();
-        self.note_edit(start.line);
+        self.note_edit(
+            start.line,
+            insert_end.line,
+            insert_end.line as isize - end.line as isize,
+        );
     }
 
     /// 現在行、または選択範囲に含まれる行全体を下に複製する。
@@ -2413,6 +2524,57 @@ mod tests {
         assert_eq!(buf.text(), "abか");
         assert!(buf.undo());
         assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn clone_shares_document_but_edits_are_independent() {
+        // 分割ペイン同期用: 複製は同じID（キャッシュを共有できる）で、
+        // 片方を編集しても他方は変わらない（永続ropeの構造共有）。
+        let text = (0..5_000)
+            .map(|i| format!("line {i} abcdefghij"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut buf = Buffer::from_string(text.clone());
+        buf.set_cursor(Pos::new(100, 0), false);
+        buf.insert_text("x");
+        let mut clone = buf.clone();
+        assert_eq!(clone.id(), buf.id());
+        assert_eq!(clone.version(), buf.version());
+        clone.set_cursor(Pos::new(200, 0), false);
+        clone.insert_text("y\nz\n");
+        assert_eq!(buf.line(200), "line 200 abcdefghij");
+        assert_eq!(buf.line_count(), 5_000);
+        assert_eq!(clone.line_count(), 5_002);
+        // Undo履歴も独立（複製側のUndoが元に影響しない）
+        assert!(clone.undo());
+        assert_eq!(clone.line_count(), 5_000);
+        assert_eq!(buf.line(100), "xline 100 abcdefghij");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), text);
+    }
+
+    #[test]
+    fn edit_journal_tracks_ranges() {
+        let mut buf = Buffer::from_text("a\nb\nc\nd");
+        let v0 = buf.version();
+        buf.set_cursor(Pos::new(1, 1), false);
+        buf.insert_text("x\ny");
+        buf.set_cursor(Pos::new(0, 0), false);
+        buf.backspace(); // 先頭では何も起きない
+        let journal = buf.edit_journal_since(v0).unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].first_line, 1);
+        assert_eq!(journal[0].last_line, 2);
+        assert_eq!(journal[0].line_delta, 1);
+        // 現在版からは空、未来版は None
+        assert!(buf.edit_journal_since(buf.version()).unwrap().is_empty());
+        assert!(buf.edit_journal_since(buf.version() + 1).is_none());
+        // Undoは散らばる編集として記録される
+        let v1 = buf.version();
+        assert!(buf.undo());
+        let journal = buf.edit_journal_since(v1).unwrap();
+        assert_eq!(journal[0].last_line, usize::MAX);
+        assert_eq!(journal[0].line_delta, -1);
     }
 
     #[test]

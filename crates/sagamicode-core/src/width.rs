@@ -34,6 +34,11 @@ pub fn char_display_width(ch: char, width_so_far: f32) -> f32 {
         return TAB_WIDTH - (width_so_far % TAB_WIDTH);
     }
     let cp = ch as u32;
+    // ASCII印字可能文字は常に半角1（コードの走査で大半を占めるため
+    // 範囲判定の列を回さずに返す）
+    if (0x20..0x7f).contains(&cp) {
+        return 1.0;
+    }
     // 制御文字・結合文字・異体字セレクタ・ZWJ・肌色修飾子等は幅を持たない
     if cp < 0x20
         || (0x7f..0xa0).contains(&cp)
