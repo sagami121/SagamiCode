@@ -233,6 +233,82 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
     scroll_col
 }
 
+/// インデントガイド計算で走査する行頭空白の上限（文字数）。
+/// 空白だけの長大行でも描画が重くならないよう打ち切る。
+const INDENT_SCAN_MAX_CHARS: usize = 512;
+/// ガイドを描くインデント幅の上限（表示幅単位）。
+const INDENT_MAX_UNITS: f32 = 256.0;
+
+/// 行頭インデントの表示幅。空白だけの行（空行）は `None`。
+/// スペース=1、タブは次のタブストップ（4の倍数）まで、全角スペース等の
+/// その他の空白は表示幅どおり数えるので、タブ/スペース混在でも破綻しない。
+pub fn leading_indent_units(line: &str) -> Option<f32> {
+    let mut width = 0.0f32;
+    for ch in line.chars().take(INDENT_SCAN_MAX_CHARS) {
+        match ch {
+            ' ' => width += 1.0,
+            '\t' => width += TAB_WIDTH - (width % TAB_WIDTH),
+            c if c.is_whitespace() => width += char_display_width(c, width),
+            _ => return Some(width.min(INDENT_MAX_UNITS)),
+        }
+        if width >= INDENT_MAX_UNITS {
+            return Some(INDENT_MAX_UNITS);
+        }
+    }
+    // 空白だけ、または走査上限まで空白が続く行は空行扱い
+    None
+}
+
+/// インデント幅の列からインデント単位（1レベル分の幅）を推定する。
+/// 連続する非空行のインデント差の最頻値を採用し、判定できなければ
+/// タブ幅（4）を返す。2スペース／4スペース／タブのどれでも合う。
+pub fn detect_indent_unit(indents: &[Option<f32>]) -> f32 {
+    // 候補 1..=8 の出現数（差が整数でないものは数えない）
+    let mut counts = [0usize; 9];
+    let mut prev: Option<f32> = None;
+    for indent in indents.iter().flatten() {
+        if let Some(prev) = prev {
+            let diff = (indent - prev).abs();
+            if (1.0..=8.0).contains(&diff) && (diff - diff.round()).abs() < 0.01 {
+                counts[diff.round() as usize] += 1;
+            }
+        }
+        prev = Some(*indent);
+    }
+    let mut best = TAB_WIDTH;
+    let mut best_count = 0;
+    for (unit, count) in counts.iter().enumerate().skip(1) {
+        if *count > best_count {
+            best_count = *count;
+            best = unit as f32;
+        }
+    }
+    best
+}
+
+/// インデント幅 `indent_units` の行に描くガイドの x 位置（表示幅単位）。
+/// VSCode と同じく、行頭（0）から単位ごとに、インデント幅未満の位置へ引く。
+/// 例: 単位4・インデント8なら [0, 4]、インデント6なら [0, 4]。
+pub fn indent_guide_positions(indent_units: f32, unit: f32) -> Vec<f32> {
+    if unit <= 0.0 || indent_units <= 0.0 {
+        return Vec::new();
+    }
+    let mut positions = Vec::new();
+    let mut x = 0.0;
+    while x < indent_units - 0.01 && positions.len() < 64 {
+        positions.push(x);
+        x += unit;
+    }
+    positions
+}
+
+/// カーソル行のインデントに対するアクティブガイドの x 位置。
+/// その行が属するブロックのガイド（最も内側）を返す。
+/// インデント0の行では `None`。
+pub fn active_indent_guide(indent_units: f32, unit: f32) -> Option<f32> {
+    indent_guide_positions(indent_units, unit).pop()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +519,49 @@ mod tests {
         assert_eq!(col_for_display_width(text, 1.0 + f * 0.6), 4);
         assert_eq!(text_width_px_up_to("👨\u{200d}👩", 3, 7.0, 14.0), 14.0);
         assert_eq!(col_for_text_width_px("🇯🇵x", 14.0 * 0.6, 7.0, 14.0), 2);
+    }
+
+    #[test]
+    fn indent_units_spaces_tabs_and_blank() {
+        assert_eq!(leading_indent_units("code"), Some(0.0));
+        assert_eq!(leading_indent_units("    code"), Some(4.0));
+        assert_eq!(leading_indent_units("\t\tcode"), Some(8.0));
+        // タブ/スペース混在: 2スペース+タブは次のタブストップ(4)まで
+        assert_eq!(leading_indent_units("  \tcode"), Some(4.0));
+        assert_eq!(leading_indent_units("\t  code"), Some(6.0));
+        // 空行は None
+        assert_eq!(leading_indent_units(""), None);
+        assert_eq!(leading_indent_units("    "), None);
+        assert_eq!(leading_indent_units("\t"), None);
+    }
+
+    #[test]
+    fn indent_unit_detection() {
+        // 4スペース
+        let indents = [Some(0.0), Some(4.0), Some(8.0), Some(4.0), Some(0.0)];
+        assert_eq!(detect_indent_unit(&indents), 4.0);
+        // 2スペース
+        let indents = [Some(0.0), Some(2.0), Some(4.0), Some(6.0), Some(2.0)];
+        assert_eq!(detect_indent_unit(&indents), 2.0);
+        // 空行を挟んでも判定できる
+        let indents = [Some(0.0), None, Some(2.0), None, Some(4.0)];
+        assert_eq!(detect_indent_unit(&indents), 2.0);
+        // 判定材料がなければタブ幅
+        assert_eq!(detect_indent_unit(&[Some(0.0), Some(0.0)]), TAB_WIDTH);
+        assert_eq!(detect_indent_unit(&[]), TAB_WIDTH);
+    }
+
+    #[test]
+    fn indent_guide_positions_and_active() {
+        assert_eq!(indent_guide_positions(0.0, 4.0), Vec::<f32>::new());
+        assert_eq!(indent_guide_positions(4.0, 4.0), vec![0.0]);
+        assert_eq!(indent_guide_positions(8.0, 4.0), vec![0.0, 4.0]);
+        // 単位の倍数でないインデントでも内側まで引く
+        assert_eq!(indent_guide_positions(6.0, 4.0), vec![0.0, 4.0]);
+        assert_eq!(indent_guide_positions(6.0, 2.0), vec![0.0, 2.0, 4.0]);
+        assert_eq!(active_indent_guide(8.0, 4.0), Some(4.0));
+        assert_eq!(active_indent_guide(4.0, 4.0), Some(0.0));
+        assert_eq!(active_indent_guide(0.0, 4.0), None);
     }
 }
 

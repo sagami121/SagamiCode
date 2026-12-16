@@ -250,6 +250,12 @@ pub const COMMANDS: &[CommandDef] = &[
         CommandAction::Menu(MenuAction::ToggleMinimap),
     ),
     cmd(
+        "toggle-indent-guides",
+        "cmd.toggle_indent_guides",
+        "",
+        CommandAction::Menu(MenuAction::ToggleIndentGuides),
+    ),
+    cmd(
         "toggle-terminal",
         "cmd.toggle_terminal",
         "Ctrl+`",

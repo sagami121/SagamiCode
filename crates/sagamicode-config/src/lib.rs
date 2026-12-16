@@ -84,6 +84,8 @@ pub struct Config {
     pub animations: bool,
     /// ミニマップ（エディタ右端の縮小表示）を表示するか
     pub show_minimap: bool,
+    /// インデントガイド（VSCode風の縦線）を表示するか
+    pub show_indent_guides: bool,
     /// UI言語（"system" / "ja" / "en" / "zh-CN" / "ko"。"system" はシステム言語に従う）
     pub language: String,
     /// ターミナルのシェル選択（"auto" / "pwsh" / "powershell" / "cmd"。
@@ -128,6 +130,7 @@ impl Default for Config {
             syntax_highlight: true,
             animations: true,
             show_minimap: true,
+            show_indent_guides: true,
             language: "system".to_string(),
             terminal_shell: "auto".to_string(),
             terminal_height: TERMINAL_HEIGHT_DEFAULT,
@@ -476,6 +479,7 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "syntax_highlight" => set_bool!(syntax_highlight),
             "animations" => set_bool!(animations),
             "show_minimap" => set_bool!(show_minimap),
+            "show_indent_guides" => set_bool!(show_indent_guides),
             "file_associations" => set_bool!(file_associations),
             "setup_completed" => set_bool!(setup_completed),
             "language" => {
@@ -986,6 +990,8 @@ mod tests {
         let loaded: Config = toml::from_str("dark = false\n").unwrap();
         assert!(!loaded.dark);
         assert_eq!(loaded.font_size, Config::default().font_size);
+        // 後から追加されたキーが無い既存設定でも既定ONになる
+        assert!(loaded.show_indent_guides);
     }
 
     #[test]

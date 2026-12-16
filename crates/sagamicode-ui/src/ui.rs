@@ -1350,6 +1350,14 @@ pub fn render_settings(
                 |this| this.config.show_minimap = !this.config.show_minimap,
                 cx,
             ))
+            .child(toggle(
+                t("common.indent_guides"),
+                t("settings.indent_guides_desc"),
+                "text_fields",
+                app.config.show_indent_guides,
+                |this| this.config.show_indent_guides = !this.config.show_indent_guides,
+                cx,
+            ))
             .child(chip_card(
                 t("settings.terminal_shell"),
                 t("settings.terminal_shell_desc"),

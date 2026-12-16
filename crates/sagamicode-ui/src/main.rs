@@ -22,8 +22,9 @@ mod ui;
 
 use sagamicode_config as config;
 use sagamicode_core::width::{
-    adjusted_scroll_col, char_display_width, char_width_px, char_width_px_measured,
-    col_for_text_width_px, display_width, text_width_px_up_to, wrap_segment_count,
+    active_indent_guide, adjusted_scroll_col, char_display_width, char_width_px,
+    char_width_px_measured, col_for_text_width_px, detect_indent_unit, display_width,
+    indent_guide_positions, leading_indent_units, text_width_px_up_to, wrap_segment_count,
     wrap_segment_for_col, wrap_segments_from,
 };
 use sagamicode_core::{editor, textio};
@@ -287,6 +288,10 @@ struct Palette {
     border: u32,
     selection: u32,
     gutter: u32,
+    /// インデントガイド（縦線）
+    indent_guide: u32,
+    /// カーソル行が属するブロックのインデントガイド（少し濃い）
+    indent_guide_active: u32,
 }
 
 impl Palette {
@@ -312,6 +317,8 @@ impl Palette {
                 border: 0x3d3d3d,
                 selection: 0x264f78,
                 gutter: 0x6e6e6e,
+                indent_guide: 0x404040,
+                indent_guide_active: 0x707070,
             }
         } else {
             Self {
@@ -334,6 +341,8 @@ impl Palette {
                 border: 0xe0e0e0,
                 selection: 0xcce8ff,
                 gutter: 0x9a9a9a,
+                indent_guide: 0xe3e3e3,
+                indent_guide_active: 0xa8a8a8,
             }
         }
     }
@@ -572,6 +581,7 @@ enum MenuAction {
     ToggleHighlight,
     ToggleAnimations,
     ToggleMinimap,
+    ToggleIndentGuides,
     ToggleTerminal,
     NewTerminal,
     CommandPalette,
@@ -5581,6 +5591,21 @@ impl NoteApp {
                     )],
                 );
             }
+            MenuAction::ToggleIndentGuides => {
+                self.config.show_indent_guides = !self.config.show_indent_guides;
+                self.save_config();
+                self.status = tf(
+                    "msg.indent_guides_state",
+                    &[(
+                        "state",
+                        if self.config.show_indent_guides {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                    )],
+                );
+            }
             MenuAction::ToggleTerminal => self.toggle_terminal(cx),
             MenuAction::NewTerminal => self.new_terminal(cx),
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
@@ -7758,6 +7783,12 @@ impl NoteApp {
                     MenuAction::ToggleMinimap,
                 )),
                 Some((
+                    t("common.indent_guides"),
+                    "",
+                    self.config.show_indent_guides,
+                    MenuAction::ToggleIndentGuides,
+                )),
+                Some((
                     t("common.terminal"),
                     "Ctrl+`",
                     self.terminal.open && !self.terminal.closing,
@@ -8447,6 +8478,103 @@ impl NoteApp {
                 .collect()
         };
         let line_colors = self.highlight_colors(&windows, palette);
+
+        // インデントガイド（VSCode風の縦線）。表示行の前後少しだけ
+        // 走査して、インデント単位の推定と空行のインデント補完を行う。
+        // 長大行でも行頭空白の走査は上限付きなので重くならない。
+        struct GuideInfo {
+            unit: f32,
+            /// 表示中の論理行ごとの実効インデント（空行は前後から推定）
+            effective: std::collections::HashMap<usize, f32>,
+            /// アクティブガイド（x位置, 開始行, 終了行）。カーソル行が
+            /// 属するブロックの範囲だけ少し濃く描く
+            active: Option<(f32, usize, usize)>,
+        }
+        let guides: Option<GuideInfo> = if self.config.show_indent_guides && !windows.is_empty() {
+            let line_count = tab.buffer.line_count();
+            let first_line = windows.iter().map(|w| w.0).min().unwrap_or(0);
+            let last_line = windows.iter().map(|w| w.0).max().unwrap_or(0);
+            // 空行補完・単位推定用の走査範囲（表示範囲の前後100行まで）
+            let scan_start = first_line.saturating_sub(100);
+            let scan_end = (last_line + 101).min(line_count);
+            let indents: Vec<Option<f32>> = (scan_start..scan_end)
+                .map(|line| leading_indent_units(tab.buffer.line(line)))
+                .collect();
+            let unit = detect_indent_unit(&indents);
+            // 空行の実効インデント: 前後の非空行のうち深い方に合わせ、
+            // ガイドが途切れないようにする（VSCode風）
+            let effective_of = |line: usize, indents: &[Option<f32>], base: usize| -> f32 {
+                let index = line - base;
+                if let Some(indent) = indents[index] {
+                    return indent;
+                }
+                let prev = indents[..index].iter().rev().flatten().next().copied();
+                let next = indents[index + 1..].iter().flatten().next().copied();
+                match (prev, next) {
+                    (Some(prev), Some(next)) => prev.max(next),
+                    (Some(prev), None) => prev,
+                    (None, Some(next)) => next,
+                    (None, None) => 0.0,
+                }
+            };
+            let mut effective = std::collections::HashMap::new();
+            for line in first_line..=last_line {
+                effective.insert(line, effective_of(line, &indents, scan_start));
+            }
+            // カーソル行の実効インデント（表示範囲外でも判定できるよう
+            // カーソル周辺だけ別に走査する）
+            let cursor_indent = {
+                let start = cursor.line.saturating_sub(100);
+                let end = (cursor.line + 101).min(line_count);
+                let around: Vec<Option<f32>> = (start..end)
+                    .map(|line| leading_indent_units(tab.buffer.line(line)))
+                    .collect();
+                effective_of(cursor.line, &around, start)
+            };
+            let cursor_raw = leading_indent_units(tab.buffer.line(cursor.line));
+            // 閉じ括弧だけの行（インデント0）では、そのブロックの
+            // ガイド（x=0）をアクティブにする
+            let closing_line = cursor_raw == Some(0.0)
+                && tab
+                    .buffer
+                    .line(cursor.line)
+                    .trim_start()
+                    .starts_with(['}', ']', ')']);
+            let active_x = active_indent_guide(cursor_indent, unit).or(if closing_line {
+                Some(0.0)
+            } else {
+                None
+            });
+            let active = active_x.map(|x| {
+                // ブロック範囲: 空行か、インデントがガイドより深い行が
+                // 続く範囲（走査は前後2000行まで）
+                let continues = |line: usize| -> bool {
+                    match leading_indent_units(tab.buffer.line(line)) {
+                        None => true,
+                        Some(indent) => indent > x + 0.01,
+                    }
+                };
+                let mut start = cursor.line;
+                while start > 0 && cursor.line - start < 2000 && continues(start - 1) {
+                    start -= 1;
+                }
+                let mut end = cursor.line;
+                if !closing_line {
+                    while end + 1 < line_count && end - cursor.line < 2000 && continues(end + 1) {
+                        end += 1;
+                    }
+                }
+                (x, start, end)
+            });
+            Some(GuideInfo {
+                unit,
+                effective,
+                active,
+            })
+        } else {
+            None
+        };
+
         let mut lines = div().flex().flex_col().w_full();
         for (
             window_index,
@@ -8539,6 +8667,40 @@ impl NoteApp {
                 .text_size(px(font_size))
                 .line_height(px(line_height))
                 .text_color(rgb(palette.text));
+            // インデントガイドをテキストの下に絶対配置で描く。
+            // text_row の ml（横スクロール補正）がそのまま効くので、
+            // 横スクロール時も文字と一緒に動き、クリップもされる。
+            // 折り返しの2行目以降も同じ位置に描いて縦線を継続させる。
+            if let Some(guides) = &guides {
+                let indent = guides.effective.get(&line_index).copied().unwrap_or(0.0);
+                for x_units in indent_guide_positions(indent, guides.unit) {
+                    let x_px = x_units * half_px;
+                    if x_px + shift_px < -1.0 {
+                        continue;
+                    }
+                    if bounds_width > 0.0 && x_px + shift_px > bounds_width {
+                        continue;
+                    }
+                    let is_active = guides.active.is_some_and(|(active_x, start, end)| {
+                        (active_x - x_units).abs() < 0.01
+                            && line_index >= start
+                            && line_index <= end
+                    });
+                    text_row = text_row.child(
+                        div()
+                            .absolute()
+                            .left(px(x_px))
+                            .top(px(0.0))
+                            .w(px(1.0))
+                            .h(px(line_height))
+                            .bg(rgb(if is_active {
+                                palette.indent_guide_active
+                            } else {
+                                palette.indent_guide
+                            })),
+                    );
+                }
+            }
             if !segments.is_empty() {
                 text_row = text_row.child(styled_line_div(segments, palette));
             }
