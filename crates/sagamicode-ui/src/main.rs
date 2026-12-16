@@ -720,29 +720,36 @@ const MAX_RENDER_LINE_CHARS: usize = 1_000;
 /// 「終了列より大きい」ことだけが分かる下限値（usize::MAX ではない）。
 fn line_window(
     text: &str,
-    col_offset: usize,
+    scroll_units: usize,
     width_budget: f32,
 ) -> (usize, usize, String, bool, f32) {
-    let mut chars = text.char_indices();
-    // col_offset まで進める（バイト位置と表示幅だけ取る。文字列コピーはしない）
-    // 飛ばした分の表示幅は、行ごとに文字構成が違っても横スクロールで
-    // 文字の相対位置がずれないよう描画側の左マージン補正に使う。
+    // scroll_units は表示幅単位（半角=1）。その位置を含む文字から窓を始め、
+    // 開始文字の左端との差（skipped_width - scroll_units、0以下）を
+    // 描画側の左マージン補正に使う。全行が同じ量だけ動く。
     let mut start_byte = text.len();
-    let mut start_col = col_offset;
+    let mut start_col = 0usize;
     let mut skipped_width = 0.0f32;
-    for _ in 0..col_offset {
-        match chars.next() {
-            Some((_, ch)) => skipped_width += char_display_width(ch, skipped_width),
-            None => {
-                start_col = text.chars().count();
-                break;
-            }
+    let mut width = 0.0f32;
+    let mut found = false;
+    for (col, (byte, ch)) in text.char_indices().enumerate() {
+        let w = char_display_width(ch, width);
+        if width + w > scroll_units as f32 {
+            start_byte = byte;
+            start_col = col;
+            skipped_width = width;
+            found = true;
+            break;
         }
+        width += w;
+        start_col = col + 1;
     }
-    if let Some((byte, _)) = chars.clone().next() {
-        start_byte = byte;
-    } else if start_col == col_offset {
-        start_byte = text.len();
+    if !found {
+        skipped_width = width;
+    }
+    if scroll_units == 0 {
+        start_byte = 0;
+        start_col = 0;
+        skipped_width = 0.0;
     }
     // 窓の終了位置: 表示幅予算か文字数上限まで
     let mut width = 0.0f32;
@@ -754,7 +761,7 @@ fn line_window(
             reached_end = false;
             break;
         }
-        width += char_display_width(ch, width);
+        width += char_display_width(ch, skipped_width + width);
         end_byte = start_byte + byte + ch.len_utf8();
         end_col += 1;
     }
@@ -7545,7 +7552,8 @@ impl NoteApp {
         };
         // pt_1（4px）分を引いた可視行数
         let visible_rows = ((height - 4.0) / self.line_height()).floor().max(1.0);
-        let max_cols = self.editor_max_cols() as f32;
+        // scroll_col は表示幅単位。全角中心の行でもバーが出るよう2倍で概算
+        let max_cols = self.editor_max_cols() as f32 * 2.0;
         let visible_cols = ((width - gutter_width - 12.0) / self.editor_char_widths().0)
             .floor()
             .max(1.0);

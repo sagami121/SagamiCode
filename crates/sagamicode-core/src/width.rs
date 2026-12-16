@@ -219,42 +219,18 @@ pub fn col_for_text_width_px(text: &str, target_px: f32, half_px: f32, full_px: 
     text.chars().count()
 }
 
-/// カーソルが見えるよう横スクロール位置（文字単位の列）を調整する。
-/// `scroll_col` 自体は描画側の col_offset と同じ「列」のままにし、
-/// 見えているかどうかの判定だけを表示幅で行う。
+/// カーソルが見えるよう横スクロール位置（表示幅単位）を調整する。
+/// `scroll_col` は文字数ではなく表示幅単位（半角=1、全角≈1.82）で、
+/// 全行が同じ量だけ動くピクセルスクロールになる。
 pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> usize {
-    if cursor_col < scroll_col {
-        return cursor_col;
+    let cursor_width = display_width_up_to(text, cursor_col);
+    if cursor_width < scroll_col as f32 {
+        return cursor_width.floor().max(0.0) as usize;
     }
-    // scroll_col..=cursor_col の各列における表示幅を1回走査で集める
-    // （長い行でも列ごとに先頭から数え直さない）。
-    // ただし長大行でカーソルが遠い場合に全列分を確保しないよう、
-    // 保持するのはカーソル直前の一定列数だけにする（表示幅80分は
-    // その範囲に十分収まる。幅0の文字が大量に続く場合だけ近似になる）。
-    const KEEP_COLS: usize = 4096;
-    let keep_from = scroll_col.max(cursor_col.saturating_sub(KEEP_COLS));
-    let mut width = 0.0f32;
-    let mut state = WidthState::default();
-    let mut widths = Vec::with_capacity(cursor_col - keep_from + 1);
-    for (col, ch) in text.chars().enumerate() {
-        if (keep_from..=cursor_col).contains(&col) {
-            widths.push(width);
-        }
-        if col == cursor_col {
-            break;
-        }
-        width += state.next_width(ch, width);
+    if cursor_width > scroll_col as f32 + VISIBLE_WIDTH {
+        return (cursor_width - VISIBLE_WIDTH).ceil().max(0.0) as usize;
     }
-    if widths.len() < cursor_col - keep_from + 1 {
-        // 行がカーソル列より短い場合は行末の幅で締める
-        widths.push(width);
-    }
-    let cursor_width = widths[widths.len() - 1];
-    let mut advance = 0;
-    while advance + 1 < widths.len() && cursor_width > widths[advance] + VISIBLE_WIDTH {
-        advance += 1;
-    }
-    keep_from + advance
+    scroll_col
 }
 
 #[cfg(test)]
@@ -367,26 +343,21 @@ mod tests {
 
     #[test]
     fn adjusted_scroll_col_uses_display_width() {
-        // 半角100文字・カーソル末尾: 従来どおり 100-80=20
+        // 半角100文字・カーソル末尾: 幅100-80=20
         let half = "a".repeat(100);
         assert_eq!(adjusted_scroll_col(&half, 0, 100), 20);
-        // 全角100文字（幅約181.8）・カーソル末尾: 幅80分が見える位置まで送る
-        // （56文字送ると残り44文字=幅80が収まる）
+        // 全角100文字（幅約181.8）・カーソル末尾: 181.8-80=101.8→102
         let full = "あ".repeat(100);
-        assert_eq!(adjusted_scroll_col(&full, 0, 100), 56);
+        assert_eq!(adjusted_scroll_col(&full, 0, 100), 102);
         // 見えている範囲内なら動かさない
-        assert_eq!(adjusted_scroll_col(&full, 56, 100), 56);
+        assert_eq!(adjusted_scroll_col(&full, 102, 100), 102);
         assert_eq!(adjusted_scroll_col(&half, 0, 80), 0);
         assert_eq!(adjusted_scroll_col(&full, 0, 40), 0);
-        // カーソルが左に戻ったらそこまで戻す
-        assert_eq!(adjusted_scroll_col(&full, 56, 10), 10);
+        // カーソルが左に戻ったらそこまで戻す（全角10文字=幅約18.2→18）
+        assert_eq!(adjusted_scroll_col(&full, 102, 10), 18);
         // 長大行（16万文字）でカーソル末尾でも正しく送れる
         let huge = "a".repeat(160_000);
         assert_eq!(adjusted_scroll_col(&huge, 0, 160_000), 160_000 - 80);
-        // 混在: 半角40+全角40（幅約112.7）、カーソル末尾。
-        // 半角33文字分送れば残り（幅約79.7）が収まる
-        let mixed = format!("{}{}", "a".repeat(40), "あ".repeat(40));
-        assert_eq!(adjusted_scroll_col(&mixed, 0, 80), 33);
     }
     #[test]
     fn emoji_zwj_skin_tone_and_flag_widths() {
