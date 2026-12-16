@@ -718,14 +718,21 @@ const MAX_RENDER_LINE_CHARS: usize = 1_000;
 /// 戻り値は (開始列, 終了列, 窓テキスト, 行全体の文字数)。
 /// 行全体の文字数は、窓が末尾まで届いた場合だけ正確で、届かない場合は
 /// 「終了列より大きい」ことだけが分かる下限値（usize::MAX ではない）。
-fn line_window(text: &str, col_offset: usize, width_budget: f32) -> (usize, usize, String, bool) {
+fn line_window(
+    text: &str,
+    col_offset: usize,
+    width_budget: f32,
+) -> (usize, usize, String, bool, f32) {
     let mut chars = text.char_indices();
-    // col_offset まで進める（バイト位置だけ取る。文字列コピーはしない）
+    // col_offset まで進める（バイト位置と表示幅だけ取る。文字列コピーはしない）
+    // 飛ばした分の表示幅は、行ごとに文字構成が違っても横スクロールで
+    // 文字の相対位置がずれないよう描画側の左マージン補正に使う。
     let mut start_byte = text.len();
     let mut start_col = col_offset;
+    let mut skipped_width = 0.0f32;
     for _ in 0..col_offset {
         match chars.next() {
-            Some(_) => {}
+            Some((_, ch)) => skipped_width += char_display_width(ch, skipped_width),
             None => {
                 start_col = text.chars().count();
                 break;
@@ -759,6 +766,7 @@ fn line_window(text: &str, col_offset: usize, width_budget: f32) -> (usize, usiz
         end_col,
         text[start_byte..end_byte].to_string(),
         reached_end,
+        skipped_width,
     )
 }
 
@@ -5636,11 +5644,10 @@ impl NoteApp {
             .clamp(0, tab.buffer.line_count().saturating_sub(1) as isize)
             as usize;
         // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）
-        let col_offset = tab.scroll_col;
         let line_text = tab.buffer.line(line);
-        // 表示開始位置までの実測幅にクリック位置を足して列へ戻す。
-        // ガター側（x<0）でも隠れた部分の列まで戻れるよう負値もそのまま使う。
-        let target_px = text_width_px_up_to(line_text, col_offset, half_px, full_px) + x;
+        // 描画側は全行を scroll_col 分の名目幅だけ左へ寄せているので、
+        // クリック位置にその分を足して列へ戻す。
+        let target_px = tab.scroll_col as f32 * half_px + x;
         Pos {
             line,
             col: col_for_text_width_px(line_text, target_px, half_px, full_px),
@@ -6097,10 +6104,9 @@ impl EntityInputHandler for NoteApp {
             let (half_px, full_px) = self.editor_char_widths();
             // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）。
             // x座標はカーソルまでの実測幅で計算する。
-            let col_offset = tab.scroll_col;
             let line_text = tab.buffer.line(cursor.line);
             let cursor_px = text_width_px_up_to(line_text, cursor.col, half_px, full_px);
-            let offset_px = text_width_px_up_to(line_text, col_offset, half_px, full_px);
+            let offset_px = tab.scroll_col as f32 * half_px;
             let visible_px = (cursor_px - offset_px).max(0.0);
             let x = bounds.origin.x + px(gutter + visible_px);
             let y = bounds.origin.y
@@ -7579,13 +7585,13 @@ impl NoteApp {
     /// ウィンドウでキャッシュし、全行分の状態は保持しない。
     fn highlight_colors(
         &self,
-        windows: &[(usize, usize, String, bool)],
+        windows: &[(usize, usize, String, bool, f32)],
         palette: Palette,
     ) -> Vec<Vec<u32>> {
         let tab = self.tab();
         let plain: Vec<Vec<u32>> = windows
             .iter()
-            .map(|(_, _, text, _)| vec![palette.text; text.chars().count()])
+            .map(|(_, _, text, _, _)| vec![palette.text; text.chars().count()])
             .collect();
         if windows.is_empty() || !self.config.syntax_highlight || tab.loading {
             return plain;
@@ -7620,7 +7626,7 @@ impl NoteApp {
         let dark = self.config.dark;
         windows
             .iter()
-            .map(|(line_index, start_col, window_text, _)| {
+            .map(|(line_index, start_col, window_text, _, _)| {
                 let mut colors = vec![palette.text; window_text.chars().count()];
                 let state = states
                     .get(line_index - start_line)
@@ -7702,16 +7708,16 @@ impl NoteApp {
         } else {
             200.0
         };
-        let windows: Vec<(usize, usize, String, bool)> = (start_line..end_line)
+        let windows: Vec<(usize, usize, String, bool, f32)> = (start_line..end_line)
             .map(|line_index| {
-                let (start_col, _, text, reached_end) =
+                let (start_col, _, text, reached_end, skipped_width) =
                     line_window(tab.buffer.line(line_index), tab.scroll_col, width_budget);
-                (line_index, start_col, text, reached_end)
+                (line_index, start_col, text, reached_end, skipped_width)
             })
             .collect();
         let line_colors = self.highlight_colors(&windows, palette);
         let mut lines = div().flex().flex_col().w_full();
-        for (window_index, (line_index, col_offset, window_text, reached_end)) in
+        for (window_index, (line_index, col_offset, window_text, reached_end, skipped_width)) in
             windows.into_iter().enumerate()
         {
             let colors = &line_colors[window_index];
@@ -7771,6 +7777,11 @@ impl NoteApp {
             let is_cursor_line = cursor.line == line_index && cursor.col >= col_offset;
             let cursor_col_in_view = cursor.col.saturating_sub(col_offset);
 
+            // 横スクロール補正: 飛ばした文字の実幅と scroll_col 分の
+            // 名目幅の差だけ左へ寄せ、全行が同じpx量だけ動くようにする
+            // （行ごとに全角/半角の構成が違うと相対位置がずれて見えるため）
+            let (half_px, _) = self.editor_char_widths();
+            let shift_px = skipped_width * half_px - tab.scroll_col as f32 * half_px;
             let mut text_row = div()
                 .relative()
                 .flex()
@@ -7778,6 +7789,7 @@ impl NoteApp {
                 .items_start()
                 .flex_1()
                 .min_w_0()
+                .ml(px(shift_px))
                 .font(editor_font())
                 .text_size(px(font_size))
                 .line_height(px(line_height))
@@ -9277,34 +9289,34 @@ mod tests {
     fn line_window_limits_long_line() {
         // 改行なしJSON相当の長大行でも窓は表示幅分だけ
         let text = "a".repeat(160_000);
-        let (start, end, window, reached_end) = line_window(&text, 0, 200.0);
+        let (start, end, window, reached_end, _) = line_window(&text, 0, 200.0);
         assert_eq!(start, 0);
         assert!(end <= 202, "end={end}");
         assert_eq!(window.chars().count(), end);
         assert!(!reached_end);
         // 横スクロールして末尾付近: 窓は末尾まで届く
-        let (start, end, window, reached_end) = line_window(&text, 159_950, 200.0);
+        let (start, end, window, reached_end, _) = line_window(&text, 159_950, 200.0);
         assert_eq!((start, end), (159_950, 160_000));
         assert_eq!(window.len(), 50);
         assert!(reached_end);
         // オフセットが行末を超えたら空窓
-        let (start, end, window, reached_end) = line_window(&text, 200_000, 200.0);
+        let (start, end, window, reached_end, _) = line_window(&text, 200_000, 200.0);
         assert_eq!((start, end), (160_000, 160_000));
         assert!(window.is_empty());
         assert!(reached_end);
         // 短い行は全体
-        let (start, end, window, reached_end) = line_window("hello", 0, 200.0);
+        let (start, end, window, reached_end, _) = line_window("hello", 0, 200.0);
         assert_eq!(
             (start, end, window.as_str(), reached_end),
             (0, 5, "hello", true)
         );
         // 全角は表示幅で数える（予算200なら約110文字）
         let text = "あ".repeat(10_000);
-        let (_, end, _, _) = line_window(&text, 0, 200.0);
+        let (_, end, _, _, _) = line_window(&text, 0, 200.0);
         assert!(end < 120, "end={end}");
         // 文字数上限
         let text = "a".repeat(10_000);
-        let (_, end, _, _) = line_window(&text, 0, 100_000.0);
+        let (_, end, _, _, _) = line_window(&text, 0, 100_000.0);
         assert_eq!(end, MAX_RENDER_LINE_CHARS);
     }
 

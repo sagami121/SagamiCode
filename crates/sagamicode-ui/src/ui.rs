@@ -2713,7 +2713,8 @@ pub fn render_diff_tab(
             _ => palette.text,
         };
         // 表示窓だけ切り出す（長大行対策）
-        let (col_offset, _, window_text, _) = line_window(&line.text, tab.scroll_col, width_budget);
+        let (col_offset, _, window_text, _, skipped_width) =
+            line_window(&line.text, tab.scroll_col, width_budget);
         // シンタックスハイライト（文脈/追加/削除行のみ、状態は取得時に計算済み）
         let mut segments: Vec<(String, u32)> = Vec::new();
         if let Some(language) = language
@@ -2773,12 +2774,15 @@ pub fn render_diff_tab(
         if segments.is_empty() {
             segments.push((window_text.clone(), fg));
         }
+        let half_px = app.editor_char_widths().0;
+        let shift_px = skipped_width * half_px - tab.scroll_col as f32 * half_px;
         let mut text_row = div()
             .flex()
             .flex_row()
             .items_start()
             .flex_1()
             .min_w_0()
+            .ml(px(shift_px))
             .font(editor_font())
             .text_size(px(font_size))
             .line_height(px(line_height))
