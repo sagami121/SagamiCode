@@ -2471,17 +2471,25 @@ pub fn render_scm_panel(
             )),
     );
     if let Some(error) = &scm.log_error {
+        // git のエラー文は複数行・長文になりがちなので、
+        // パネルからはみ出さないよう要約して表示する。
+        let localized = localize_git_message(error);
+        let mut summary: String = localized.lines().take(2).collect::<Vec<_>>().join(" ");
+        if localized.lines().count() > 2 || summary.chars().count() > 240 {
+            summary = summary.chars().take(240).collect();
+            summary.push('…');
+        }
         scroll = scroll.child(
             div()
                 .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .px_3()
                 .py_1()
                 .text_xs()
                 .text_color(rgb(palette.muted))
-                .child(tf(
-                    "msg.history_failed",
-                    &[("error", &localize_git_message(&error))],
-                )),
+                .child(tf("msg.history_failed", &[("error", &summary)])),
         );
     }
     for (index, entry) in scm.log.iter().enumerate() {

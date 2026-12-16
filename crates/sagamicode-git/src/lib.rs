@@ -4170,6 +4170,73 @@ struct Output {
     stdout_truncated: bool,
 }
 
+/// `dir` が属するリポジトリに対する `safe.directory=<ルート>` 設定値の一覧。
+///
+/// git は所有者が現在のユーザーと違うリポジトリを
+/// "detected dubious ownership" で拒否する。アプリで明示的に開いた
+/// リポジトリについては、そのルートだけを対象に許可する
+/// （グローバル設定は書き換えない、`*` は使わない）。
+///
+/// 一致判定はパス表記に敏感（末尾スラッシュ付きでは一致しない）ため、
+/// 末尾区切りを除いた形にし、Windows では区切りを `/` に直した形も
+/// 併せて渡す（git が表示・推奨する表記は `D:/dev/...` 形式）。
+/// シンボリックリンク／ジャンクション経由で開いた場合に備え、
+/// canonicalize したルートも候補に入れる。
+fn safe_directory_configs(dir: &Path) -> Vec<OsString> {
+    // ルート候補: 祖先の .git から特定できたルート。
+    // 特定できない場合（core.worktree 等の特殊構成や init 前）は
+    // 作業ディレクトリ自体を候補にする（ルートと一致した場合だけ効く）。
+    let root = find_git_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    // git の一致判定は絶対パス同士で行われるため絶対化する。
+    let root = absolutize(&root).unwrap_or(root);
+    let mut candidates: Vec<PathBuf> = vec![root.clone()];
+    if let Ok(canon) = std::fs::canonicalize(&root) {
+        let canon = strip_verbatim_prefix(canon);
+        if canon != root {
+            candidates.push(canon);
+        }
+    }
+
+    let mut configs: Vec<OsString> = Vec::new();
+    for candidate in &candidates {
+        for form in safe_directory_forms(candidate) {
+            let mut config = OsString::from("safe.directory=");
+            config.push(&form);
+            if !configs.contains(&config) {
+                configs.push(config);
+            }
+        }
+    }
+    configs
+}
+
+/// 1つのルートパスに対する表記の候補（末尾区切り除去済み）。
+fn safe_directory_forms(root: &Path) -> Vec<OsString> {
+    // Path の成分から組み直すことで末尾スラッシュを落とす
+    // （ルート自身 "/" や "D:\\" の場合はそのまま）。
+    let mut trimmed = PathBuf::new();
+    for component in root.components() {
+        trimmed.push(component.as_os_str());
+    }
+    let base = if trimmed.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        trimmed
+    };
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut forms = vec![base.as_os_str().to_os_string()];
+    #[cfg(windows)]
+    {
+        // git の一致判定・推奨表記は `/` 区切り。`\` 区切りのままでは
+        // 設定値として解釈されず一致しないことがあるため両方渡す。
+        let text = base.to_string_lossy();
+        if text.contains('\\') {
+            forms.push(OsString::from(text.replace('\\', "/")));
+        }
+    }
+    forms
+}
+
 /// 共通設定済みの git コマンドを組み立てる。
 /// git が解決できない場合は `None`（未インストール）。
 fn git_command(dir: &Path, args: &[OsString], extra_config: &[&str]) -> Option<Command> {
@@ -4185,8 +4252,16 @@ fn git_command(dir: &Path, args: &[OsString], extra_config: &[&str]) -> Option<C
             "core.pager=cat",
             "-c",
             "diff.external=",
-            "--no-optional-locks",
-        ])
+        ]);
+    // 所有者が違うリポジトリ（別ユーザー／別SID所有）でも、
+    // アプリで明示的に開いたリポジトリだけは操作できるよう、
+    // そのルートに限って safe.directory を渡す。
+    // グローバル設定は書き換えず、`*` のような無差別指定もしない。
+    for config in safe_directory_configs(dir) {
+        command.arg("-c").arg(config);
+    }
+    command
+        .arg("--no-optional-locks")
         .args(extra_config)
         .args(args)
         .current_dir(dir)
@@ -5995,6 +6070,53 @@ mod tests {
         std::fs::write(repo.path(".git/MERGE_HEAD"), format!("{head}\n")).expect("書ける");
         assert_ne!(repo_stamp(&repo.dir).expect("スタンプ"), stamp_before);
         std::fs::remove_file(repo.path(".git/MERGE_HEAD")).expect("消せる");
+    }
+
+    #[test]
+    fn safe_directory_config_for_opened_repo() {
+        // 所有者が違うリポジトリでも開けるよう、ルートだけを
+        // safe.directory に渡す（末尾スラッシュなし・`*` 不使用）。
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let sub = repo.path("sub/dir");
+        std::fs::create_dir_all(&sub).expect("サブフォルダ作成");
+
+        for dir in [&repo.dir, &sub] {
+            let configs = safe_directory_configs(dir);
+            assert!(!configs.is_empty(), "{dir:?}");
+            for config in &configs {
+                let text = config.to_string_lossy();
+                assert!(text.starts_with("safe.directory="), "{text}");
+                assert_ne!(text, "safe.directory=*");
+                assert!(!text.ends_with('/'), "末尾スラッシュなし: {text}");
+            }
+            // ルートそのものが候補に含まれる。
+            let root_text = repo.dir.to_string_lossy();
+            assert!(
+                configs
+                    .iter()
+                    .any(|c| c.to_string_lossy() == format!("safe.directory={root_text}")),
+                "{configs:?}"
+            );
+        }
+
+        // git_command の引数にも組み込まれる。
+        let command = git_command(&sub, &["status".into()], &[]).expect("gitがある");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a.starts_with("safe.directory=")),
+            "{args:?}"
+        );
+        // safe.directory はサブコマンドより前に置く。
+        let safe_pos = args
+            .iter()
+            .position(|a| a.starts_with("safe.directory="))
+            .expect("safe.directoryがある");
+        let status_pos = args.iter().position(|a| a == "status").expect("status");
+        assert!(safe_pos < status_pos, "{args:?}");
     }
 
     #[test]
