@@ -1,4 +1,6 @@
 //! Windows PTY: ConPTY（CreatePseudoConsole）＋ジョブオブジェクト。
+//! 出力パイプは子終了だけではEOFにならないため、終了監視スレッドが
+//! プロセス終了時に ClosePseudoConsole して読み取りを終わらせる。
 //!
 //! 必要な windows-sys feature は Cargo.toml に明記:
 //! Win32_Foundation / Win32_Security（CreatePipe・CreateProcessW のゲート）/
@@ -10,10 +12,12 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -25,9 +29,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::PtyConfig;
@@ -56,11 +60,24 @@ impl Drop for OwnedHandle {
 
 pub struct Inner {
     writer: Mutex<File>,
-    hpc: Mutex<Option<HPCON>>,
+    /// 疑似コンソール。終了監視スレッドと共有する（1回だけ閉じる）。
+    hpc: Arc<Mutex<Option<HPCON>>>,
     process: OwnedHandle,
     job: Mutex<Option<OwnedHandle>>,
     pid: u32,
     exited: Mutex<Option<i32>>,
+}
+
+/// 疑似コンソールを1回だけ閉じる。旧Windowsでは出力パイプが
+/// 排出されるまでブロックし得るため、呼び出し側は読み取りが
+/// 続いていること（読み取りスレッドがチャネルへ流し続ける）。
+fn close_pseudo_console(hpc: &Arc<Mutex<Option<HPCON>>>) {
+    if let Ok(mut guard) = hpc.lock()
+        && let Some(hpc) = guard.take()
+    {
+        // SAFETY: 作成済み疑似コンソールを1回だけ閉じる。
+        unsafe { ClosePseudoConsole(hpc) };
+    }
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -273,8 +290,9 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
     let mut reader = unsafe { File::from_raw_handle(output_read.0 as *mut std::ffi::c_void) };
     std::mem::forget(output_read);
 
+    let hpc = Arc::new(Mutex::new(Some(hpc)));
     let (tx, rx) = channel::<Vec<u8>>();
-    std::thread::Builder::new()
+    let reader_thread = std::thread::Builder::new()
         .name("sagamicode-pty-reader".to_string())
         .spawn(move || {
             let mut buf = [0u8; 8192];
@@ -289,12 +307,51 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
                     Err(_) => break,
                 }
             }
-        })?;
+        });
+    if let Err(e) = reader_thread {
+        // 読み取りスレッドを作れなければ子も疑似コンソールも残さない
+        drop(job); // KILL_ON_JOB_CLOSE でツリーごと終了
+        // SAFETY: 所有しているプロセスハンドルへの終了要求（保険）。
+        unsafe { TerminateProcess(process.raw(), 1) };
+        close_pseudo_console(&hpc);
+        return Err(e);
+    }
+
+    // 終了監視: ConPTYの出力パイプは子が終了してもEOFにならず、
+    // ClosePseudoConsole して初めて読み取りが終わる。そのため
+    // プロセス終了を待って疑似コンソールを閉じるスレッドを置く
+    // （これが無いと `exit` してもチャネルが閉じず、UIが終了を
+    // 検知できない）。監視に失敗しても起動は続行する
+    // （UI側の try_wait ポーリングが保険になる）。
+    let mut dup: HANDLE = std::ptr::null_mut();
+    // SAFETY: 自プロセス内でプロセスハンドルを複製する。
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            process.raw(),
+            GetCurrentProcess(),
+            &mut dup,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated != 0 && !dup.is_null() {
+        let watch_process = OwnedHandle(dup);
+        let watch_hpc = Arc::clone(&hpc);
+        let _ = std::thread::Builder::new()
+            .name("sagamicode-pty-watcher".to_string())
+            .spawn(move || {
+                // SAFETY: 複製したプロセスハンドルの終了待ち。
+                unsafe { WaitForSingleObject(watch_process.raw(), INFINITE) };
+                close_pseudo_console(&watch_hpc);
+            });
+    }
 
     Ok((
         Inner {
             writer: Mutex::new(writer),
-            hpc: Mutex::new(Some(hpc)),
+            hpc,
             process,
             job: Mutex::new(job),
             pid,
@@ -347,12 +404,7 @@ impl Inner {
     }
 
     fn close_pseudo_console(&self) {
-        if let Ok(mut hpc) = self.hpc.lock()
-            && let Some(hpc) = hpc.take()
-        {
-            // SAFETY: 作成済み疑似コンソールを1回だけ閉じる。
-            unsafe { ClosePseudoConsole(hpc) };
-        }
+        close_pseudo_console(&self.hpc);
     }
 
     pub fn try_wait(&self) -> io::Result<Option<i32>> {

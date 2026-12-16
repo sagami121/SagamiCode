@@ -143,6 +143,10 @@ pub fn validate_project_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }
+    // ".git" というフォルダを作ると親がリポジトリ扱いになって壊れる
+    if name.eq_ignore_ascii_case(".git") {
+        return false;
+    }
     if name.ends_with('.') || name.ends_with(' ') {
         return false;
     }
@@ -300,6 +304,15 @@ impl NoteApp {
     }
 
     pub(crate) fn close_new_project_dialog(&mut self) {
+        // 作成中は閉じない（完了時に古い結果が新しいダイアログを
+        // 閉じたり、エラーが行き場を失ったりするため）
+        if self
+            .new_project
+            .as_ref()
+            .is_some_and(|state| state.creating)
+        {
+            return;
+        }
         self.new_project = None;
         self.marked_utf16 = None;
         if self.target == FocusTarget::NewProject {
@@ -309,6 +322,13 @@ impl NoteApp {
 
     /// 作成先の親フォルダを選ぶ。
     fn pick_new_project_location(&mut self, cx: &mut Context<Self>) {
+        if self
+            .new_project
+            .as_ref()
+            .is_some_and(|state| state.creating)
+        {
+            return;
+        }
         #[cfg(windows)]
         {
             cx.spawn(async move |this, cx| {
@@ -500,7 +520,9 @@ pub fn render_new_project(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(state) = &mut this.new_project {
+                        if let Some(state) = &mut this.new_project
+                            && !state.creating
+                        {
                             state.template = template;
                         }
                         this.target = FocusTarget::NewProject;
@@ -863,6 +885,9 @@ mod tests {
         assert!(!validate_project_name("a/b"));
         assert!(!validate_project_name("a\\b"));
         assert!(!validate_project_name(".."));
+        assert!(!validate_project_name(".git"));
+        assert!(!validate_project_name(".GIT"));
+        assert!(validate_project_name(".gitignore-proj"));
         assert!(!validate_project_name("CON"));
         assert!(!validate_project_name("com1.txt"));
         assert!(!validate_project_name("name."));

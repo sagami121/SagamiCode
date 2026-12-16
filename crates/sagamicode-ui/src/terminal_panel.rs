@@ -144,11 +144,16 @@ struct ShellChoice {
     label: String,
 }
 
-/// PATH（と既定のインストール先）から実行ファイルを探す（Windows用）。
+/// PATHから実行ファイルを探す（Windows用）。
+/// 相対パスのエントリは無視する（作業ディレクトリ依存で
+/// プロジェクト内の同名exeを拾わないため）。
 #[cfg(windows)]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -160,36 +165,79 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 
 /// 設定値（"auto" / "pwsh" / "powershell" / "cmd"）から起動するシェルを決める。
 /// Windowsの自動は pwsh があれば pwsh、なければ Windows PowerShell。
+/// 指定したシェルが見つからない場合は次の候補へフォールバックする
+/// （タブの表示名は実際に起動するシェル名になる）。
+/// コマンドは絶対パスで渡す。裸の名前だと CreateProcess の探索順で
+/// 作業ディレクトリ（プロジェクトフォルダ）内の同名exeが
+/// PATHやSystem32より先に実行されてしまうため。
 /// Unixは自動（$SHELL か /bin/sh）のみで、他の値は自動として扱う。
 fn resolve_shell(pref: &str) -> ShellChoice {
     #[cfg(windows)]
     {
-        let pwsh = || ShellChoice {
-            command: OsString::from("pwsh.exe"),
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let pwsh_path = || {
+            find_in_path("pwsh.exe").or_else(|| {
+                let mut candidates = Vec::new();
+                if let Some(program_files) = std::env::var_os("ProgramFiles") {
+                    candidates.push(PathBuf::from(program_files).join(r"PowerShell\7\pwsh.exe"));
+                }
+                candidates.push(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+                candidates.into_iter().find(|p| p.is_file())
+            })
+        };
+        let powershell_path = || {
+            system_root
+                .as_ref()
+                .map(|root| root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .filter(|p| p.is_file())
+                .or_else(|| find_in_path("powershell.exe"))
+        };
+        let cmd_path = || {
+            std::env::var_os("COMSPEC")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && p.is_file())
+                .or_else(|| {
+                    system_root
+                        .as_ref()
+                        .map(|root| root.join(r"System32\cmd.exe"))
+                        .filter(|p| p.is_file())
+                })
+        };
+        let pwsh = |path: PathBuf| ShellChoice {
+            command: path.into_os_string(),
             args: vec![OsString::from("-NoLogo")],
             label: "pwsh".to_string(),
         };
-        let powershell = || ShellChoice {
-            command: OsString::from("powershell.exe"),
+        let powershell = |path: PathBuf| ShellChoice {
+            command: path.into_os_string(),
             args: vec![OsString::from("-NoLogo")],
             label: "powershell".to_string(),
         };
-        match pref {
-            "pwsh" => pwsh(),
-            "powershell" => powershell(),
-            "cmd" => ShellChoice {
-                command: std::env::var_os("COMSPEC").unwrap_or_else(|| OsString::from("cmd.exe")),
-                args: Vec::new(),
-                label: "cmd".to_string(),
+        let cmd = || ShellChoice {
+            command: cmd_path()
+                .map(|p| p.into_os_string())
+                .unwrap_or_else(|| OsString::from("cmd.exe")),
+            args: Vec::new(),
+            label: "cmd".to_string(),
+        };
+        // pwsh → powershell → cmd の順に、見つかった最初のもの
+        let pwsh_or_fallback = || match pwsh_path() {
+            Some(path) => pwsh(path),
+            None => match powershell_path() {
+                Some(path) => powershell(path),
+                None => cmd(),
             },
-            _ => {
-                let installed = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
-                if find_in_path("pwsh.exe").is_some() || installed.is_file() {
-                    pwsh()
-                } else {
-                    powershell()
-                }
-            }
+        };
+        match pref {
+            "pwsh" => pwsh_or_fallback(),
+            "powershell" => match powershell_path() {
+                Some(path) => powershell(path),
+                None => cmd(),
+            },
+            "cmd" => cmd(),
+            _ => pwsh_or_fallback(),
         }
     }
     #[cfg(not(windows))]
@@ -413,7 +461,12 @@ impl NoteApp {
         if let Some(pty) = &mut old.pty {
             pty.kill();
         }
-        let (id, number, cwd) = (old.id, old.number, old.cwd.clone());
+        let (id, number, old_cwd) = (old.id, old.number, old.cwd.clone());
+        // 作業ディレクトリが消えていたら現在の既定へ寄せる
+        // （消えたまま再起動を繰り返して失敗し続けないように）
+        let cwd = old_cwd
+            .filter(|dir| dir.is_dir())
+            .or_else(|| self.terminal_cwd());
         let (cols, rows) = self.terminal_grid_size();
         let shell = resolve_shell(&self.config.terminal_shell);
         let mut config = PtyConfig::new(&shell.command, cols as u16, rows as u16).args(shell.args);
@@ -484,14 +537,23 @@ impl NoteApp {
         self.terminal.ticker_running = true;
         cx.spawn(async move |this, cx| {
             loop {
-                // 出力が続いている間は約60fps、静かな間は間引く
-                let busy = this
+                // 出力が続いている間は約60fps、静かな間は間引き、
+                // 全セッション終了後は末尾出力の取りこぼし防止に
+                // ゆっくり回すだけにする
+                let interval_ms = this
                     .update(cx, |this, _| {
-                        this.terminal.sessions.iter().any(|s| s.pending_bytes > 0)
+                        let sessions = &this.terminal.sessions;
+                        if sessions.iter().any(|s| s.pending_bytes > 0) {
+                            16
+                        } else if sessions.iter().any(|s| !s.exited) {
+                            33
+                        } else {
+                            500
+                        }
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(500);
                 cx.background_executor()
-                    .timer(Duration::from_millis(if busy { 16 } else { 33 }))
+                    .timer(Duration::from_millis(interval_ms))
                     .await;
                 let alive = this.update(cx, |this, cx| this.poll_terminals(cx));
                 if !matches!(alive, Ok(true)) {
@@ -543,7 +605,9 @@ impl NoteApp {
             }
             // Terminalへ流す（1回分の上限付き）
             if session.pending_bytes > 0 {
-                let scrollback_before = session.term.scrollback_len();
+                // 上限到達後は scrollback_len が増えないため累計で見る
+                let scrolled_before = session.term.total_scrolled();
+                let scrollback_len_before = session.term.scrollback_len();
                 let mut budget = FEED_BUDGET;
                 while budget > 0 {
                     let Some(chunk) = session.pending.front() else {
@@ -571,37 +635,59 @@ impl NoteApp {
                 }
                 let _ = session.term.take_bell();
                 // スクロールバック表示中は、増えた行数分だけ遡り量を
-                // 増やして見ている内容が流れないようにする
-                if session.scroll_offset > 0 {
-                    let grew = session
-                        .term
-                        .scrollback_len()
-                        .saturating_sub(scrollback_before);
-                    session.scroll_offset =
-                        (session.scroll_offset + grew).min(session.term.scrollback_len());
+                // 増やして見ている内容が流れないようにする。
+                // 選択範囲の絶対行も、古い行が捨てられた分だけずらす
+                let grew = session
+                    .term
+                    .total_scrolled()
+                    .saturating_sub(scrolled_before) as usize;
+                let scrollback_len_after = session.term.scrollback_len();
+                if scrollback_len_after < scrollback_len_before {
+                    // clear（ED3/RIS）でスクロールバックが消えた
+                    session.scroll_offset = 0;
+                    session.selection = None;
+                } else if grew > 0 {
+                    if session.scroll_offset > 0 {
+                        session.scroll_offset =
+                            (session.scroll_offset + grew).min(scrollback_len_after);
+                    }
+                    // 上限で捨てられた分だけ既存行の絶対行がずれる
+                    let trimmed = grew - (scrollback_len_after - scrollback_len_before);
+                    if trimmed > 0
+                        && let Some((start, end)) = &mut session.selection
+                    {
+                        start.0 = start.0.saturating_sub(trimmed);
+                        end.0 = end.0.saturating_sub(trimmed);
+                    }
                 }
                 changed = true;
             }
-            // 終了検知: 出力が尽きてチャネルが閉じたら終了扱い
-            if !session.exited && session.rx.is_none() && session.pending_bytes == 0 {
-                session.exited = true;
-                session.exit_code = session
+            // 終了検知: プロセス終了（try_wait）か、出力が尽きて
+            // チャネルが閉じたら終了扱い。WindowsのConPTYは子終了
+            // だけでは出力がEOFにならない／Unixでも孫プロセスが
+            // PTYを掴んでいるとEOFにならないため、try_waitを正とする
+            if !session.exited {
+                let process_exit = session
                     .pty
                     .as_ref()
                     .and_then(|pty| pty.try_wait().ok().flatten());
-                changed = true;
+                if process_exit.is_some() || (session.rx.is_none() && session.pending_bytes == 0) {
+                    session.exited = true;
+                    session.exit_code = process_exit;
+                    changed = true;
+                }
             }
         }
         if changed {
             cx.notify();
         }
         // 全セッションが終了して出力も尽きたらティッカーを止める
-        // （再起動・新規追加で ensure_terminal_ticker が再開する）
-        let alive = self
-            .terminal
-            .sessions
-            .iter()
-            .any(|session| !session.exited || session.pending_bytes > 0);
+        // （再起動・新規追加で ensure_terminal_ticker が再開する）。
+        // 終了後もチャネルが開いている間は末尾出力を拾うため続ける
+        let alive =
+            self.terminal.sessions.iter().any(|session| {
+                !session.exited || session.pending_bytes > 0 || session.rx.is_some()
+            });
         if !alive {
             self.terminal.ticker_running = false;
         }

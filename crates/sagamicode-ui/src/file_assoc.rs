@@ -9,7 +9,9 @@
 //! OFF では自分が登録したものだけを外す。`OpenWithProgids` はキーごと
 //! 消さず自分の値だけを消す（他アプリの候補を消さないため。
 //! SagamiArchive で学んだ教訓）。拡張子キーの既定値（他アプリの
-//! 関連付け）には一切触れない。
+//! 関連付け）には一切触れない。同名 exe の他アプリが使っている
+//! `Applications` キーや、同名の `RegisteredApplications` 値も
+//! 上書きしない。登録が途中で失敗したら書いた分を巻き戻す。
 
 // 非Windowsでは登録計画（定数・純関数）はテストでのみ使う。
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -284,10 +286,11 @@ mod windows_impl {
         }
     }
 
-    /// 値ひとつだけを消す。キー自体は消さない
-    /// （OpenWithProgids には他アプリの登録も入っているため）。
-    fn delete_value(subkey: &str, name: Option<&str>) {
-        // SAFETY: ポインタはすべて呼び出し中だけ生きるローカルバッファを指す。
+    /// ERROR_FILE_NOT_FOUND。消す対象が無いのは成功扱いにする。
+    const NOT_FOUND: u32 = 2;
+
+    fn key_exists(subkey: &str) -> bool {
+        // SAFETY: subkey_w は呼び出し中だけ生きるローカルバッファ。
         unsafe {
             let mut key: HKEY = std::ptr::null_mut();
             let subkey_w = wide(subkey);
@@ -295,25 +298,62 @@ mod windows_impl {
                 HKEY_CURRENT_USER,
                 subkey_w.as_ptr(),
                 0,
-                KEY_SET_VALUE,
+                KEY_QUERY_VALUE,
                 &mut key,
             ) == 0
             {
-                let name_w = name.map(wide);
-                RegDeleteValueW(
-                    key,
-                    name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
-                );
                 RegCloseKey(key);
+                true
+            } else {
+                false
             }
         }
     }
 
-    fn delete_tree(subkey: &str) {
-        // SAFETY: subkey_w は呼び出し中だけ生きるローカルバッファ。
+    /// 値ひとつだけを消す。キー自体は消さない
+    /// （OpenWithProgids には他アプリの登録も入っているため）。
+    fn delete_value(subkey: &str, name: Option<&str>) -> Result<(), String> {
+        // SAFETY: ポインタはすべて呼び出し中だけ生きるローカルバッファを指す。
         unsafe {
+            let mut key: HKEY = std::ptr::null_mut();
             let subkey_w = wide(subkey);
-            RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+            let status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            );
+            if status == NOT_FOUND {
+                return Ok(());
+            }
+            if status != 0 {
+                return Err(format!("レジストリを開けませんでした ({status})"));
+            }
+            let name_w = name.map(wide);
+            let status = RegDeleteValueW(
+                key,
+                name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+            );
+            RegCloseKey(key);
+            if status == 0 || status == NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("レジストリ削除に失敗しました ({status})"))
+            }
+        }
+    }
+
+    fn delete_tree(subkey: &str) -> Result<(), String> {
+        // SAFETY: subkey_w は呼び出し中だけ生きるローカルバッファ。
+        let status = unsafe {
+            let subkey_w = wide(subkey);
+            RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr())
+        };
+        if status == 0 || status == NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("レジストリ削除に失敗しました ({status})"))
         }
     }
 
@@ -330,42 +370,95 @@ mod windows_impl {
         }
     }
 
-    pub fn set(enabled: bool, type_name: &str, app_description: &str) -> Result<(), String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .into_owned();
-        if enabled {
-            for value in super::registration_values(&exe, type_name, app_description) {
-                set_value(&value.subkey, value.name.as_deref(), &value.value)?;
-            }
-            notify_assoc_changed();
-            return Ok(());
-        }
-        // 解除: 自分が登録したものだけを外す。
-        for key in open_with_progids_keys() {
-            delete_value(&key, Some(PROG_ID));
-        }
-        delete_tree(&format!(r"{CLASSES}\{PROG_ID}"));
-        // Applications キーは自分のものと確認できたときだけ消す
-        // （同名 exe の他アプリの登録を消さないため）。
-        let app_key = format!(r"{CLASSES}\Applications\{}", exe_file_name(&exe));
-        let friendly = read_value(&app_key, Some("FriendlyAppName"));
-        let command = read_value(&format!(r"{app_key}\shell\open\command"), None);
-        let is_ours = friendly.as_deref() == Some("SagamiCode")
+    fn app_key(exe: &str) -> String {
+        format!(r"{CLASSES}\Applications\{}", exe_file_name(exe))
+    }
+
+    /// Applications キーが自分の登録か（同名 exe の他アプリと区別する）。
+    fn applications_is_ours(exe: &str) -> bool {
+        let key = app_key(exe);
+        let friendly = read_value(&key, Some("FriendlyAppName"));
+        let command = read_value(&format!(r"{key}\shell\open\command"), None);
+        friendly.as_deref() == Some("SagamiCode")
             || command
                 .as_deref()
-                .is_some_and(|c| c.to_lowercase().contains(&exe.to_lowercase()));
-        if is_ours {
-            delete_tree(&app_key);
+                .is_some_and(|c| c.to_lowercase().contains(&exe.to_lowercase()))
+    }
+
+    /// 解除: 自分が登録したものだけを外す。途中で失敗しても
+    /// 残りは試み、最初のエラーを返す（設定をONのままにして
+    /// 再試行できるようにするため）。
+    fn unregister(exe: &str) -> Result<(), String> {
+        let mut first_error: Option<String> = None;
+        let mut note = |result: Result<(), String>| {
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        };
+        for key in open_with_progids_keys() {
+            note(delete_value(&key, Some(PROG_ID)));
+        }
+        note(delete_tree(&format!(r"{CLASSES}\{PROG_ID}")));
+        // Applications キーは自分のものと確認できたときだけ消す
+        // （同名 exe の他アプリの登録を消さないため）。
+        if applications_is_ours(exe) {
+            note(delete_tree(&app_key(exe)));
         }
         // RegisteredApplications は自分の Capabilities を指しているときだけ消す。
         if read_value(r"Software\RegisteredApplications", Some("SagamiCode")).as_deref()
             == Some(CAPABILITIES_KEY)
         {
-            delete_value(r"Software\RegisteredApplications", Some("SagamiCode"));
+            note(delete_value(
+                r"Software\RegisteredApplications",
+                Some("SagamiCode"),
+            ));
         }
-        delete_tree(CAPABILITIES_KEY);
+        note(delete_tree(CAPABILITIES_KEY));
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub fn set(enabled: bool, type_name: &str, app_description: &str) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        if !enabled {
+            let result = unregister(&exe);
+            notify_assoc_changed();
+            return result;
+        }
+        // 同名 exe の他アプリが Applications を使っていたら上書きしない
+        // （OpenWithProgids 経由の候補登録はそのまま行う）。
+        let skip_applications = key_exists(&app_key(&exe)) && !applications_is_ours(&exe);
+        // 同名の他アプリが RegisteredApplications を使っていたら上書きしない。
+        let skip_registered = matches!(
+            read_value(r"Software\RegisteredApplications", Some("SagamiCode")),
+            Some(existing) if existing != CAPABILITIES_KEY
+        );
+        let app_prefix = format!(r"{}\", app_key(&exe));
+        for value in super::registration_values(&exe, type_name, app_description) {
+            if skip_applications
+                && (value.subkey == app_key(&exe) || value.subkey.starts_with(&app_prefix))
+            {
+                continue;
+            }
+            if skip_registered
+                && value.subkey == r"Software\RegisteredApplications"
+                && value.name.as_deref() == Some("SagamiCode")
+            {
+                continue;
+            }
+            if let Err(error) = set_value(&value.subkey, value.name.as_deref(), &value.value) {
+                // 半端に登録された状態を残さない（設定はOFFのままになるため、
+                // 残すとUIから解除できなくなる）
+                let _ = unregister(&exe);
+                notify_assoc_changed();
+                return Err(error);
+            }
+        }
         notify_assoc_changed();
         Ok(())
     }
@@ -403,6 +496,8 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for ext in EXTENSIONS {
             assert!(ext.starts_with('.'), "{ext}");
+            // レジストリは大文字小文字を区別しないため小文字で統一する
+            assert_eq!(*ext, ext.to_ascii_lowercase(), "{ext}");
             assert!(seen.insert(ext), "duplicate: {ext}");
         }
         for required in [".txt", ".md", ".rs", ".toml", ".json", ".py", ".html"] {

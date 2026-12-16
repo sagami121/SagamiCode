@@ -193,6 +193,9 @@ pub struct Terminal {
     grid: Vec<Vec<Cell>>,
     scrollback: VecDeque<Vec<Cell>>,
     scrollback_limit: usize,
+    /// スクロールバックへ送り出した行の累計（上限で古い行が
+    /// 捨てられても増え続ける。UIが表示位置のずれを補正する用）。
+    total_scrolled: u64,
     alt: Option<SavedScreen>,
     cursor_col: usize,
     cursor_row: usize,
@@ -233,6 +236,7 @@ impl Terminal {
             grid: vec![vec![Cell::default(); cols]; rows],
             scrollback: VecDeque::new(),
             scrollback_limit,
+            total_scrolled: 0,
             alt: None,
             cursor_col: 0,
             cursor_row: 0,
@@ -313,6 +317,13 @@ impl Terminal {
 
     pub fn scrollback_limit(&self) -> usize {
         self.scrollback_limit
+    }
+
+    /// スクロールバックへ送り出した行の累計。上限到達後は
+    /// `scrollback_len` が増えなくてもこちらは増えるため、
+    /// スクロール表示中のUIは差分で表示位置を補正できる。
+    pub fn total_scrolled(&self) -> u64 {
+        self.total_scrolled
     }
 
     /// スクロールバックの1行（0=最も古い行）。
@@ -493,8 +504,10 @@ impl Terminal {
         let rows = self.rows;
         let limit = self.scrollback_limit;
         let generation = self.generation;
+        let total_scrolled = self.total_scrolled;
         *self = Terminal::with_scrollback(cols, rows, limit);
         self.generation = generation + 1;
+        self.total_scrolled = total_scrolled;
     }
 
     // ---- パーサ内部 ----
@@ -609,10 +622,17 @@ impl Terminal {
     }
 
     fn ground_byte(&mut self, byte: u8) {
-        if !self.utf8_buf.is_empty() || byte >= 0x80 {
+        if byte >= 0x80 {
             self.utf8_buf.push(byte);
             self.flush_utf8(false);
             return;
+        }
+        if !self.utf8_buf.is_empty() {
+            // マルチバイト文字の途中でASCII（ESC等）が来た。
+            // 途切れた分は置換文字にして、ASCII側は通常処理へ回す
+            // （バッファへ混ぜると ESC [ がそのまま印字されてしまう）。
+            self.utf8_buf.clear();
+            self.print_char('\u{fffd}');
         }
         match byte {
             0x1b => self.state = ParserState::Esc,
@@ -1201,6 +1221,7 @@ impl Terminal {
     }
 
     fn push_scrollback(&mut self, row: Vec<Cell>) {
+        self.total_scrolled += 1;
         if self.scrollback_limit == 0 {
             return;
         }
@@ -1713,6 +1734,31 @@ mod tests {
         let mut t = term(10, 2);
         t.feed(b"abcd\x1b[1;2H\x1b[4hX\x1b[4l");
         assert_eq!(t.row_text(0), "aXbcd");
+    }
+
+    #[test]
+    fn truncated_utf8_before_escape() {
+        // マルチバイトの途中でESCが来ても、続くCSIを印字しない
+        let mut t = term(20, 3);
+        t.feed(&[0xe3, 0x81]); // 「あ」の途中まで
+        t.feed(b"\x1b[31mred");
+        assert_eq!(t.row_text(0), "\u{fffd}red");
+        assert_eq!(t.cell(1, 0).unwrap().fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn total_scrolled_counts_past_limit() {
+        let mut t = Terminal::with_scrollback(10, 2, 3);
+        for i in 0..20 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert_eq!(t.scrollback_len(), 3);
+        // 上限到達後も累計は増え続ける（表示位置補正用）
+        assert!(t.total_scrolled() > 3);
+        let before = t.total_scrolled();
+        t.feed(b"more\r\n");
+        assert_eq!(t.total_scrolled(), before + 1);
+        assert_eq!(t.scrollback_len(), 3);
     }
 
     #[test]

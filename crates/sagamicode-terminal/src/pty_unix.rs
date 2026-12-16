@@ -94,7 +94,7 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
     // SAFETY: dup が返した有効な fd の所有権を引き取る。
     let mut reader = unsafe { File::from_raw_fd(reader_fd) };
     let (tx, rx) = channel::<Vec<u8>>();
-    std::thread::Builder::new()
+    let reader_thread = std::thread::Builder::new()
         .name("sagamicode-pty-reader".to_string())
         .spawn(move || {
             let mut buf = [0u8; 8192];
@@ -110,7 +110,16 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
                     Err(_) => break,
                 }
             }
-        })?;
+        });
+    if let Err(e) = reader_thread {
+        // 読み取りスレッドを作れなければ子も残さない（ゾンビ防止）
+        let mut child = child;
+        // SAFETY: spawn した子のプロセスグループへの終了要求。
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
 
     Ok((
         Inner {
@@ -148,7 +157,8 @@ impl Inner {
 
     pub fn kill(&self) {
         // プロセスグループ全体へ SIGHUP（シェルのジョブも巻き込む）、
-        // リーダーは SIGKILL で確実に落とす。
+        // リーダーは SIGKILL で確実に落とし、HUPを無視して残った
+        // グループメンバー（nohup等）も最後に SIGKILL する。
         // SAFETY: pid は spawn した子のもの。既に終了していれば ESRCH で無害。
         unsafe {
             libc::kill(-(self.pid as libc::pid_t), libc::SIGHUP);
@@ -156,6 +166,10 @@ impl Inner {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // SAFETY: 同上。グループが空なら ESRCH で無害。
+        unsafe {
+            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
         }
     }
 

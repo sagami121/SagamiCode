@@ -4509,6 +4509,14 @@ impl NoteApp {
 
         // 「新しいプロジェクトを作成」ダイアログ（名前入力はIME経由）
         if self.new_project.is_some() {
+            // 作成中は入力を受け付けない（完了結果と競合するため）
+            if self
+                .new_project
+                .as_ref()
+                .is_some_and(|state| state.creating)
+            {
+                return;
+            }
             match key {
                 "escape" => self.close_new_project_dialog(),
                 "enter" => self.confirm_new_project(cx),

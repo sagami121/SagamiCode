@@ -70,6 +70,48 @@ fn command_with_args_and_env_and_cwd() {
 }
 
 #[test]
+fn kill_terminates_hup_ignoring_descendants() {
+    // SIGHUPを無視する孫プロセスも kill で残らないこと
+    let config = PtyConfig::new("/bin/sh", 80, 24).args([
+        "-c",
+        "trap '' HUP; sleep 30 & echo CHILD=$!; echo ready; wait",
+    ]);
+    let (mut session, rx) = PtySession::spawn(config).expect("spawn sh");
+    let out = collect_until(&rx, "ready", Duration::from_secs(5));
+    let child_pid: u32 = out
+        .split("CHILD=")
+        .nth(1)
+        .and_then(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .expect("child pid in output");
+    session.kill();
+    assert!(!session.is_running());
+    // 孫プロセスが消えるまで少し待つ
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "descendant {child_pid} survived kill"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn resize_and_kill() {
     let (mut session, rx) = PtySession::spawn(PtyConfig::new("/bin/sh", 80, 24)).expect("spawn sh");
     session.resize(100, 30).expect("resize");
