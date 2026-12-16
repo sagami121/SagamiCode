@@ -3,7 +3,7 @@
 
 use crate::anim;
 use crate::scrollbar::{self, ScrollTarget};
-use crate::tooltip::text_tooltip;
+use crate::tooltip::{CommitCard, commit_tooltip, text_tooltip};
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{
     Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, editor_font, icon,
@@ -2329,6 +2329,17 @@ pub fn render_scm_panel(
         scroll = scroll.child(
             div()
                 .id(gpui::SharedString::from(format!("graph-{index}")))
+                .tooltip(commit_tooltip(
+                    CommitCard {
+                        author: entry.author.clone(),
+                        email: entry.email.clone(),
+                        subject: entry.subject.clone(),
+                        body: entry.body.clone(),
+                        date: format_commit_date(&entry.date),
+                        short_hash: entry.hash[..entry.hash.len().min(7)].to_string(),
+                    },
+                    palette,
+                ))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()

@@ -1311,6 +1311,10 @@ pub struct LogEntry {
     pub subject: String,
     /// 作者名。
     pub author: String,
+    /// 作者メールアドレス。
+    pub email: String,
+    /// コミットメッセージ本文（件名を除く、なければ空）。
+    pub body: String,
     /// 作者日時（ローカル時刻、`YYYY-MM-DD HH:MM` 形式）。
     pub date: String,
     /// このコミットを指す参照（例: `HEAD -> main`、`tag: v1`）。
@@ -1342,7 +1346,7 @@ pub fn repo_log(path: &Path, limit: usize) -> Result<Vec<LogEntry>, String> {
             "-n".into(),
             limit.into(),
             "--date=format:%Y-%m-%d %H:%M".into(),
-            "--format=%H%x1f%s%x1f%an%x1f%ad".into(),
+            "--format=%H%x1f%s%x1f%an%x1f%ad%x1f%ae%x1f%b".into(),
             "-z".into(),
         ],
         &RunOptions {
@@ -1362,7 +1366,7 @@ pub fn repo_log(path: &Path, limit: usize) -> Result<Vec<LogEntry>, String> {
         }
         let text = decode_text_bytes(record);
         let fields: Vec<&str> = text.splitn(4, '\u{1f}').collect();
-        if fields.len() < 4 {
+        if fields.len() < 6 {
             continue;
         }
         let hash = fields[0].to_string();
@@ -1372,6 +1376,8 @@ pub fn repo_log(path: &Path, limit: usize) -> Result<Vec<LogEntry>, String> {
             subject: fields[1].to_string(),
             author: fields[2].to_string(),
             date: fields[3].trim().to_string(),
+            email: fields[4].trim().to_string(),
+            body: fields[5].trim().to_string(),
             refs,
         });
     }
