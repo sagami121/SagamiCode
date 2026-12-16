@@ -9,16 +9,37 @@ use crate::{NoteApp, Palette, editor_font, icon_colored};
 use gpui::{
     Context, ElementId, FontStyle, FontWeight, Image, ImageFormat, InteractiveText, IntoElement,
     ObjectFit, ParentElement, StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle, div,
-    img, prelude::*, px, relative, rgb,
+    img, prelude::*, px, rgb,
 };
 use sagamicode_md::{AlertKind, Align, Block, Dim, ListItem, Span};
 use std::sync::Arc;
 
-/// リモート画像（https URL）の取得状態。NoteApp 側でURLごとにキャッシュする。
+/// 画像の取得状態。NoteApp 側でURL／ローカルパスごとにキャッシュする。
+/// Loaded の第2要素は固有サイズ（表示サイズ計算用）、第3要素は
+/// SVG由来で拡大してもぼやけないか。
 pub enum MdImageState {
     Loading,
-    Loaded(Arc<Image>),
+    Loaded(Arc<Image>, Option<(f32, f32)>, bool),
     Failed,
+}
+
+/// プレビュー本文の最大幅（GitHubのREADME表示に近い列幅）。
+/// これがないと広いウィンドウで本文が横いっぱいに伸び、
+/// 中央寄せの画像・バッジが本文とずれて見える。
+const MAX_CONTENT_WIDTH: f32 = 920.0;
+/// 本文の左右パディング合計（px_8 × 2）。
+const BODY_PADDING_X: f32 = 64.0;
+
+/// 画像の%指定などの基準になる本文幅。
+/// スクロール領域の実測幅（前フレーム）から求める。
+fn content_width(app: &NoteApp) -> f32 {
+    let bounds_width = f32::from(app.md_scroll.bounds().size.width);
+    let viewport = if bounds_width > 0.0 {
+        bounds_width
+    } else {
+        app.viewport_width
+    };
+    (viewport.min(MAX_CONTENT_WIDTH) - BODY_PADDING_X).max(80.0)
 }
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,6 +71,7 @@ pub fn render_preview(
         .px_8()
         .py_4()
         .w_full()
+        .max_w(px(MAX_CONTENT_WIDTH))
         .flex_shrink_0();
     if blocks.is_empty() {
         body = body.child(
@@ -85,7 +107,7 @@ pub fn render_preview(
                 .overflow_y_scroll()
                 .overflow_x_hidden()
                 .track_scroll(&app.md_scroll)
-                .child(body),
+                .child(div().w_full().flex().flex_col().items_center().child(body)),
         )
         .child(scrollbar::render_bar(
             app,
@@ -613,6 +635,8 @@ fn render_image_block(
             el.child(
                 div()
                     .flex_shrink_0()
+                    .max_w_full()
+                    .when(align == Align::Center, |el| el.text_center())
                     .text_xs()
                     .text_color(rgb(palette.muted))
                     .child(alt.to_string()),
@@ -621,8 +645,11 @@ fn render_image_block(
         .into_any_element()
 }
 
-/// 画像1枚分の要素。ローカルファイルは直接、http/https は
-/// バックグラウンド取得＋キャッシュ（取得中／失敗は alt 表示）。
+/// 画像1枚分の要素。ローカルファイルは読み込んでキャッシュし、
+/// http/https はバックグラウンド取得＋キャッシュ（取得中／失敗は alt 表示）。
+/// どちらも固有サイズを把握して表示サイズをpxで確定させる。
+/// GPUIの img は width に % を指定すると height が固有値のまま残り、
+/// 縦に伸びた箱になるため、% はここで本文幅基準のpxに換算する。
 #[allow(clippy::too_many_arguments)]
 fn image_element(
     app: &NoteApp,
@@ -668,28 +695,152 @@ fn image_element(
             .unwrap_or(false);
         (allowed_ext && size_ok).then_some(path)
     };
-    match resolved {
-        Some(path) => sized_img(img(path), width, height).into_any_element(),
-        None => image_placeholder(alt, src, palette, block),
+    let Some(path) = resolved else {
+        return image_placeholder(alt, src, palette, block);
+    };
+    // ICO は GPUI の ImageFormat に無いのでパス表示のまま、寸法だけ読む
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+    {
+        let intrinsic = std::fs::read(&path).ok().and_then(|bytes| {
+            let w = *bytes.get(6)? as u32;
+            let h = *bytes.get(7)? as u32;
+            Some((
+                if w == 0 { 256.0 } else { w as f32 },
+                if h == 0 { 256.0 } else { h as f32 },
+            ))
+        });
+        return sized_img(
+            img(path),
+            intrinsic,
+            false,
+            width,
+            height,
+            content_width(app),
+        )
+        .into_any_element();
+    }
+    // パス＋更新時刻＋サイズをキーにキャッシュする（差し替えに追従）
+    let meta = std::fs::metadata(&path).ok();
+    let cache_key = format!(
+        "file:{}:{}:{}",
+        path.display(),
+        meta.as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        meta.as_ref().map(|m| m.len()).unwrap_or(0)
+    );
+    {
+        let cache = app.md_image_cache.borrow();
+        match cache.get(&cache_key) {
+            Some(MdImageState::Loaded(image, intrinsic, scalable)) => {
+                return sized_img(
+                    img(image.clone()),
+                    *intrinsic,
+                    *scalable,
+                    width,
+                    height,
+                    content_width(app),
+                )
+                .into_any_element();
+            }
+            Some(MdImageState::Failed) => {
+                return image_placeholder(alt, src, palette, block);
+            }
+            _ => {}
+        }
+    }
+    let loaded = std::fs::read(&path).ok().and_then(process_image_bytes);
+    let mut cache = app.md_image_cache.borrow_mut();
+    if cache.len() > 128 {
+        cache.clear();
+    }
+    match loaded {
+        Some((image, intrinsic, scalable)) => {
+            cache.insert(
+                cache_key,
+                MdImageState::Loaded(image.clone(), intrinsic, scalable),
+            );
+            sized_img(
+                img(image),
+                intrinsic,
+                scalable,
+                width,
+                height,
+                content_width(app),
+            )
+            .into_any_element()
+        }
+        None => {
+            cache.insert(cache_key, MdImageState::Failed);
+            image_placeholder(alt, src, palette, block)
+        }
     }
 }
 
-/// img 要素に width / height 指定を適用する。
-fn sized_img(element: gpui::Img, width: Option<Dim>, height: Option<Dim>) -> gpui::Img {
-    let mut element = element.max_w_full().object_fit(ObjectFit::Contain);
-    match width {
+/// 表示サイズ（px）を決める。アスペクト比を維持し、本文幅を超えない。
+/// % 指定は本文幅基準。ラスター画像は % 指定でも固有サイズより
+/// 拡大しない（ぼやけ防止。px 指定は作者の意図として尊重する）。
+fn display_size(
+    intrinsic: Option<(f32, f32)>,
+    scalable: bool,
+    width: Option<Dim>,
+    height: Option<Dim>,
+    container_width: f32,
+) -> Option<(f32, f32)> {
+    let container = container_width.max(40.0);
+    let (iw, ih) = intrinsic.filter(|(w, h)| *w > 0.0 && *h > 0.0)?;
+    let aspect = ih / iw;
+    let spec_w = match width {
         Some(Dim::Percent(percent)) => {
-            element = element.w(relative(percent as f32 / 100.0));
+            let w = container * percent as f32 / 100.0;
+            Some(if scalable { w } else { w.min(iw) })
         }
-        Some(Dim::Px(px_value)) => {
-            element = element.w(px(px_value as f32));
-        }
-        None => {}
+        Some(Dim::Px(px_value)) => Some(px_value as f32),
+        None => None,
+    };
+    let spec_h = match height {
+        Some(Dim::Px(px_value)) => Some(px_value as f32),
+        // height の % は基準（親の高さ）が無いので無視する
+        _ => None,
+    };
+    let (mut w, mut h) = match (spec_w, spec_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w * aspect),
+        (None, Some(h)) => (h / aspect, h),
+        (None, None) => (iw, ih),
+    };
+    if w > container {
+        let scale = container / w;
+        w *= scale;
+        h *= scale;
     }
-    if let Some(Dim::Px(px_value)) = height {
-        element = element.h(px(px_value as f32));
+    Some((w.max(1.0), h.max(1.0)))
+}
+
+/// img 要素に表示サイズを適用する。
+fn sized_img(
+    element: gpui::Img,
+    intrinsic: Option<(f32, f32)>,
+    scalable: bool,
+    width: Option<Dim>,
+    height: Option<Dim>,
+    container_width: f32,
+) -> gpui::Img {
+    let element = element.max_w_full().object_fit(ObjectFit::Contain);
+    match display_size(intrinsic, scalable, width, height, container_width) {
+        Some((w, h)) => element.w(px(w)).h(px(h)),
+        // 固有サイズ不明時は従来どおり（% は本文幅で換算だけしておく）
+        None => match width {
+            Some(Dim::Percent(percent)) => element.w(px(container_width * percent as f32 / 100.0)),
+            Some(Dim::Px(px_value)) => element.w(px(px_value as f32)),
+            None => element,
+        },
     }
-    element
 }
 
 /// 取得できない画像の代替表示（alt テキスト）。
@@ -742,8 +893,16 @@ fn remote_image_element(
     {
         let mut cache = app.md_image_cache.borrow_mut();
         match cache.get(url) {
-            Some(MdImageState::Loaded(image)) => {
-                return sized_img(img(image.clone()), width, height).into_any_element();
+            Some(MdImageState::Loaded(image, intrinsic, scalable)) => {
+                return sized_img(
+                    img(image.clone()),
+                    *intrinsic,
+                    *scalable,
+                    width,
+                    height,
+                    content_width(app),
+                )
+                .into_any_element();
             }
             Some(MdImageState::Loading) => {
                 return image_placeholder(alt, url, palette, block);
@@ -767,13 +926,14 @@ fn remote_image_element(
             .spawn(async move {
                 sagamicode_github::download_image(&fetch_url, 5 * 1024 * 1024)
                     .ok()
-                    .and_then(|bytes| image_from_bytes(bytes))
-                    .map(|(image, _)| image)
+                    .and_then(process_image_bytes)
             })
             .await;
         let _ = this.update(cx, |this, cx| {
             let state = match image {
-                Some(image) => MdImageState::Loaded(image),
+                Some((image, intrinsic, scalable)) => {
+                    MdImageState::Loaded(image, intrinsic, scalable)
+                }
                 None => MdImageState::Failed,
             };
             this.md_image_cache.borrow_mut().insert(cache_key, state);
@@ -784,8 +944,19 @@ fn remote_image_element(
     image_placeholder(alt, url, palette, block)
 }
 
-/// 画像バイト列の形式を判定して GPUI 画像にする（SVGバッジ含む）。
-fn image_from_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, ImageFormat)> {
+/// 画像バイト列を GPUI 画像＋固有サイズにする。
+/// SVG（shieldsバッジ等）は表示サイズより高解像度でラスタライズして
+/// PNG化する。GPUIの img(Svg) は固有サイズ×2でしか描かず、
+/// DPIスケーリングや拡大表示で文字がぼやけるため。
+fn process_image_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, Option<(f32, f32)>, bool)> {
+    if is_svg_bytes(&bytes) {
+        let (png, intrinsic) = rasterize_svg(&bytes)?;
+        return Some((
+            Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+            Some(intrinsic),
+            true,
+        ));
+    }
     let format = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         ImageFormat::Png
     } else if bytes.starts_with(&[0xff, 0xd8]) {
@@ -796,12 +967,138 @@ fn image_from_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, ImageFormat)> {
         ImageFormat::Webp
     } else if bytes.starts_with(b"BM") {
         ImageFormat::Bmp
-    } else if is_svg_bytes(&bytes) {
-        ImageFormat::Svg
     } else {
         return None;
     };
-    Some((Arc::new(Image::from_bytes(format, bytes)), format))
+    let intrinsic = image_dimensions(&bytes, format);
+    Some((Arc::new(Image::from_bytes(format, bytes)), intrinsic, false))
+}
+
+/// SVG を固有サイズの最大4倍（辺2048px・総画素数上限あり）で描く。
+/// バッジ（高さ28px程度）なら112px高で描かれ、150%表示でも鮮明。
+fn rasterize_svg(bytes: &[u8]) -> Option<(Vec<u8>, (f32, f32))> {
+    use resvg::usvg;
+    // フォント解決はGPUIのSvgRendererと同じ方式にする。
+    // Options.fontdb に直接渡すだけだと、Verdana等の無い環境で
+    // フォールバックが効かずバッジの文字が消える。
+    static FONT_DB: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
+        std::sync::LazyLock::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        });
+    let default_font_resolver = usvg::FontResolver::default_font_selector();
+    let font_resolver = Box::new(
+        move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
+            if db.is_empty() {
+                *db = FONT_DB.clone();
+            }
+            default_font_resolver(font, db)
+        },
+    );
+    let options = usvg::Options {
+        font_resolver: usvg::FontResolver {
+            select_font: font_resolver,
+            select_fallback: usvg::FontResolver::default_fallback_selector(),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(bytes, &options).ok()?;
+    let size = tree.size();
+    let (iw, ih) = (size.width(), size.height());
+    if !(iw > 0.0 && ih > 0.0) {
+        return None;
+    }
+    let scale = (4.0f32)
+        .min(2048.0 / iw)
+        .min(2048.0 / ih)
+        .min((4_000_000.0 / (iw * ih)).sqrt())
+        .max(0.05);
+    let pixmap_w = (iw * scale).ceil().max(1.0) as u32;
+    let pixmap_h = (ih * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pixmap_w, pixmap_h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let png = pixmap.encode_png().ok()?;
+    Some((png, (iw, ih)))
+}
+
+/// ラスター画像の固有サイズをヘッダから読む（デコードしない）。
+fn image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(f32, f32)> {
+    let be32 = |i: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(i..i + 4)?.try_into().ok()?))
+    };
+    let le16 = |i: usize| -> Option<u32> {
+        Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u32)
+    };
+    let le32 = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?))
+    };
+    let (w, h) = match format {
+        ImageFormat::Png => (be32(16)?, be32(20)?),
+        ImageFormat::Gif => (le16(6)?, le16(8)?),
+        ImageFormat::Bmp => {
+            let w = le32(18)? as i32;
+            let h = (le32(22)? as i32).unsigned_abs();
+            (w.unsigned_abs(), h)
+        }
+        ImageFormat::Webp => webp_dimensions(bytes)?,
+        ImageFormat::Jpeg => jpeg_dimensions(bytes)?,
+        _ => return None,
+    };
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    match bytes.get(12..16)? {
+        b"VP8X" => {
+            let w = 1 + (bytes[24] as u32 | (bytes[25] as u32) << 8 | (bytes[26] as u32) << 16);
+            let h = 1 + (bytes[27] as u32 | (bytes[28] as u32) << 8 | (bytes[29] as u32) << 16);
+            Some((w, h))
+        }
+        b"VP8L" => {
+            let b = bytes.get(21..25)?;
+            let w = 1 + (b[0] as u32 | ((b[1] as u32 & 0x3f) << 8));
+            let h = 1 + ((b[1] as u32 >> 6) | ((b[2] as u32) << 2) | ((b[3] as u32 & 0x0f) << 10));
+            Some((w, h))
+        }
+        b"VP8 " => {
+            let w = u16::from_le_bytes(bytes.get(26..28)?.try_into().ok()?) as u32 & 0x3fff;
+            let h = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?) as u32 & 0x3fff;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        // SOF0〜SOF15（DHT/JPG/DAC を除く）に高さ・幅がある
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let h = u16::from_be_bytes(bytes.get(i + 5..i + 7)?.try_into().ok()?) as u32;
+            let w = u16::from_be_bytes(bytes.get(i + 7..i + 9)?.try_into().ok()?) as u32;
+            return Some((w, h));
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes(bytes.get(i + 2..i + 4)?.try_into().ok()?) as usize;
+        if len < 2 {
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 /// SVG らしいバイト列か（先頭付近に `<svg` がある）。
@@ -947,7 +1244,8 @@ fn render_spans_flow(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap_x_1()
+        .gap_y_1()
         .when(align == Align::Center, |el| el.justify_center())
         .when(align == Align::Right, |el| el.justify_end());
     let mut text_chunk: Vec<Span> = Vec::new();
@@ -1141,19 +1439,79 @@ mod tests {
     }
 
     #[test]
-    fn image_format_detection() {
-        // shields.io バッジ相当の SVG
-        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="100" height="28"></svg>"#;
+    fn image_processing_and_dimensions() {
+        // shields.io バッジ相当の SVG: 固有サイズを保ちつつ
+        // 高解像度PNG化される（scalable=true）
+        let svg = br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="100" height="28"><rect width="100" height="28" fill="#555"/></svg>"##;
+        let (image, intrinsic, scalable) = process_image_bytes(svg.to_vec()).unwrap();
+        assert_eq!(intrinsic, Some((100.0, 28.0)));
+        assert!(scalable);
+        assert_eq!(image.format, ImageFormat::Png);
+        // PNGヘッダから固有サイズ
+        let mut png = vec![0x89, b'P', b'N', b'G', 0, 0, 0, 0];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1600u32.to_be_bytes());
+        png.extend_from_slice(&900u32.to_be_bytes());
+        let (_, intrinsic, scalable) = process_image_bytes(png).unwrap();
+        assert_eq!(intrinsic, Some((1600.0, 900.0)));
+        assert!(!scalable);
+        assert!(process_image_bytes(b"<html>not image</html>".to_vec()).is_none());
+        assert!(process_image_bytes(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn display_size_keeps_aspect() {
+        // width=60%: 本文幅856の60%=513.6、高さは比率維持
+        let (w, h) = display_size(
+            Some((1600.0, 900.0)),
+            false,
+            Some(Dim::Percent(60)),
+            None,
+            856.0,
+        )
+        .unwrap();
+        assert!((w - 513.6).abs() < 0.1, "w={w}");
+        assert!((h - 288.9).abs() < 0.1, "h={h}");
+        // ラスターは%指定でも固有サイズより拡大しない
+        let (w, _) = display_size(
+            Some((400.0, 200.0)),
+            false,
+            Some(Dim::Percent(60)),
+            None,
+            856.0,
+        )
+        .unwrap();
+        assert_eq!(w, 400.0);
+        // SVGは%指定で拡大可
+        let (w, _) = display_size(
+            Some((400.0, 200.0)),
+            true,
+            Some(Dim::Percent(60)),
+            None,
+            856.0,
+        )
+        .unwrap();
+        assert!((w - 513.6).abs() < 0.1);
+        // 指定なしバッジは固有サイズ、本文幅を超えたら縮小
         assert_eq!(
-            image_from_bytes(svg.to_vec()).map(|(_, format)| format),
-            Some(ImageFormat::Svg)
+            display_size(Some((150.0, 28.0)), true, None, None, 856.0),
+            Some((150.0, 28.0))
         );
-        assert_eq!(
-            image_from_bytes(vec![0x89, b'P', b'N', b'G', 0, 0]).map(|(_, f)| f),
-            Some(ImageFormat::Png)
-        );
-        assert!(image_from_bytes(b"<html>not image</html>".to_vec()).is_none());
-        assert!(image_from_bytes(Vec::new()).is_none());
+        let (w, h) = display_size(Some((2000.0, 1000.0)), false, None, None, 856.0).unwrap();
+        assert_eq!((w, h), (856.0, 428.0));
+        // px指定は尊重しつつ本文幅でキャップ
+        let (w, h) = display_size(
+            Some((1600.0, 900.0)),
+            false,
+            Some(Dim::Px(1200)),
+            None,
+            856.0,
+        )
+        .unwrap();
+        assert_eq!(w, 856.0);
+        assert!((h - 481.5).abs() < 0.1);
+        assert!(display_size(None, false, None, None, 856.0).is_none());
     }
 
     #[test]

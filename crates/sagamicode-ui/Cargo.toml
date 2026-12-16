@@ -25,6 +25,9 @@ sagamicode-syntax = { path = "../sagamicode-syntax" }
 sagamicode-i18n = { path = "../sagamicode-i18n" }
 sagamicode-terminal = { path = "../sagamicode-terminal" }
 sagamicode-github = { path = "../sagamicode-github" }
+# MarkdownプレビューのSVG（shieldsバッジ等）を表示サイズより高解像度で
+# ラスタライズするため。gpui経由で既に依存ツリーにあるバージョンに合わせる
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [target.'cfg(windows)'.dependencies]
 # ファイル関連付け（レジストリ登録・Shell通知・既定アプリ設定画面）用に
