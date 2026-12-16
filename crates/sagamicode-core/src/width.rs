@@ -360,6 +360,69 @@ mod tests {
         assert_eq!(adjusted_scroll_col(&huge, 0, 160_000), 160_000 - 80);
     }
     #[test]
+    fn wrap_segments_basic() {
+        // 半角10px・予算50px → 5文字ずつ
+        let segs = wrap_segments("abcdefghijklm", 50.0, 10.0, 18.0);
+        assert_eq!(
+            segs.iter()
+                .map(|s| (s.index, s.start_col, s.end_col))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 5), (1, 5, 10), (2, 10, 13)]
+        );
+        // 空行・予算内は1セグメント
+        assert_eq!(wrap_segments("", 50.0, 10.0, 18.0).len(), 1);
+        assert_eq!(wrap_segments("abc", 50.0, 10.0, 18.0)[0].end_col, 3);
+        // ちょうど予算ぴったりは折り返さない
+        assert_eq!(wrap_segments("abcde", 50.0, 10.0, 18.0).len(), 1);
+        assert_eq!(wrap_segments("abcdef", 50.0, 10.0, 18.0).len(), 2);
+    }
+
+    #[test]
+    fn wrap_segments_full_width_and_tab() {
+        // 全角18px・予算50px → 2文字（36px）まで、3文字目（54px）で折り返し
+        let segs = wrap_segments("あいうえお", 50.0, 10.0, 18.0);
+        assert_eq!(
+            segs.iter()
+                .map(|s| (s.start_col, s.end_col))
+                .collect::<Vec<_>>(),
+            vec![(0, 2), (2, 4), (4, 5)]
+        );
+        // タブはセグメント内位置でストップ計算（半角4文字=40px）
+        let segs = wrap_segments("\tabcdef", 50.0, 10.0, 18.0);
+        assert_eq!(segs[0].end_col, 2); // タブ(40) + a(10) = 50
+        // 結合文字は直前と同じセグメント
+        let segs = wrap_segments("abcde\u{301}f", 50.0, 10.0, 18.0);
+        assert_eq!(segs[0].end_col, 6);
+        assert_eq!(segs[1].start_col, 6);
+        // 予算より広い1文字は単独セグメント（無限ループしない）
+        let segs = wrap_segments("ああ", 10.0, 10.0, 18.0);
+        assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn wrap_segment_for_col_and_range() {
+        let text = "abcdefghijklm"; // 5文字ずつ
+        assert_eq!(wrap_segment_for_col(text, 50.0, 10.0, 18.0, 0).index, 0);
+        assert_eq!(wrap_segment_for_col(text, 50.0, 10.0, 18.0, 4).index, 0);
+        // 境界の列は次セグメント先頭
+        let seg = wrap_segment_for_col(text, 50.0, 10.0, 18.0, 5);
+        assert_eq!((seg.index, seg.start_col), (1, 5));
+        // 行末は最終セグメント
+        assert_eq!(wrap_segment_for_col(text, 50.0, 10.0, 18.0, 13).index, 2);
+        assert_eq!(wrap_segment_count(text, 50.0, 10.0, 18.0), 3);
+        // 部分取得
+        let segs = wrap_segments_from(text, 50.0, 10.0, 18.0, 1, 1);
+        assert_eq!(segs.len(), 1);
+        assert_eq!((segs[0].index, segs[0].start_col), (1, 5));
+        assert!(wrap_segments_from(text, 50.0, 10.0, 18.0, 9, 2).is_empty());
+        // 長大行でも部分取得は表示分だけ
+        let huge = "a".repeat(160_000);
+        let segs = wrap_segments_from(&huge, 500.0, 10.0, 18.0, 3000, 40);
+        assert_eq!(segs.len(), 40);
+        assert_eq!(segs[0].start_col, 150_000);
+    }
+
+    #[test]
     fn emoji_zwj_skin_tone_and_flag_widths() {
         let f = FULL_CHAR_UNITS;
         // 交通系絵文字（従来は半角扱いだった範囲）も全角
@@ -381,4 +444,146 @@ mod tests {
         assert_eq!(text_width_px_up_to("👨\u{200d}👩", 3, 7.0, 14.0), 14.0);
         assert_eq!(col_for_text_width_px("🇯🇵x", 14.0 * 0.6, 7.0, 14.0), 2);
     }
+}
+
+/// 折り返しの1視覚行（セグメント）。列は文字単位で `[start, end)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapSegment {
+    /// 行内でのセグメント番号（0始まり）。
+    pub index: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    /// 行テキスト内のバイト範囲（切り出し用。長大行で文字数分の
+    /// 走査を繰り返さないため）。
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// 折り返しセグメントを先頭から走査するイテレータ。
+/// 幅予算 `budget_px`（実測送り幅ベース）を超える直前で区切る
+/// 文字単位の折り返し（単語境界は見ない。日本語・コード混在でも
+/// カーソル列と1対1で対応させるため）。幅0の文字（結合文字等）は
+/// 直前の文字と同じセグメントに残る。1文字だけで予算を超える場合は
+/// その文字だけのセグメントになる（無限ループ防止）。
+struct WrapIter<'a> {
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    col: usize,
+    byte: usize,
+    index: usize,
+    budget_px: f32,
+    half_px: f32,
+    full_px: f32,
+    done: bool,
+}
+
+impl Iterator for WrapIter<'_> {
+    type Item = WrapSegment;
+
+    fn next(&mut self) -> Option<WrapSegment> {
+        if self.done {
+            return None;
+        }
+        let start_col = self.col;
+        let start_byte = self.byte;
+        let mut width_px = 0.0f32;
+        let mut state = WidthState::default();
+        let mut any = false;
+        while let Some(&(_, ch)) = self.chars.peek() {
+            let mut probe = state;
+            let units = probe.next_width(ch, 0.0);
+            let w = units_to_px(units, ch, width_px, self.half_px, self.full_px);
+            // 予算を超える文字は次セグメントへ。ただしセグメント先頭の
+            // 1文字（とそれに付く幅0文字）は必ず入れる。
+            if any && w > 0.0 && width_px + w > self.budget_px {
+                break;
+            }
+            state = probe;
+            width_px += w;
+            self.chars.next();
+            self.col += 1;
+            self.byte += ch.len_utf8();
+            if w > 0.0 {
+                any = true;
+            }
+        }
+        if self.chars.peek().is_none() {
+            self.done = true;
+        }
+        // 空行でもセグメント1つを返す
+        let segment = WrapSegment {
+            index: self.index,
+            start_col,
+            end_col: self.col,
+            start_byte,
+            end_byte: self.byte,
+        };
+        self.index += 1;
+        Some(segment)
+    }
+}
+
+fn wrap_iter<'a>(text: &'a str, budget_px: f32, half_px: f32, full_px: f32) -> WrapIter<'a> {
+    WrapIter {
+        chars: text.char_indices().peekable(),
+        col: 0,
+        byte: 0,
+        index: 0,
+        budget_px: budget_px.max(half_px.max(1.0)),
+        half_px,
+        full_px,
+        done: false,
+    }
+}
+
+/// 行を折り返した全セグメント。長大行では全走査になるので、
+/// 表示用途では [`wrap_segments_from`] を使うこと。
+pub fn wrap_segments(text: &str, budget_px: f32, half_px: f32, full_px: f32) -> Vec<WrapSegment> {
+    wrap_iter(text, budget_px, half_px, full_px).collect()
+}
+
+/// `start_index` 番目のセグメントから最大 `max_count` 件だけ返す。
+/// 先頭からの走査はするが、`max_count` 件集めた時点で止めるので
+/// 長大行（16万文字1行）でも表示分だけの走査で済む。
+pub fn wrap_segments_from(
+    text: &str,
+    budget_px: f32,
+    half_px: f32,
+    full_px: f32,
+    start_index: usize,
+    max_count: usize,
+) -> Vec<WrapSegment> {
+    wrap_iter(text, budget_px, half_px, full_px)
+        .skip(start_index)
+        .take(max_count)
+        .collect()
+}
+
+/// 行のセグメント総数（全走査）。
+pub fn wrap_segment_count(text: &str, budget_px: f32, half_px: f32, full_px: f32) -> usize {
+    wrap_iter(text, budget_px, half_px, full_px).count()
+}
+
+/// 列 `col` が属するセグメント。セグメント境界の列は次セグメントの
+/// 先頭として扱う（行末の列だけは最終セグメント）。
+pub fn wrap_segment_for_col(
+    text: &str,
+    budget_px: f32,
+    half_px: f32,
+    full_px: f32,
+    col: usize,
+) -> WrapSegment {
+    let mut last = WrapSegment {
+        index: 0,
+        start_col: 0,
+        end_col: 0,
+        start_byte: 0,
+        end_byte: 0,
+    };
+    for segment in wrap_iter(text, budget_px, half_px, full_px) {
+        if col < segment.end_col {
+            return segment;
+        }
+        last = segment;
+    }
+    last
 }

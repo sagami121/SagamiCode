@@ -1483,6 +1483,235 @@ fn refs_by_hash(root: &Path) -> HashMap<String, Vec<String>> {
     map
 }
 
+/// ブランチ一覧の1件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchEntry {
+    /// ブランチ名。リモートブランチは `origin/main` のような
+    /// リモート名込みの名前。
+    pub name: String,
+    /// 現在チェックアウト中のブランチか（ローカルのみ）。
+    pub current: bool,
+    /// リモート追跡ブランチか。
+    pub remote: bool,
+    /// 上流ブランチ（`origin/main` 等）。設定がなければ `None`。
+    pub upstream: Option<String>,
+}
+
+/// ブランチ一覧と HEAD の状態。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchList {
+    /// 現在のブランチ名。detached HEAD では `None`。
+    pub current: Option<String>,
+    /// detached HEAD の短縮ハッシュ。ブランチ上では `None`。
+    pub detached: Option<String>,
+    /// ローカルブランチ（現在→名前順）→リモートブランチ（名前順）。
+    pub branches: Vec<BranchEntry>,
+}
+
+/// ブランチ名として安全に argv へ渡せるか検証する。
+/// git の ref 名規則のうち、オプション誤認（先頭 `-`）と
+/// パストラバーサル的な名前を弾く。最終判定は git 側でも行う。
+fn validate_branch_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let invalid = name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+        || name == "@"
+        || name == "HEAD"
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ':' | '?' | '*' | '[' | '\\' | '~' | '^')
+        })
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"));
+    if invalid {
+        Err(format!("不正なブランチ名です: {name}"))
+    } else {
+        Ok(name.to_string())
+    }
+}
+
+/// ローカル＋リモート追跡ブランチの一覧を返す。
+///
+/// `git for-each-ref` 1回で取得する。リモートの `HEAD` シンボリック
+/// 参照（`origin/HEAD`）は一覧から除く。リポジトリ外・git 未導入は `Err`。
+pub fn list_branches(path: &Path) -> Result<BranchList, String> {
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    let output = run_git_query(
+        &repo.root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(HEAD)%09%(upstream:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "ブランチ一覧を取得できませんでした: {}",
+            summarize_output(&output)
+        ));
+    }
+    let (current, detached) = match head_state(&repo.root) {
+        HeadState::Branch(name) | HeadState::Unborn(name) => (Some(name), None),
+        HeadState::Detached(short) => (None, Some(short)),
+        HeadState::Unknown => {
+            let name = branch_name(&repo.root);
+            if name.is_empty() {
+                (None, None)
+            } else {
+                (Some(name), None)
+            }
+        }
+    };
+    let text = decode_text_bytes(&output.stdout);
+    let mut branches = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let Some(refname) = fields.next() else {
+            continue;
+        };
+        let head_mark = fields.next().unwrap_or("");
+        let upstream = fields.next().unwrap_or("").trim();
+        let (name, remote) = if let Some(name) = refname.strip_prefix("refs/heads/") {
+            (name.to_string(), false)
+        } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+            // origin/HEAD は既定ブランチへのシンボリック参照なので出さない
+            if name.ends_with("/HEAD") {
+                continue;
+            }
+            (name.to_string(), true)
+        } else {
+            continue;
+        };
+        branches.push(BranchEntry {
+            current: !remote
+                && (head_mark.trim() == "*" || current.as_deref() == Some(name.as_str())),
+            name,
+            remote,
+            upstream: if upstream.is_empty() {
+                None
+            } else {
+                Some(upstream.to_string())
+            },
+        });
+    }
+    // 現在のブランチを先頭に、ローカル→リモートの順で名前順
+    branches.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(a.remote.cmp(&b.remote))
+            .then(a.name.cmp(&b.name))
+    });
+    Ok(BranchList {
+        current,
+        detached,
+        branches,
+    })
+}
+
+/// ブランチ切替の失敗を、データ損失を避ける案内付きの文にする。
+fn checkout_error(output: &Output) -> String {
+    let detail = summarize_output(output);
+    let stderr = decode_text_bytes(&output.stderr);
+    if stderr.contains("would be overwritten")
+        || stderr.contains("local changes")
+        || stderr.contains("untracked working tree files")
+    {
+        format!(
+            "作業ツリーの変更と競合するため切り替えできませんでした。変更をコミットするか退避してから再試行してください: {detail}"
+        )
+    } else {
+        format!("ブランチを切り替えできませんでした: {detail}")
+    }
+}
+
+/// ブランチへ切り替える。`remote=true` の場合はリモート追跡ブランチ
+/// （`origin/feature` 等）から同名のローカル追跡ブランチを作って
+/// 切り替える（既にローカルがあればそちらへ切り替える）。
+///
+/// 作業ツリーの変更と競合する場合は git が拒否し、変更は失われない。
+/// 未保存タブの扱いは呼び出し側（UI）の責任。
+pub fn checkout_branch(path: &Path, name: &str, remote: bool) -> Result<String, String> {
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    let name = validate_branch_name(name)?;
+    if remote {
+        // origin/feature/x → ローカル feature/x
+        let local = name
+            .split_once('/')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_else(|| name.clone());
+        let local = validate_branch_name(&local)?;
+        let exists = run_git_query(
+            &repo.root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{local}"),
+            ],
+        )
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+        let args: Vec<&str> = if exists {
+            vec!["switch", &local]
+        } else {
+            vec!["switch", "--track", &name]
+        };
+        let mut output = run_git(&repo.root, &args)?;
+        // リモート設定が消えている等で追跡設定だけ失敗する場合は、
+        // 上流なしのローカルブランチとして作り直す
+        if !exists
+            && !output.status.success()
+            && decode_text_bytes(&output.stderr).contains("cannot set up tracking")
+        {
+            output = run_git(&repo.root, &["switch", "-c", &local, &name])?;
+        }
+        if output.status.success() {
+            Ok(format!("ブランチを切り替えました: {local}"))
+        } else {
+            Err(checkout_error(&output))
+        }
+    } else {
+        let output = run_git(&repo.root, &["switch", &name])?;
+        if output.status.success() {
+            Ok(format!("ブランチを切り替えました: {name}"))
+        } else {
+            Err(checkout_error(&output))
+        }
+    }
+}
+
+/// 新しいブランチを作って切り替える（現在の HEAD から分岐）。
+/// 同名ブランチが既にある場合や名前が不正な場合は `Err`。
+pub fn create_branch(path: &Path, name: &str) -> Result<String, String> {
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    let name = validate_branch_name(name)?;
+    // git の ref 名規則で最終判定する（HEAD 等もここで弾かれる）
+    let check = run_git_query(&repo.root, &["check-ref-format", "--branch", &name])?;
+    if !check.status.success() {
+        return Err(format!("不正なブランチ名です: {name}"));
+    }
+    let output = run_git(&repo.root, &["switch", "-c", &name])?;
+    if output.status.success() {
+        Ok(format!("ブランチを作成しました: {name}"))
+    } else {
+        let stderr = decode_text_bytes(&output.stderr);
+        if stderr.contains("already exists") {
+            Err(format!("同名のブランチが既にあります: {name}"))
+        } else {
+            Err(checkout_error(&output))
+        }
+    }
+}
+
 /// ファイルをステージする（`git add`）。
 ///
 /// `path` はリポジトリ内の任意のファイル／ディレクトリ、`rel_path` は
@@ -4432,6 +4661,106 @@ mod tests {
         exec_git(dir, &["config", "user.name", "Test User"]);
         exec_git(dir, &["config", "commit.gpgsign", "false"]);
         exec_git(dir, &["config", "core.autocrlf", "false"]);
+    }
+
+    #[test]
+    fn branch_list_checkout_create() {
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let file = repo.write("a.txt", "main\n");
+        exec_git(&repo.dir, &["add", "."]);
+        exec_git(&repo.dir, &["commit", "-m", "init"]);
+        exec_git(&repo.dir, &["branch", "feature/x"]);
+        // リモート追跡ブランチを直接作る（fetchなし）
+        exec_git(
+            &repo.dir,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        exec_git(
+            &repo.dir,
+            &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+        );
+        exec_git(
+            &repo.dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let list = list_branches(&file).expect("一覧を取得できる");
+        assert_eq!(list.current.as_deref(), Some("main"));
+        assert_eq!(list.detached, None);
+        let names: Vec<(&str, bool, bool)> = list
+            .branches
+            .iter()
+            .map(|b| (b.name.as_str(), b.current, b.remote))
+            .collect();
+        // 現在が先頭、ローカル→リモート、origin/HEAD は出ない
+        assert_eq!(
+            names,
+            vec![
+                ("main", true, false),
+                ("feature/x", false, false),
+                ("origin/main", false, true),
+                ("origin/topic", false, true),
+            ]
+        );
+
+        // ローカル切替
+        let message = checkout_branch(&file, "feature/x", false).expect("切り替えられる");
+        assert!(message.contains("feature/x"));
+        assert_eq!(
+            list_branches(&file).unwrap().current.as_deref(),
+            Some("feature/x")
+        );
+
+        // リモートから追跡ブランチ作成して切替
+        checkout_branch(&file, "origin/topic", true).expect("追跡ブランチを作れる");
+        let list = list_branches(&file).unwrap();
+        assert_eq!(list.current.as_deref(), Some("topic"));
+        let topic = list
+            .branches
+            .iter()
+            .find(|b| b.name == "topic" && !b.remote)
+            .expect("ローカル topic がある");
+        // 合成リモート（remote設定なし）では上流が付かない場合がある
+        assert!(matches!(
+            topic.upstream.as_deref(),
+            None | Some("origin/topic")
+        ));
+
+        // 新規作成して切替、同名はエラー、不正名はエラー
+        create_branch(&file, "new-branch").expect("作成できる");
+        assert_eq!(
+            list_branches(&file).unwrap().current.as_deref(),
+            Some("new-branch")
+        );
+        assert!(create_branch(&file, "new-branch").is_err());
+        assert!(create_branch(&file, "-evil").is_err());
+        assert!(create_branch(&file, "a..b").is_err());
+        assert!(create_branch(&file, "has space").is_err());
+        assert!(checkout_branch(&file, "--force", false).is_err());
+
+        // 競合する作業ツリー変更があると切替は拒否され、変更は残る
+        exec_git(&repo.dir, &["switch", "main"]);
+        exec_git(&repo.dir, &["switch", "-c", "other"]);
+        repo.write("a.txt", "other\n");
+        exec_git(&repo.dir, &["commit", "-am", "other"]);
+        exec_git(&repo.dir, &["switch", "main"]);
+        repo.write("a.txt", "dirty\n");
+        let error = checkout_branch(&file, "other", false).expect_err("競合で失敗する");
+        assert!(error.contains("競合"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "dirty\n");
+
+        // detached HEAD 表示
+        exec_git(&repo.dir, &["checkout", "--", "a.txt"]);
+        exec_git(&repo.dir, &["checkout", "--detach", "HEAD"]);
+        let list = list_branches(&file).unwrap();
+        assert_eq!(list.current, None);
+        assert!(list.detached.is_some());
+        assert!(list.branches.iter().all(|b| !b.current));
     }
 
     #[test]

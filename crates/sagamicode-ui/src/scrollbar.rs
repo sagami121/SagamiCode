@@ -361,7 +361,14 @@ impl NoteApp {
         let value = fraction * geom.max_scroll;
         match target {
             ScrollTarget::EditorVertical => {
-                self.tab_mut().scroll_line = value.round() as usize;
+                if self.wrap_enabled() {
+                    // つまみ位置は視覚行番号
+                    self.scroll_to_visual_index(value.round() as usize);
+                } else {
+                    let tab = self.tab_mut();
+                    tab.scroll_line = value.round() as usize;
+                    tab.scroll_sub = 0;
+                }
             }
             ScrollTarget::EditorHorizontal => {
                 self.tab_mut().scroll_col = value.round() as usize;

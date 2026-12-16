@@ -3,6 +3,7 @@
 //! SagamiCode — git連動のメモ帳／軽量コードエディタ。Rust + GPUI、自前UI。
 
 mod anim;
+mod branch_ui;
 mod explorer;
 mod file_assoc;
 mod file_dialog;
@@ -21,7 +22,8 @@ mod ui;
 use sagamicode_config as config;
 use sagamicode_core::width::{
     adjusted_scroll_col, char_display_width, char_width_px, char_width_px_measured,
-    col_for_text_width_px, display_width, text_width_px_up_to,
+    col_for_text_width_px, display_width, text_width_px_up_to, wrap_segment_count,
+    wrap_segment_for_col, wrap_segments_from,
 };
 use sagamicode_core::{editor, textio};
 use sagamicode_git as git;
@@ -370,6 +372,8 @@ struct Tab {
     dirty: bool,
     scroll_line: usize,
     scroll_col: usize,
+    /// 折り返し表示で scroll_line 内の何番目の視覚行から表示するか
+    scroll_sub: usize,
     git: Option<GitState>,
     diff: HashMap<usize, DiffKind>,
     /// ファイルをバックグラウンドで読み込み中か（プレースホルダタブ）
@@ -431,6 +435,7 @@ impl Tab {
             dirty: false,
             scroll_line: 0,
             scroll_col: 0,
+            scroll_sub: 0,
             git: None,
             diff: HashMap::new(),
             loading: false,
@@ -510,6 +515,8 @@ enum FocusTarget {
     Terminal,
     /// 「新しいプロジェクトを作成」ダイアログの名前入力欄
     NewProject,
+    /// ブランチダイアログの新規ブランチ名入力欄
+    BranchName,
 }
 
 /// メニューバーのメニュー種別。
@@ -1038,6 +1045,8 @@ struct NoteApp {
     highlight_cache: std::cell::RefCell<Option<HighlightCache>>,
     /// ミニマップの描画データ／マーカーのキャッシュ
     minimap_cache: std::cell::RefCell<Option<MinimapCache>>,
+    /// 折り返しレイアウトのキャッシュ（キー, 累積視覚行数）
+    wrap_layout_cache: std::cell::RefCell<Option<((u64, u64, i32), Rc<Vec<usize>>)>>,
     /// ミニマップ領域のbounds（クリック位置→行変換用、canvasで更新）
     minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// ミニマップのシェイプ済み行（canvasのpaint側で更新する）
@@ -1083,6 +1092,7 @@ struct NoteApp {
     github_generation: u64,
     /// GitHubダイアログ（Gist選択／Issue・PR一覧）
     github_dialog: Option<github_ui::GithubDialog>,
+    branch_dialog: Option<branch_ui::BranchDialog>,
     /// コミット作者アバターのキャッシュ（メール小文字→画像。
     /// Noneは取得中／失敗で頭文字丸表示）
     github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
@@ -1192,6 +1202,7 @@ impl NoteApp {
             anim_ticker_running: false,
             highlight_cache: std::cell::RefCell::new(None),
             minimap_cache: std::cell::RefCell::new(None),
+            wrap_layout_cache: std::cell::RefCell::new(None),
             minimap_bounds: Rc::new(Cell::new(Bounds::default())),
             minimap_shaped: Rc::new(std::cell::RefCell::new(None)),
             minimap_drag: None,
@@ -1213,6 +1224,7 @@ impl NoteApp {
             github_state: github_ui::GithubState::LoggedOut,
             github_generation: 0,
             github_dialog: None,
+            branch_dialog: None,
             github_avatar_cache: std::collections::HashMap::new(),
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
@@ -1355,6 +1367,347 @@ impl NoteApp {
             + if self.find_open { 76.0 } else { 0.0 }
             + self.terminal_panel_height();
         (((self.viewport_height - chrome) / self.line_height()) as usize).max(5)
+    }
+
+    /// 折り返し表示が有効か（diffタブは従来の横スクロールのまま）。
+    fn wrap_enabled(&self) -> bool {
+        self.config.word_wrap && !self.tab().is_diff()
+    }
+
+    /// 折り返し表示を切り替える。スクロール位置を整合させて保存する。
+    pub fn toggle_word_wrap(&mut self) {
+        self.config.word_wrap = !self.config.word_wrap;
+        for tab in &mut self.tabs {
+            tab.scroll_sub = 0;
+            if self.config.word_wrap {
+                tab.scroll_col = 0;
+            }
+        }
+        self.save_config();
+        self.ensure_cursor_visible();
+    }
+
+    fn gutter_width(&self) -> f32 {
+        if self.config.show_line_numbers {
+            64.0
+        } else {
+            16.0
+        }
+    }
+
+    /// 折り返し幅（px）。エディタ領域から行番号ガターと
+    /// スクロールバー分の余白を引く。bounds未確定の初回は
+    /// ウィンドウ幅からの概算（次のフレームで正しくなる）。
+    fn wrap_budget_px(&self) -> f32 {
+        let bounds_width = f32::from(self.editor_bounds.get().size.width);
+        let editor_width = if bounds_width > 0.0 {
+            bounds_width
+        } else {
+            // パネル類を引いた概算
+            let panel = if self.show_scm || self.show_explorer {
+                self.panel_width()
+            } else {
+                0.0
+            };
+            let minimap = if self.config.show_minimap { 88.0 } else { 0.0 };
+            (self.viewport_width - panel - minimap).max(200.0)
+        };
+        (editor_width - self.gutter_width() - 16.0).max(40.0)
+    }
+
+    /// 指定行のセグメント総数（折り返し時）。通常行は安いが、
+    /// 長大行では全走査になるため呼ぶ箇所を限定すること。
+    fn line_segment_count(&self, line: usize) -> usize {
+        let (half_px, full_px) = self.editor_char_widths();
+        wrap_segment_count(
+            self.tab().buffer.line(line),
+            self.wrap_budget_px(),
+            half_px,
+            full_px,
+        )
+    }
+
+    /// カーソル位置の視覚行（行, セグメント番号, セグメント開始列,
+    /// セグメント内のカーソルx px）。
+    fn cursor_visual(&self) -> (usize, usize, usize, f32) {
+        let tab = self.tab();
+        let cursor = tab.buffer.cursor();
+        let (half_px, full_px) = self.editor_char_widths();
+        let line_text = tab.buffer.line(cursor.line);
+        let segment = wrap_segment_for_col(
+            line_text,
+            self.wrap_budget_px(),
+            half_px,
+            full_px,
+            cursor.col,
+        );
+        let segment_text = &line_text[segment.start_byte..segment.end_byte];
+        let x = text_width_px_up_to(
+            segment_text,
+            cursor.col - segment.start_col,
+            half_px,
+            full_px,
+        );
+        (cursor.line, segment.index, segment.start_col, x)
+    }
+
+    /// スクロール位置（scroll_line/scroll_sub）から表示する視覚行を
+    /// 最大 `max_rows` 件列挙する。(行, セグメント番号, 開始列,
+    /// セグメントテキスト, 行末まで届くか) の列。
+    /// scroll_sub が行のセグメント数を超えている場合（リサイズ・編集後）は
+    /// 次の行から表示する（描画・クリックで同じ判定を使う）。
+    fn visual_rows(&self, max_rows: usize) -> Vec<(usize, usize, String, bool, f32, usize)> {
+        let tab = self.tab();
+        let (half_px, full_px) = self.editor_char_widths();
+        let budget = self.wrap_budget_px();
+        let line_count = tab.buffer.line_count();
+        let mut rows = Vec::new();
+        let mut line = tab.scroll_line.min(line_count.saturating_sub(1));
+        let mut start_segment = tab.scroll_sub;
+        while rows.len() < max_rows && line < line_count {
+            let text = tab.buffer.line(line);
+            let segments = wrap_segments_from(
+                text,
+                budget,
+                half_px,
+                full_px,
+                start_segment,
+                max_rows - rows.len(),
+            );
+            if segments.is_empty() {
+                // scroll_sub が範囲外。次の行の先頭から
+                line += 1;
+                start_segment = 0;
+                continue;
+            }
+            for segment in segments {
+                let reached_end = segment.end_byte >= text.len();
+                rows.push((
+                    line,
+                    segment.start_col,
+                    text[segment.start_byte..segment.end_byte].to_string(),
+                    reached_end,
+                    0.0,
+                    segment.index,
+                ));
+            }
+            line += 1;
+            start_segment = 0;
+        }
+        rows
+    }
+
+    /// 折り返しレイアウト（各行の開始視覚行番号の累積、末尾は総数）。
+    /// スクロールバー・ミニマップ・IME位置の換算用。バッファ版と
+    /// 折り返し幅が変わったときだけ再計算する。
+    fn wrap_layout(&self) -> Rc<Vec<usize>> {
+        let tab = self.tab();
+        let budget = self.wrap_budget_px();
+        let key = (tab.buffer.id(), tab.buffer.version(), budget.round() as i32);
+        if let Some((cached_key, layout)) = &*self.wrap_layout_cache.borrow()
+            && *cached_key == key
+        {
+            return layout.clone();
+        }
+        let (half_px, full_px) = self.editor_char_widths();
+        let line_count = tab.buffer.line_count();
+        let mut cumulative = Vec::with_capacity(line_count + 1);
+        cumulative.push(0);
+        let mut total = 0usize;
+        tab.buffer.for_each_line(0, line_count, &mut |_, text| {
+            // 明らかに1行に収まる行は数えずに済ませる
+            // （タブは最大で半角4文字分になるため別扱い）
+            let segments = if !text.contains('\t') && text.len() as f32 * full_px <= budget {
+                1
+            } else {
+                wrap_segment_count(text, budget, half_px, full_px)
+            };
+            total += segments;
+            cumulative.push(total);
+            true
+        });
+        // for_each_line が最終空行を返さない等のずれを吸収する
+        while cumulative.len() < line_count + 1 {
+            total += 1;
+            cumulative.push(total);
+        }
+        let layout = Rc::new(cumulative);
+        *self.wrap_layout_cache.borrow_mut() = Some((key, layout.clone()));
+        layout
+    }
+
+    /// 現在のスクロール位置の視覚行番号（折り返し時）。
+    fn scroll_visual_index(&self) -> usize {
+        let layout = self.wrap_layout();
+        let tab = self.tab();
+        let line = tab.scroll_line.min(layout.len().saturating_sub(2));
+        (layout[line] + tab.scroll_sub).min(layout.last().copied().unwrap_or(0))
+    }
+
+    /// 視覚行番号へスクロールする（折り返し時、スクロールバー／
+    /// ミニマップのドラッグ用）。
+    pub fn scroll_to_visual_index(&mut self, index: usize) {
+        let layout = self.wrap_layout();
+        let total = layout.last().copied().unwrap_or(0);
+        let index = index.min(total.saturating_sub(1));
+        // layout[line] <= index < layout[line+1] となる行を探す
+        let line = match layout.binary_search(&index) {
+            Ok(line) => line.min(layout.len().saturating_sub(2)),
+            Err(insert) => insert.saturating_sub(1),
+        };
+        let tab = self.tab_mut();
+        tab.scroll_line = line;
+        tab.scroll_sub = index - layout[line];
+    }
+
+    /// 視覚行単位でスクロール位置を `delta` 行分動かす（折り返し時）。
+    /// 正で下方向。文書の末尾・先頭でクランプする。
+    fn scroll_visual_rows(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let line_count = self.tab().buffer.line_count();
+        if delta > 0 {
+            let mut remaining = delta as usize;
+            loop {
+                let (line, sub) = (self.tab().scroll_line, self.tab().scroll_sub);
+                if line + 1 >= line_count {
+                    // 最終行内では最後のセグメントまで
+                    let count = self.line_segment_count(line);
+                    let tab = self.tab_mut();
+                    tab.scroll_sub = (sub + remaining).min(count.saturating_sub(1));
+                    return;
+                }
+                let count = self.line_segment_count(line);
+                let available = count.saturating_sub(sub);
+                if remaining < available {
+                    self.tab_mut().scroll_sub = sub + remaining;
+                    return;
+                }
+                remaining -= available;
+                let tab = self.tab_mut();
+                tab.scroll_line = line + 1;
+                tab.scroll_sub = 0;
+                if remaining == 0 {
+                    return;
+                }
+            }
+        } else {
+            let mut remaining = (-delta) as usize;
+            loop {
+                let (line, sub) = (self.tab().scroll_line, self.tab().scroll_sub);
+                if remaining <= sub {
+                    self.tab_mut().scroll_sub = sub - remaining;
+                    return;
+                }
+                if line == 0 {
+                    self.tab_mut().scroll_sub = 0;
+                    return;
+                }
+                remaining -= sub + 1;
+                let count = self.line_segment_count(line - 1);
+                let tab = self.tab_mut();
+                tab.scroll_line = line - 1;
+                tab.scroll_sub = count.saturating_sub(1);
+                if remaining == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 折り返し時の上下移動（視覚行単位、PageUp/Down含む）。
+    /// x位置をできるだけ保つ。
+    fn move_visual_vertical(&mut self, delta: isize, extend: bool) {
+        let (_, _, _, x) = self.cursor_visual();
+        for _ in 0..delta.unsigned_abs() {
+            if !self.move_visual_step(delta.signum(), x, extend) {
+                break;
+            }
+        }
+        self.ensure_cursor_visible();
+    }
+
+    /// 視覚行を1つ上下する。移動できたら true。
+    fn move_visual_step(&mut self, delta: isize, x: f32, extend: bool) -> bool {
+        let (line, segment_index, _start_col, _) = self.cursor_visual();
+        let line_count = self.tab().buffer.line_count();
+        let (half_px, full_px) = self.editor_char_widths();
+        let budget = self.wrap_budget_px();
+        let target = if delta > 0 {
+            // 同じ行の次セグメント、なければ次行の先頭セグメント
+            let segments = wrap_segments_from(
+                self.tab().buffer.line(line),
+                budget,
+                half_px,
+                full_px,
+                segment_index + 1,
+                1,
+            );
+            if let Some(segment) = segments.first() {
+                Some((line, *segment))
+            } else if line + 1 < line_count {
+                let segments = wrap_segments_from(
+                    self.tab().buffer.line(line + 1),
+                    budget,
+                    half_px,
+                    full_px,
+                    0,
+                    1,
+                );
+                segments.first().map(|segment| (line + 1, *segment))
+            } else {
+                None
+            }
+        } else if segment_index > 0 {
+            let segments = wrap_segments_from(
+                self.tab().buffer.line(line),
+                budget,
+                half_px,
+                full_px,
+                segment_index - 1,
+                1,
+            );
+            segments.first().map(|segment| (line, *segment))
+        } else if line > 0 {
+            let count = self.line_segment_count(line - 1);
+            let segments = wrap_segments_from(
+                self.tab().buffer.line(line - 1),
+                budget,
+                half_px,
+                full_px,
+                count.saturating_sub(1),
+                1,
+            );
+            segments.first().map(|segment| (line - 1, *segment))
+        } else {
+            None
+        };
+        match target {
+            Some((target_line, segment)) => {
+                let text = self.tab().buffer.line(target_line);
+                let segment_text = &text[segment.start_byte..segment.end_byte];
+                let col =
+                    segment.start_col + col_for_text_width_px(segment_text, x, half_px, full_px);
+                self.tab_mut().buffer.set_cursor(
+                    Pos {
+                        line: target_line,
+                        col,
+                    },
+                    extend,
+                );
+            }
+            None => {
+                // 文書の先頭／末尾では従来どおり行頭／行末へ
+                if delta > 0 {
+                    self.tab_mut().buffer.move_down(extend);
+                } else {
+                    self.tab_mut().buffer.move_up(extend);
+                }
+                return false;
+            }
+        }
+        true
     }
 
     /// UI言語を切り替える（即時反映・設定に永続化）。
@@ -2413,6 +2766,7 @@ impl NoteApp {
             || self.recovery_offer
             || self.preview.is_some()
             || self.github_dialog.is_some()
+            || self.branch_dialog.is_some()
     }
 
     /// 未使用の無題番号（閉じた番号の再利用による重複表示を防ぐ）。
@@ -2571,6 +2925,7 @@ impl NoteApp {
             dirty: false,
             scroll_line: opts.scroll_line,
             scroll_col: opts.scroll_col,
+            scroll_sub: 0,
             git: None,
             diff: HashMap::new(),
             loading: opts.dirty_text.is_none(),
@@ -3390,6 +3745,7 @@ impl NoteApp {
             }
             CA::GithubGist => self.github_open_gist(),
             CA::GithubIssues => self.github_open_issues(cx),
+            CA::BranchSwitch => self.open_branch_dialog(cx),
             CA::OpenCommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             CA::OpenFilePalette => self.open_palette(palette::PaletteMode::File, cx),
         }
@@ -3532,19 +3888,41 @@ impl NoteApp {
 
     fn ensure_cursor_visible(&mut self) {
         let visible = self.visible_lines();
+        if self.wrap_enabled() {
+            // 折り返し: カーソルの視覚行が表示範囲に入るよう
+            // scroll_line / scroll_sub を調整する
+            let (cursor_line, cursor_segment, _, _) = self.cursor_visual();
+            let (scroll_line, scroll_sub) = {
+                let tab = self.tab();
+                (tab.scroll_line, tab.scroll_sub)
+            };
+            if (cursor_line, cursor_segment) < (scroll_line, scroll_sub) {
+                let tab = self.tab_mut();
+                tab.scroll_line = cursor_line;
+                tab.scroll_sub = cursor_segment;
+                return;
+            }
+            // 表示範囲の最終視覚行を求める（visible行分列挙）
+            let rows = self.visual_rows(visible);
+            let last_visible = rows.last().map(|row| (row.0, row.5));
+            if last_visible.is_none_or(|last| (cursor_line, cursor_segment) > last) {
+                // カーソル視覚行を最下段に置く位置まで戻す
+                let tab = self.tab_mut();
+                tab.scroll_line = cursor_line;
+                tab.scroll_sub = cursor_segment;
+                self.scroll_visual_rows(-((visible.saturating_sub(1)) as isize));
+            }
+            return;
+        }
         let cursor = self.tab().buffer.cursor();
         let tab = self.tab_mut();
+        tab.scroll_sub = 0;
         if cursor.line < tab.scroll_line {
             tab.scroll_line = cursor.line;
         } else if cursor.line >= tab.scroll_line + visible {
             tab.scroll_line = cursor.line + 1 - visible;
         }
-        // 描画セグメントは whitespace_nowrap のため、折り返し設定がONでも
-        // 実際には折り返されず長い行は右へ溢れる。そのままでは入力中の
-        // カーソルが画面外に出て見えなくなるので、本格的な折り返しを
-        // 実装するまでは設定によらず横スクロールでカーソルを可視化する。
-        // scroll_col は描画側 col_offset と同じ「列」のまま、
-        // 見えているかの判定だけ表示幅（全角=2）で行う
+        // scroll_col は表示幅単位（半角=1、全角≈1.82）のピクセルスクロール
         let line_text = tab.buffer.line(cursor.line);
         tab.scroll_col = adjusted_scroll_col(line_text, tab.scroll_col, cursor.col);
     }
@@ -4216,6 +4594,7 @@ impl NoteApp {
             dirty: false,
             scroll_line: 0,
             scroll_col: 0,
+            scroll_sub: 0,
             git: None,
             diff: HashMap::new(),
             loading: false,
@@ -4689,6 +5068,7 @@ impl NoteApp {
                         dirty: true,
                         scroll_line: tab.scroll_line,
                         scroll_col: tab.scroll_col,
+                        scroll_sub: 0,
                         git: None,
                         diff: HashMap::new(),
                         loading: false,
@@ -4834,6 +5214,7 @@ impl NoteApp {
                 dirty: true,
                 scroll_line: 0,
                 scroll_col: 0,
+                scroll_sub: 0,
                 git: None,
                 diff: HashMap::new(),
                 loading: false,
@@ -5131,10 +5512,7 @@ impl NoteApp {
                 self.config.show_line_numbers = !self.config.show_line_numbers;
                 self.save_config();
             }
-            MenuAction::ToggleWordWrap => {
-                self.config.word_wrap = !self.config.word_wrap;
-                self.save_config();
-            }
+            MenuAction::ToggleWordWrap => self.toggle_word_wrap(),
             MenuAction::ZoomIn => self.set_zoom(self.config.font_size + 1.0),
             MenuAction::ZoomOut => self.set_zoom(self.config.font_size - 1.0),
             MenuAction::ZoomReset => self.set_zoom(14.0),
@@ -5243,6 +5621,41 @@ impl NoteApp {
                 "tab" | "down" | "up" => {
                     if let Some(state) = &mut self.new_project {
                         state.template = state.template.cycled(key == "up");
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // ブランチダイアログ（名前入力はIME経由）
+        if self.branch_dialog.is_some() {
+            if self
+                .branch_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+            {
+                return;
+            }
+            match key {
+                "escape" => self.close_branch_dialog(),
+                "enter" => self.create_branch(cx),
+                "backspace" => {
+                    if let Some(dialog) = &mut self.branch_dialog {
+                        dialog.new_name.pop();
+                        dialog.error = None;
+                    }
+                }
+                "v" if ctrl => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                        && let Some(dialog) = &mut self.branch_dialog
+                    {
+                        dialog
+                            .new_name
+                            .push_str(&text.replace(['\n', '\r', ' '], ""));
+                        dialog.error = None;
                     }
                 }
                 _ => {}
@@ -5592,6 +6005,7 @@ impl NoteApp {
 
         // エディタ編集
         let page = self.visible_lines() as isize;
+        let wrap = self.wrap_enabled();
         let tab = self.tab_mut();
         match key {
             "backspace" => {
@@ -5619,12 +6033,20 @@ impl NoteApp {
                 self.ensure_cursor_visible();
             }
             "up" => {
-                tab.buffer.move_up(shift);
-                self.ensure_cursor_visible();
+                if wrap {
+                    self.move_visual_vertical(-1, shift);
+                } else {
+                    tab.buffer.move_up(shift);
+                    self.ensure_cursor_visible();
+                }
             }
             "down" => {
-                tab.buffer.move_down(shift);
-                self.ensure_cursor_visible();
+                if wrap {
+                    self.move_visual_vertical(1, shift);
+                } else {
+                    tab.buffer.move_down(shift);
+                    self.ensure_cursor_visible();
+                }
             }
             "home" => {
                 tab.buffer.move_home(shift);
@@ -5635,12 +6057,20 @@ impl NoteApp {
                 self.ensure_cursor_visible();
             }
             "pageup" => {
-                tab.buffer.move_page(shift, -page);
-                self.ensure_cursor_visible();
+                if wrap {
+                    self.move_visual_vertical(-page, shift);
+                } else {
+                    tab.buffer.move_page(shift, -page);
+                    self.ensure_cursor_visible();
+                }
             }
             "pagedown" => {
-                tab.buffer.move_page(shift, page);
-                self.ensure_cursor_visible();
+                if wrap {
+                    self.move_visual_vertical(page, shift);
+                } else {
+                    tab.buffer.move_page(shift, page);
+                    self.ensure_cursor_visible();
+                }
             }
             "escape" => {
                 self.find_open = false;
@@ -5671,6 +6101,17 @@ impl NoteApp {
         let x = f32::from(point.x - bounds.origin.x) - gutter;
         let y = f32::from(point.y - bounds.origin.y);
         let (half_px, full_px) = self.editor_char_widths();
+        if self.wrap_enabled() {
+            // 視覚行を列挙してクリック行のセグメントを求める
+            let row_index = (y / self.line_height()).floor().max(0.0) as usize;
+            let rows = self.visual_rows(row_index + 1);
+            if let Some((line, start_col, text, _, _, _)) = rows.get(row_index).or(rows.last()) {
+                return Pos {
+                    line: *line,
+                    col: start_col + col_for_text_width_px(text, x, half_px, full_px),
+                };
+            }
+        }
         let tab = self.tab();
         let line = (tab.scroll_line as isize + (y / self.line_height()) as isize)
             .clamp(0, tab.buffer.line_count().saturating_sub(1) as isize)
@@ -5754,6 +6195,12 @@ impl NoteApp {
             ScrollDelta::Lines(delta) => delta.y,
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / self.line_height(),
         };
+        if self.wrap_enabled() {
+            // 視覚行単位でスクロール（折り返し行の途中でも止まれる）
+            self.scroll_visual_rows(-(delta.round() as isize));
+            cx.notify();
+            return;
+        }
         let tab = self.tab_mut();
         let max_scroll = match &tab.diff_tab {
             Some(diff) => diff.lines.len().saturating_sub(1),
@@ -5761,6 +6208,7 @@ impl NoteApp {
         };
         let next = (tab.scroll_line as f32 - delta).clamp(0.0, max_scroll as f32);
         tab.scroll_line = next as usize;
+        tab.scroll_sub = 0;
         cx.notify();
     }
 }
@@ -5790,6 +6238,11 @@ impl NoteApp {
                 .as_ref()
                 .map(|state| state.query.clone())
                 .unwrap_or_default(),
+            FocusTarget::BranchName => self
+                .branch_dialog
+                .as_ref()
+                .map(|dialog| dialog.new_name.clone())
+                .unwrap_or_default(),
             // ターミナルは変換中文字列だけがIME対象
             FocusTarget::Terminal => self.terminal.marked.clone().unwrap_or_default(),
         }
@@ -5816,6 +6269,11 @@ impl NoteApp {
                 .as_ref()
                 .map(|state| utf16_len(&state.query))
                 .unwrap_or(0),
+            FocusTarget::BranchName => self
+                .branch_dialog
+                .as_ref()
+                .map(|dialog| utf16_len(&dialog.new_name))
+                .unwrap_or(0),
             FocusTarget::Terminal => self
                 .terminal
                 .marked
@@ -5828,7 +6286,10 @@ impl NoteApp {
     fn ime_replace(&mut self, range: Range<usize>, text: &str, record_undo: bool) {
         // モーダル表示中は背後を編集しない（パレット／新規プロジェクト自身は除く）
         if self.modal_open()
-            && !matches!(self.target, FocusTarget::Palette | FocusTarget::NewProject)
+            && !matches!(
+                self.target,
+                FocusTarget::Palette | FocusTarget::NewProject | FocusTarget::BranchName
+            )
         {
             return;
         }
@@ -5855,6 +6316,7 @@ impl NoteApp {
             | FocusTarget::Commit
             | FocusTarget::ExplorerInput
             | FocusTarget::NewProject
+            | FocusTarget::BranchName
             | FocusTarget::Palette => {
                 if self.target == FocusTarget::Palette && self.palette_state.is_none() {
                     return;
@@ -5862,8 +6324,12 @@ impl NoteApp {
                 if self.target == FocusTarget::NewProject && self.new_project.is_none() {
                     return;
                 }
+                if self.target == FocusTarget::BranchName && self.branch_dialog.is_none() {
+                    return;
+                }
                 let mut palette_query = String::new();
                 let mut project_name = String::new();
+                let mut branch_name = String::new();
                 let field = match self.target {
                     FocusTarget::Search => &mut self.search_query,
                     FocusTarget::Replace => &mut self.replace_query,
@@ -5875,6 +6341,14 @@ impl NoteApp {
                             .map(|state| state.name.clone())
                             .unwrap_or_default();
                         &mut project_name
+                    }
+                    FocusTarget::BranchName => {
+                        branch_name = self
+                            .branch_dialog
+                            .as_ref()
+                            .map(|dialog| dialog.new_name.clone())
+                            .unwrap_or_default();
+                        &mut branch_name
                     }
                     FocusTarget::Palette => {
                         palette_query = self
@@ -5901,6 +6375,12 @@ impl NoteApp {
                 {
                     state.name = project_name;
                     state.error = None;
+                }
+                if self.target == FocusTarget::BranchName
+                    && let Some(dialog) = &mut self.branch_dialog
+                {
+                    dialog.new_name = branch_name;
+                    dialog.error = None;
                 }
             }
         }
@@ -6134,15 +6614,28 @@ impl EntityInputHandler for NoteApp {
                 16.0
             };
             let (half_px, full_px) = self.editor_char_widths();
-            // 描画側と同じく横スクロール分を飛ばす（ensure_cursor_visible参照）。
-            // x座標はカーソルまでの実測幅で計算する。
             let line_text = tab.buffer.line(cursor.line);
             let cursor_px = text_width_px_up_to(line_text, cursor.col, half_px, full_px);
-            let offset_px = tab.scroll_col as f32 * half_px;
-            let visible_px = (cursor_px - offset_px).max(0.0);
+            let (visible_px, row_offset) = if self.wrap_enabled() {
+                // 折り返し: セグメント内のxと、スクロール位置からの視覚行差
+                let (_, segment_index, _, segment_x) = self.cursor_visual();
+                let layout = self.wrap_layout();
+                let cursor_visual = layout.get(cursor.line).copied().unwrap_or(0) + segment_index;
+                (
+                    segment_x,
+                    cursor_visual.saturating_sub(self.scroll_visual_index()),
+                )
+            } else {
+                // 描画側と同じく横スクロール分を飛ばす。
+                // x座標はカーソルまでの実測幅で計算する。
+                let offset_px = tab.scroll_col as f32 * half_px;
+                (
+                    (cursor_px - offset_px).max(0.0),
+                    cursor.line.saturating_sub(tab.scroll_line),
+                )
+            };
             let x = bounds.origin.x + px(gutter + visible_px);
-            let y = bounds.origin.y
-                + px((cursor.line.saturating_sub(tab.scroll_line)) as f32 * self.line_height());
+            let y = bounds.origin.y + px(row_offset as f32 * self.line_height());
             // 候補ウィンドウの基準矩形はカーソル位置の文字幅（行末なら半角1文字分）
             let caret_width = line_text
                 .chars()
@@ -7571,9 +8064,20 @@ impl NoteApp {
             return (None, None);
         }
         let tab = self.tab();
-        let total_lines = match &tab.diff_tab {
-            Some(diff) => diff.lines.len() as f32,
-            None => tab.buffer.line_count() as f32,
+        let wrap = self.wrap_enabled();
+        // 折り返し時は視覚行総数で縦バーを計算し、横バーは出さない
+        let (total_lines, scroll_pos) = if wrap {
+            let layout = self.wrap_layout();
+            (
+                layout.last().copied().unwrap_or(1) as f32,
+                self.scroll_visual_index() as f32,
+            )
+        } else {
+            let total = match &tab.diff_tab {
+                Some(diff) => diff.lines.len() as f32,
+                None => tab.buffer.line_count() as f32,
+            };
+            (total, tab.scroll_line as f32)
         };
         // pt_1（4px）分を引いた可視行数
         let visible_rows = ((height - 4.0) / self.line_height()).floor().max(1.0);
@@ -7584,7 +8088,7 @@ impl NoteApp {
             .max(1.0);
         // 縦横バーが交差する角で重ならないよう、相手がいる側は余白を広げる
         let need_v = total_lines > visible_rows;
-        let need_h = max_cols > visible_cols;
+        let need_h = !wrap && max_cols > visible_cols;
         let v_end = if need_h { 14.0 } else { 2.0 };
         // ミニマップ表示時は横バーがミニマップ手前で終わるので角の余白は不要
         let h_end = if need_v && !minimap_shown { 14.0 } else { 2.0 };
@@ -7595,19 +8099,23 @@ impl NoteApp {
             v_end,
             total_lines,
             visible_rows,
-            tab.scroll_line as f32,
+            scroll_pos,
             total_lines - visible_rows,
         );
-        let horizontal = scrollbar::BarGeom::from_content(
-            f32::from(bounds.origin.x) + gutter_width,
-            width - gutter_width - h_end,
-            gutter_width,
-            h_end,
-            max_cols,
-            visible_cols,
-            tab.scroll_col as f32,
-            max_cols - visible_cols,
-        );
+        let horizontal = if wrap {
+            None
+        } else {
+            scrollbar::BarGeom::from_content(
+                f32::from(bounds.origin.x) + gutter_width,
+                width - gutter_width - h_end,
+                gutter_width,
+                h_end,
+                max_cols,
+                visible_cols,
+                tab.scroll_col as f32,
+                max_cols - visible_cols,
+            )
+        };
         (vertical, horizontal)
     }
 
@@ -7618,13 +8126,13 @@ impl NoteApp {
     /// ウィンドウでキャッシュし、全行分の状態は保持しない。
     fn highlight_colors(
         &self,
-        windows: &[(usize, usize, String, bool, f32)],
+        windows: &[(usize, usize, String, bool, f32, usize)],
         palette: Palette,
     ) -> Vec<Vec<u32>> {
         let tab = self.tab();
         let plain: Vec<Vec<u32>> = windows
             .iter()
-            .map(|(_, _, text, _, _)| vec![palette.text; text.chars().count()])
+            .map(|(_, _, text, _, _, _)| vec![palette.text; text.chars().count()])
             .collect();
         if windows.is_empty() || !self.config.syntax_highlight || tab.loading {
             return plain;
@@ -7659,7 +8167,7 @@ impl NoteApp {
         let dark = self.config.dark;
         windows
             .iter()
-            .map(|(line_index, start_col, window_text, _, _)| {
+            .map(|(line_index, start_col, window_text, _, _, _)| {
                 let mut colors = vec![palette.text; window_text.chars().count()];
                 let state = states
                     .get(line_index - start_line)
@@ -7741,17 +8249,25 @@ impl NoteApp {
         } else {
             200.0
         };
-        let windows: Vec<(usize, usize, String, bool, f32)> = (start_line..end_line)
-            .map(|line_index| {
-                let (start_col, _, text, reached_end, skipped_width) =
-                    line_window(tab.buffer.line(line_index), tab.scroll_col, width_budget);
-                (line_index, start_col, text, reached_end, skipped_width)
-            })
-            .collect();
+        let wrap = self.wrap_enabled();
+        let windows: Vec<(usize, usize, String, bool, f32, usize)> = if wrap {
+            // 折り返し: 視覚行を列挙する（長大行でも表示分だけ）
+            self.visual_rows(visible)
+        } else {
+            (start_line..end_line)
+                .map(|line_index| {
+                    let (start_col, _, text, reached_end, skipped_width) =
+                        line_window(tab.buffer.line(line_index), tab.scroll_col, width_budget);
+                    (line_index, start_col, text, reached_end, skipped_width, 0)
+                })
+                .collect()
+        };
         let line_colors = self.highlight_colors(&windows, palette);
         let mut lines = div().flex().flex_col().w_full();
-        for (window_index, (line_index, col_offset, window_text, reached_end, skipped_width)) in
-            windows.into_iter().enumerate()
+        for (
+            window_index,
+            (line_index, col_offset, window_text, reached_end, skipped_width, segment_index),
+        ) in windows.into_iter().enumerate()
         {
             let colors = &line_colors[window_index];
             let chars: Vec<char> = window_text.chars().collect();
@@ -7807,14 +8323,26 @@ impl NoteApp {
                 DiffKind::Modified => 0xd29922,
                 DiffKind::Deleted => 0xf85149,
             });
-            let is_cursor_line = cursor.line == line_index && cursor.col >= col_offset;
+            let is_cursor_line = if wrap {
+                // 折り返し時はカーソルが属する視覚行だけハイライト
+                // （境界列は次セグメント、行末列は最終セグメント）
+                cursor.line == line_index
+                    && cursor.col >= col_offset
+                    && (cursor.col < line_end_col || (reached_end && cursor.col == line_end_col))
+            } else {
+                cursor.line == line_index && cursor.col >= col_offset
+            };
             let cursor_col_in_view = cursor.col.saturating_sub(col_offset);
 
             // 横スクロール補正: 飛ばした文字の実幅と scroll_col 分の
             // 名目幅の差だけ左へ寄せ、全行が同じpx量だけ動くようにする
             // （行ごとに全角/半角の構成が違うと相対位置がずれて見えるため）
             let (half_px, _) = self.editor_char_widths();
-            let shift_px = skipped_width * half_px - tab.scroll_col as f32 * half_px;
+            let shift_px = if wrap {
+                0.0
+            } else {
+                skipped_width * half_px - tab.scroll_col as f32 * half_px
+            };
             let mut text_row = div()
                 .relative()
                 .flex()
@@ -7884,7 +8412,7 @@ impl NoteApp {
                                     .h(px(line_height))
                                     .when_some(diff_color, |el, color| el.bg(rgb(color))),
                             )
-                            .when(self.config.show_line_numbers, |el| {
+                            .when(self.config.show_line_numbers && segment_index == 0, |el| {
                                 el.child(
                                     div()
                                         .flex_1()
@@ -8091,7 +8619,17 @@ impl NoteApp {
     /// シェイプ結果はデータとフォントサイズでキャッシュする。
     fn render_minimap(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (data, search_lines, diff_markers) = self.minimap_render_data(palette);
-        let scroll_line = self.tab().scroll_line;
+        // 折り返し時は表示枠の位置・大きさを視覚行の割合で出す
+        // （ミニマップ本文は論理行のままなので、枠は全体に対する割合）
+        let (scroll_line, frame_total) = if self.wrap_enabled() {
+            let layout = self.wrap_layout();
+            (
+                self.scroll_visual_index(),
+                layout.last().copied().unwrap_or(1),
+            )
+        } else {
+            (self.tab().scroll_line, data.total_lines)
+        };
         let visible_rows = self.editor_visible_rows();
         let bounds_cell = self.minimap_bounds.clone();
         let shaped_cell = self.minimap_shaped.clone();
@@ -8266,7 +8804,7 @@ impl NoteApp {
                         }
                         // 現在の表示範囲の枠
                         let (frame_y, frame_height) =
-                            minimap::viewport_frame(scroll_line, visible_rows, total, height);
+                            minimap::viewport_frame(scroll_line, visible_rows, frame_total, height);
                         window.paint_quad(gpui::quad(
                             Bounds {
                                 origin: point(px(origin_x + 0.5), px(origin_y + frame_y)),
@@ -8297,13 +8835,20 @@ impl NoteApp {
             return;
         }
         let y = f32::from(event.position.y - bounds.origin.y);
-        let total = self.tab().buffer.line_count().max(1);
-        let (frame_y, frame_height) = minimap::viewport_frame(
-            self.tab().scroll_line,
-            self.editor_visible_rows(),
-            total,
-            height,
-        );
+        let (scroll_pos, total) = if self.wrap_enabled() {
+            let layout = self.wrap_layout();
+            (
+                self.scroll_visual_index(),
+                layout.last().copied().unwrap_or(1),
+            )
+        } else {
+            (
+                self.tab().scroll_line,
+                self.tab().buffer.line_count().max(1),
+            )
+        };
+        let (frame_y, frame_height) =
+            minimap::viewport_frame(scroll_pos, self.editor_visible_rows(), total, height);
         let grab_offset = if (frame_y..=frame_y + frame_height).contains(&y) {
             y - frame_y
         } else {
@@ -8337,9 +8882,18 @@ impl NoteApp {
             return;
         }
         let y = f32::from(position.y - bounds.origin.y);
-        let total = self.tab().buffer.line_count().max(1);
         let visible = self.editor_visible_rows();
-        self.tab_mut().scroll_line = minimap::scroll_for_y(y, grab_offset, visible, total, height);
+        if self.wrap_enabled() {
+            let layout = self.wrap_layout();
+            let total = layout.last().copied().unwrap_or(1);
+            let index = minimap::scroll_for_y(y, grab_offset, visible, total, height);
+            self.scroll_to_visual_index(index);
+        } else {
+            let total = self.tab().buffer.line_count().max(1);
+            let tab = self.tab_mut();
+            tab.scroll_line = minimap::scroll_for_y(y, grab_offset, visible, total, height);
+            tab.scroll_sub = 0;
+        }
     }
 
     fn render_status_bar(
@@ -8385,10 +8939,7 @@ impl NoteApp {
                 el.child(
                     div()
                         .id("status-branch")
-                        .tooltip(tooltip::text_tooltip(
-                            t("status.source_control_tip"),
-                            palette,
-                        ))
+                        .tooltip(tooltip::text_tooltip(t("branch.switch_tip"), palette))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -8406,7 +8957,7 @@ impl NoteApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.toggle_scm(cx);
+                                this.open_branch_dialog(cx);
                                 cx.notify();
                             }),
                         )
@@ -9272,6 +9823,9 @@ impl Render for NoteApp {
             })
             .when(self.new_project.is_some(), |el| {
                 el.child(project::render_new_project(self, palette, light, cx))
+            })
+            .when(self.branch_dialog.is_some(), |el| {
+                el.child(ui::render_branch_dialog(self, palette, cx))
             })
             .when(self.github_dialog.is_some(), |el| {
                 el.child(ui::render_github_dialog(self, palette, cx))

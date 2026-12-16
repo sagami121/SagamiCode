@@ -1378,7 +1378,7 @@ pub fn render_settings(
                 t("settings.word_wrap_desc"),
                 "wrap_text",
                 app.config.word_wrap,
-                |this| this.config.word_wrap = !this.config.word_wrap,
+                |this| this.toggle_word_wrap(),
                 cx,
             ))
             .child(toggle(
@@ -2257,12 +2257,26 @@ pub fn render_scm_panel(
         .border_color(rgb(palette.border))
         .child(
             div()
+                .id("scm-branch")
+                .tooltip(text_tooltip(t("branch.switch_tip"), palette))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .px_1()
+                .py(px(2.0))
+                .rounded_sm()
+                .cursor_pointer()
                 .text_xs()
                 .text_color(rgb(palette.muted))
+                .hover(|style| style.bg(rgb(palette.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_branch_dialog(cx);
+                        cx.notify();
+                    }),
+                )
                 .child(icon("branch", light, 13.0))
                 .child(
                     div()
@@ -3367,4 +3381,269 @@ pub fn render_github_dialog(
         None => card_base,
     };
     dialog_overlay("github-dialog", app.animations_enabled(), backdrop, card)
+}
+
+/// ブランチ切替・作成ダイアログ。
+pub fn render_branch_dialog(
+    app: &NoteApp,
+    palette: Palette,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let backdrop = overlay_backdrop(palette, cx, |this| this.close_branch_dialog());
+    let Some(dialog) = &app.branch_dialog else {
+        return dialog_overlay("branch-dialog", app.animations_enabled(), backdrop, div());
+    };
+    let name = dialog.new_name.clone();
+    let active = app.target == FocusTarget::BranchName;
+    let (before, marked, after) = if active {
+        if let Some(range) = &app.marked_utf16 {
+            let start = utf16_to_byte(&name, range.start);
+            let end = utf16_to_byte(&name, range.end);
+            (
+                name[..start].to_string(),
+                name[start..end].to_string(),
+                name[end..].to_string(),
+            )
+        } else {
+            (name.clone(), String::new(), String::new())
+        }
+    } else {
+        (name.clone(), String::new(), String::new())
+    };
+
+    let mut card = div()
+        .w(px(480.0))
+        .max_h(px(560.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_lg()
+        .bg(rgb(palette.menu))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text))
+                        .child(t("branch.title")),
+                )
+                .child(dialog_button(
+                    app,
+                    t("github.close"),
+                    false,
+                    palette,
+                    |this, _, _| this.close_branch_dialog(),
+                    cx,
+                )),
+        );
+
+    // detached HEAD 表示
+    if let Some(Ok(list)) = &dialog.list
+        && let Some(detached) = &list.detached
+    {
+        card = card.child(
+            div()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(tf("branch.detached", &[("hash", detached)])),
+        );
+    }
+
+    match &dialog.list {
+        None => {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(t("common.loading")),
+            );
+        }
+        Some(Err(error)) => {
+            card = card.child(
+                div()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(tf("branch.list_failed", &[("error", error)])),
+            );
+        }
+        Some(Ok(list)) => {
+            let mut rows = div()
+                .id("branch-list-scroll")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_y_scroll();
+            let mut section_remote = false;
+            for (index, branch) in list.branches.iter().enumerate() {
+                if branch.remote && !section_remote {
+                    section_remote = true;
+                    rows = rows.child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(t("branch.remote")),
+                    );
+                }
+                let branch_name = branch.name.clone();
+                let remote = branch.remote;
+                let current = branch.current;
+                let mut row = div()
+                    .id(gpui::SharedString::from(format!("branch-{index}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(16.0))
+                            .text_xs()
+                            .text_color(rgb(palette.accent))
+                            .child(if current { "●" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(branch.name.clone()),
+                    );
+                if let Some(upstream) = &branch.upstream {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(upstream.clone()),
+                    );
+                }
+                if current {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(t("branch.current")),
+                    );
+                } else if !dialog.busy {
+                    row = row
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.checkout_branch(branch_name.clone(), remote, cx);
+                                cx.notify();
+                            }),
+                        );
+                }
+                rows = rows.child(row);
+            }
+            if list.branches.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(t("branch.empty")),
+                );
+            }
+            card = card.child(rows);
+        }
+    }
+
+    if let Some(error) = &dialog.error {
+        card = card.child(
+            div()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(0xf85149))
+                .child(error.clone()),
+        );
+    }
+
+    // 新規作成（名前入力＋ボタン）
+    card = card.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    }))
+                    .bg(rgb(palette.input))
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.target = FocusTarget::BranchName;
+                            cx.notify();
+                        }),
+                    )
+                    .when(name.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(rgb(palette.muted))
+                                .child(t("branch.new_placeholder")),
+                        )
+                    })
+                    .child(div().whitespace_nowrap().child(before))
+                    .when(!marked.is_empty(), |el| {
+                        el.child(div().whitespace_nowrap().underline().child(marked))
+                    })
+                    .child(div().whitespace_nowrap().child(after))
+                    .child(crate::cursor_bar(
+                        20.0,
+                        palette,
+                        active && app.caret_visible(),
+                    ))
+                    .when(active, |el| el.child(app.ime_canvas(cx, false, true))),
+            )
+            .child(dialog_button(
+                app,
+                t("branch.create"),
+                true,
+                palette,
+                |this, _, cx| this.create_branch(cx),
+                cx,
+            )),
+    );
+
+    dialog_overlay("branch-dialog", app.animations_enabled(), backdrop, card)
 }

@@ -27,6 +27,7 @@ pub enum CommandAction {
     CollapseExplorer,
     GithubGist,
     GithubIssues,
+    BranchSwitch,
     OpenCommandPalette,
     OpenFilePalette,
 }
@@ -329,6 +330,12 @@ pub const COMMANDS: &[CommandDef] = &[
     cmd("git-pull", "cmd.git_pull", "", CommandAction::GitPull),
     cmd("git-push", "cmd.git_push", "", CommandAction::GitPush),
     cmd("git-sync", "cmd.git_sync", "", CommandAction::GitSync),
+    cmd(
+        "branch-switch",
+        "cmd.branch_switch",
+        "",
+        CommandAction::BranchSwitch,
+    ),
     cmd(
         "github-gist",
         "cmd.github_gist",
