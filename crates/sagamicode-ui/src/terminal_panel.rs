@@ -380,10 +380,9 @@ struct ShellChoice {
     label: String,
 }
 
-/// PATHから実行ファイルを探す（Windows用）。
+/// PATHから実行ファイルを探す。
 /// 相対パスのエントリは無視する（作業ディレクトリ依存で
-/// プロジェクト内の同名exeを拾わないため）。
-#[cfg(windows)]
+/// プロジェクト内の同名実行ファイルを拾わないため）。
 fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -406,7 +405,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 /// コマンドは絶対パスで渡す。裸の名前だと CreateProcess の探索順で
 /// 作業ディレクトリ（プロジェクトフォルダ）内の同名exeが
 /// PATHやSystem32より先に実行されてしまうため。
-/// Unixは自動（$SHELL か /bin/sh）のみで、他の値は自動として扱う。
+/// Unixの自動は $SHELL か /bin/sh。bash/zsh/fish 指定も受け付ける。
 fn resolve_shell(pref: &str) -> ShellChoice {
     #[cfg(windows)]
     {
@@ -478,8 +477,13 @@ fn resolve_shell(pref: &str) -> ShellChoice {
     }
     #[cfg(not(windows))]
     {
-        let _ = pref;
-        let command = sagamicode_terminal::default_shell();
+        // bash/zsh/fish 指定があれば PATH から解決し、無ければ自動に戻す
+        let command = match pref {
+            "bash" | "zsh" | "fish" => find_in_path(pref)
+                .map(|path| path.into_os_string())
+                .unwrap_or_else(sagamicode_terminal::default_shell),
+            _ => sagamicode_terminal::default_shell(),
+        };
         let label = PathBuf::from(&command)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

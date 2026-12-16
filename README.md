@@ -45,8 +45,8 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 - **MSIインストーラー**（おすすめ）：`SagamiCode-vX.Y.Z-windows-x64.msi` を実行すると `C:\Program Files\SagamiCode` にインストールされ、スタートメニューにショートカットが作られます。新しいバージョンを入れると旧バージョンは自動で置き換わります
 - **zip版**：`SagamiCode-vX.Y.Z-windows-x64.zip` を展開して `sagami-code.exe` を実行してください。インストールは不要です
 
-- 対応OS：Windows 10 / 11（64bit）
-- git 連動機能を使う場合は [Git for Windows](https://gitforwindows.org/) が必要です（無くてもメモ帳としては使えます）
+- 対応OS：Windows 10 / 11（64bit）。Linux / macOS はソースからビルドできます（下記「開発」参照）
+- git 連動機能を使う場合は git が必要です（Windows では [Git for Windows](https://gitforwindows.org/)。無くてもメモ帳としては使えます）
 - 初回起動時にセットアップ（言語・テーマ・GitHubログイン等）が表示されます
 
 ## 画面構成
@@ -337,6 +337,24 @@ cargo test --workspace
 cargo check --workspace
 cargo check --workspace --tests
 ```
+
+Linux では GPUI の依存として、ビルド前に次のパッケージが必要です（Debian/Ubuntu の例）。
+
+```sh
+sudo apt install libasound2-dev libfontconfig-dev libwayland-dev \
+  libx11-xcb-dev libxkbcommon-x11-dev libssl-dev libzstd-dev \
+  libvulkan1 mesa-vulkan-drivers
+```
+
+macOS では Xcode Command Line Tools があればビルドできます。
+
+設定ファイルの保存先は、Windows が `%APPDATA%\SagamiCode`、macOS が
+`~/Library/Application Support/SagamiCode`、Linux が
+`$XDG_CONFIG_HOME/SagamiCode`（未設定時は `~/.config/SagamiCode`）です。
+
+ファイル関連付けは Windows のみ対応です。GitHub のトークンは Windows では
+資格情報マネージャー、それ以外の OS では設定ディレクトリ内の
+権限 0600 のファイルに保存されます。
 
 Cargo ワークスペースの構成は次のとおりです。
 

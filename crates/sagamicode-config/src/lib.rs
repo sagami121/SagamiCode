@@ -129,7 +129,8 @@ pub struct Config {
     pub show_indent_guides: bool,
     /// UI言語（"system" / "ja" / "en" / "zh-CN" / "ko"。"system" はシステム言語に従う）
     pub language: String,
-    /// ターミナルのシェル選択（"auto" / "pwsh" / "powershell" / "cmd"。
+    /// ターミナルのシェル選択（"auto" / "pwsh" / "powershell" / "cmd" /
+    /// "bash" / "zsh" / "fish"。
     /// "auto" は Windows では pwsh があれば pwsh、なければ powershell、
     /// Unix では $SHELL か /bin/sh）
     pub terminal_shell: String,
@@ -189,9 +190,19 @@ fn config_base_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".config"))
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base
 }
@@ -235,7 +246,7 @@ fn normalize(mut config: Config) -> Config {
     }
     if !matches!(
         config.terminal_shell.as_str(),
-        "auto" | "pwsh" | "powershell" | "cmd"
+        "auto" | "pwsh" | "powershell" | "cmd" | "bash" | "zsh" | "fish"
     ) {
         config.terminal_shell = "auto".to_string();
     }
@@ -540,7 +551,10 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
                 }
             }
             "terminal_shell" => {
-                if matches!(value, "auto" | "pwsh" | "powershell" | "cmd") {
+                if matches!(
+                    value,
+                    "auto" | "pwsh" | "powershell" | "cmd" | "bash" | "zsh" | "fish"
+                ) {
                     config.terminal_shell = value.to_string();
                     recognized += 1;
                 }
@@ -1157,7 +1171,7 @@ mod tests {
             panel_width: 9999.0,
             language: "xx".to_string(),
             font_size: f32::NAN,
-            terminal_shell: "fish".to_string(),
+            terminal_shell: "tcsh".to_string(),
             terminal_height: f32::INFINITY,
             ..Config::default()
         });

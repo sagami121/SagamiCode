@@ -1296,8 +1296,7 @@ pub fn render_settings(
 
     let font_size = app.config.font_size;
     let autosave_secs = app.config.autosave_secs;
-    // ターミナルのシェル選択（Unixは自動のみ）
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    // ターミナルのシェル選択（Windows: pwsh等、Unix: bash/zsh/fish）
     let mut terminal_shell_chips = vec![chip(
         t("settings.terminal_shell_auto"),
         app.config.terminal_shell == "auto",
@@ -1322,6 +1321,27 @@ pub fn render_settings(
             "cmd",
             app.config.terminal_shell == "cmd",
             |this| this.config.terminal_shell = "cmd".to_string(),
+            cx,
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        terminal_shell_chips.push(chip(
+            "bash",
+            app.config.terminal_shell == "bash",
+            |this| this.config.terminal_shell = "bash".to_string(),
+            cx,
+        ));
+        terminal_shell_chips.push(chip(
+            "zsh",
+            app.config.terminal_shell == "zsh",
+            |this| this.config.terminal_shell = "zsh".to_string(),
+            cx,
+        ));
+        terminal_shell_chips.push(chip(
+            "fish",
+            app.config.terminal_shell == "fish",
+            |this| this.config.terminal_shell = "fish".to_string(),
             cx,
         ));
     }
