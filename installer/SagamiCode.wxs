@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SagamiCode MSIインストーラー（WiX v4/v5）。ビルド例は installer/README.md を参照。 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="SagamiCode"
            Manufacturer="3aGaM1"
            Version="$(var.Version)"
@@ -14,6 +15,9 @@
     <MajorUpgrade DowngradeErrorMessage="SagamiCode の新しいバージョンが既にインストールされています。" />
 
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- インストーラーUI（WixToolset.UI.wixext） -->
+    <ui:WixUI Id="WixUI_Minimal" />
 
     <!-- プログラムと機能に表示するアイコン -->
     <Icon Id="AppIcon.ico" SourceFile="crates\sagamicode-ui\assets\icon\icon.ico" />
