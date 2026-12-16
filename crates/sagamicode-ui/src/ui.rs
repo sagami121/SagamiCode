@@ -1836,7 +1836,7 @@ pub fn render_settings(
                 .child(
                     div()
                         .text_color(rgb(palette.text))
-                        .child("SagamiCode 0.1.0"),
+                        .child(concat!("SagamiCode ", env!("CARGO_PKG_VERSION"))),
                 )
                 .child(
                     div()

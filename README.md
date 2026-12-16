@@ -1,5 +1,22 @@
 # SagamiCode
 
+<p align="center">
+  <!-- TODO: スクリーンショットを img/screenshot.png に置く -->
+  <img src="img/screenshot.png" width="80%" alt="SagamiCode" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/sagami121/SagamiCode/releases/latest" style="text-decoration: none;">
+    <img src="https://img.shields.io/github/release/sagami121/SagamiCode.svg?style=for-the-badge&logo=github" alt="Release" />
+  </a>
+  <a href="https://github.com/sagami121/SagamiCode/releases/latest" style="text-decoration: none;">
+    <img src="https://img.shields.io/github/downloads/sagami121/SagamiCode/latest/total.svg?style=for-the-badge&logo=github" alt="Downloads (Latest)" />
+  </a>
+  <a href="https://github.com/sagami121/SagamiCode/releases" style="text-decoration: none;">
+    <img src="https://img.shields.io/github/downloads/sagami121/SagamiCode/total.svg?style=for-the-badge&logo=github" alt="Downloads (Total)" />
+  </a>
+</p>
+
 git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI で作られており、UI も自前で実装しています。
 
 - 見た目は Windows 11 のメモ帳風（上段にメニューバーとタイトルバー、下段にタブバー）
@@ -11,6 +28,7 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 
 ## 目次
 
+- [ダウンロード](#ダウンロード)
 - [画面構成](#画面構成)
 - [機能](#機能)
 - [git 連動（ソース管理パネル）](#git-連動ソース管理パネル)
@@ -19,6 +37,14 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 - [設定ファイルとデータの保存先](#設定ファイルとデータの保存先)
 - [開発](#開発)
 - [ライセンス](#ライセンス)
+
+## ダウンロード
+
+[GitHub Releases](https://github.com/sagami121/SagamiCode/releases/latest) から最新の `SagamiCode-vX.Y.Z-windows-x64.zip` をダウンロードし、展開して `sagami-code.exe` を実行してください。インストールは不要です。
+
+- 対応OS：Windows 10 / 11（64bit）
+- git 連動機能を使う場合は [Git for Windows](https://gitforwindows.org/) が必要です（無くてもメモ帳としては使えます）
+- 初回起動時にセットアップ（言語・テーマ・GitHubログイン等）が表示されます
 
 ## 画面構成
 
