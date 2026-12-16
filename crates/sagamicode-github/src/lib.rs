@@ -29,6 +29,10 @@ fn now_unix() -> i64 {
 }
 
 fn agent() -> ureq::Agent {
+    agent_with_timeout(Duration::from_secs(30))
+}
+
+fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
     // ring プロバイダを一度だけ登録する（既に登録済みなら無視）
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
@@ -38,7 +42,7 @@ fn agent() -> ureq::Agent {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(timeout))
         .user_agent(USER_AGENT)
         .build()
         .into()
@@ -257,11 +261,24 @@ pub fn fetch_primary_email(access_token: &str) -> Option<String> {
 
 /// アバター画像をダウンロードする（最大1MB）。
 pub fn download_avatar(url: &str) -> Result<Vec<u8>, String> {
-    let mut response = agent().get(url).call().map_err(|e| e.to_string())?;
+    download_image(url, 1024 * 1024)
+}
+
+/// 画像をダウンロードする（Markdownプレビューのリモート画像用）。
+/// http / https のみ、サイズ上限と15秒タイムアウト付き。
+pub fn download_image(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("http/https 以外のURLは取得しません".to_string());
+    }
+    let mut response = agent_with_timeout(Duration::from_secs(15))
+        .get(url)
+        .header("Accept", "image/*")
+        .call()
+        .map_err(|e| e.to_string())?;
     response
         .body_mut()
         .with_config()
-        .limit(1024 * 1024)
+        .limit(max_bytes)
         .read_to_vec()
         .map_err(|e| e.to_string())
 }

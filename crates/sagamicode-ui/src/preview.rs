@@ -7,10 +7,19 @@ use crate::scrollbar::{self, ScrollTarget};
 use crate::translations::{t, tf};
 use crate::{NoteApp, Palette, editor_font, icon_colored};
 use gpui::{
-    Context, ElementId, FontStyle, FontWeight, InteractiveText, IntoElement, ParentElement,
-    StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle, div, img, prelude::*, px, rgb,
+    Context, ElementId, FontStyle, FontWeight, Image, ImageFormat, InteractiveText, IntoElement,
+    ObjectFit, ParentElement, StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle, div,
+    img, prelude::*, px, relative, rgb,
 };
-use sagamicode_md::{AlertKind, Align, Block, ListItem, Span};
+use sagamicode_md::{AlertKind, Align, Block, Dim, ListItem, Span};
+use std::sync::Arc;
+
+/// リモート画像（https URL）の取得状態。NoteApp 側でURLごとにキャッシュする。
+pub enum MdImageState {
+    Loading,
+    Loaded(Arc<Image>),
+    Failed,
+}
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -53,10 +62,12 @@ pub fn render_preview(
     }
     for block in blocks.iter() {
         body = body.child(div().w_full().min_w_0().flex_shrink_0().child(render_block(
+            app,
             block,
             palette,
             light,
             base_dir.as_deref(),
+            Align::None,
             cx,
         )));
     }
@@ -157,11 +168,14 @@ fn span_plain_text(spans: &[Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block(
+    app: &NoteApp,
     block: &Block,
     palette: Palette,
     light: bool,
     base_dir: Option<&Path>,
+    align: Align,
     cx: &mut Context<NoteApp>,
 ) -> gpui::AnyElement {
     match block {
@@ -183,7 +197,17 @@ fn render_block(
                 .line_height(px(size * 1.35))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.text))
-                .child(render_spans(spans, palette, FontWeight::BOLD, cx));
+                .when(align == Align::Center, |el| el.text_center())
+                .when(align == Align::Right, |el| el.text_right())
+                .child(render_spans(
+                    app,
+                    spans,
+                    palette,
+                    FontWeight::BOLD,
+                    base_dir,
+                    align,
+                    cx,
+                ));
             if *level <= 2 {
                 el = el.border_b_1().border_color(rgb(palette.border));
             }
@@ -195,13 +219,23 @@ fn render_block(
             .text_size(px(15.0))
             .line_height(px(24.0))
             .text_color(rgb(palette.text))
-            .child(render_spans(spans, palette, FontWeight::NORMAL, cx))
+            .when(align == Align::Center, |el| el.text_center())
+            .when(align == Align::Right, |el| el.text_right())
+            .child(render_spans(
+                app,
+                spans,
+                palette,
+                FontWeight::NORMAL,
+                base_dir,
+                align,
+                cx,
+            ))
             .into_any_element(),
         Block::List {
             ordered,
             start,
             items,
-        } => render_list(*ordered, *start, items, palette, light, base_dir, cx),
+        } => render_list(app, *ordered, *start, items, palette, light, base_dir, cx),
         Block::Quote(inner) => {
             let mut el = div()
                 .w_full()
@@ -214,13 +248,15 @@ fn render_block(
                 .border_color(rgb(palette.border))
                 .text_color(rgb(palette.muted));
             for block in inner {
-                el = el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .child(render_block(block, palette, light, base_dir, cx)),
-                );
+                el = el.child(div().w_full().min_w_0().flex_shrink_0().child(render_block(
+                    app,
+                    block,
+                    palette,
+                    light,
+                    base_dir,
+                    Align::None,
+                    cx,
+                )));
             }
             el.into_any_element()
         }
@@ -267,21 +303,47 @@ fn render_block(
             header,
             aligns,
             rows,
-        } => render_table(header, aligns, rows, palette, cx),
-        Block::Alert { kind, blocks } => render_alert(*kind, blocks, palette, light, base_dir, cx),
+        } => render_table(app, header, aligns, rows, palette, base_dir, cx),
+        Block::Alert { kind, blocks } => {
+            render_alert(app, *kind, blocks, palette, light, base_dir, cx)
+        }
         Block::Rule => div()
             .my_2()
             .h(px(1.0))
             .w_full()
             .bg(rgb(palette.border))
             .into_any_element(),
-        Block::Image { alt, src } => render_image(alt, src, palette, base_dir),
+        Block::Image {
+            alt,
+            src,
+            width,
+            height,
+        } => render_image_block(app, alt, src, *width, *height, palette, base_dir, align, cx),
+        Block::Aligned {
+            align: inner_align,
+            blocks,
+        } => {
+            let mut el = div().w_full().min_w_0().flex().flex_col().gap_2();
+            for block in blocks {
+                el = el.child(div().w_full().min_w_0().flex_shrink_0().child(render_block(
+                    app,
+                    block,
+                    palette,
+                    light,
+                    base_dir,
+                    *inner_align,
+                    cx,
+                )));
+            }
+            el.into_any_element()
+        }
     }
 }
 
 /// GitHubアラート（> [!NOTE] 等）。左ボーダー＋アイコン＋タイトル＋本文。
 /// 色はGitHubのダーク／ライト配色に合わせる。
 fn render_alert(
+    app: &NoteApp,
     kind: AlertKind,
     blocks: &[Block],
     palette: Palette,
@@ -327,13 +389,15 @@ fn render_alert(
     );
     for block in blocks {
         // 本文ブロックもshrink禁止（スクロール構造を壊さない）
-        content = content.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .child(render_block(block, palette, light, base_dir, cx)),
-        );
+        content = content.child(div().w_full().min_w_0().flex_shrink_0().child(render_block(
+            app,
+            block,
+            palette,
+            light,
+            base_dir,
+            Align::None,
+            cx,
+        )));
     }
     div()
         .w_full()
@@ -357,7 +421,9 @@ fn render_alert(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_list(
+    app: &NoteApp,
     ordered: bool,
     start: u64,
     items: &[ListItem],
@@ -405,7 +471,15 @@ fn render_list(
                         .text_size(px(15.0))
                         .line_height(px(24.0))
                         .text_color(rgb(palette.text))
-                        .child(render_spans(&item.spans, palette, FontWeight::NORMAL, cx)),
+                        .child(render_spans(
+                            app,
+                            &item.spans,
+                            palette,
+                            FontWeight::NORMAL,
+                            base_dir,
+                            Align::None,
+                            cx,
+                        )),
                 ),
             );
         if !item.children.is_empty() {
@@ -418,13 +492,9 @@ fn render_list(
                 .gap_1()
                 .pl(px(36.0));
             for child in &item.children {
-                children_el = children_el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .child(render_block(child, palette, light, base_dir, cx)),
-                );
+                children_el = children_el.child(div().w_full().min_w_0().flex_shrink_0().child(
+                    render_block(app, child, palette, light, base_dir, Align::None, cx),
+                ));
             }
             row = div()
                 .w_full()
@@ -440,10 +510,12 @@ fn render_list(
 }
 
 fn render_table(
+    app: &NoteApp,
     header: &[Vec<Span>],
     aligns: &[Align],
     rows: &[Vec<Vec<Span>>],
     palette: Palette,
+    base_dir: Option<&Path>,
     cx: &mut Context<NoteApp>,
 ) -> gpui::AnyElement {
     let cell =
@@ -462,6 +534,7 @@ fn render_table(
                 .when(align == Align::Center, |el| el.text_center())
                 .when(align == Align::Right, |el| el.text_right())
                 .child(render_spans(
+                    app,
                     spans,
                     palette,
                     if bold {
@@ -469,6 +542,8 @@ fn render_table(
                     } else {
                         FontWeight::NORMAL
                     },
+                    base_dir,
+                    align,
                     cx,
                 ))
         };
@@ -511,20 +586,65 @@ fn render_table(
     table.into_any_element()
 }
 
-fn render_image(
+/// ブロック画像（段落が画像1枚だけのとき）。alt はキャプション表示。
+#[allow(clippy::too_many_arguments)]
+fn render_image_block(
+    app: &NoteApp,
     alt: &str,
     src: &str,
+    width: Option<Dim>,
+    height: Option<Dim>,
     palette: Palette,
     base_dir: Option<&Path>,
+    align: Align,
+    cx: &mut Context<NoteApp>,
+) -> gpui::AnyElement {
+    let image = image_element(app, alt, src, width, height, palette, base_dir, true, cx);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(align == Align::Center, |el| el.items_center())
+        .when(align == Align::Right, |el| el.items_end())
+        .child(div().flex_shrink_0().max_w_full().child(image))
+        .when(!alt.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(alt.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
+/// 画像1枚分の要素。ローカルファイルは直接、http/https は
+/// バックグラウンド取得＋キャッシュ（取得中／失敗は alt 表示）。
+#[allow(clippy::too_many_arguments)]
+fn image_element(
+    app: &NoteApp,
+    alt: &str,
+    src: &str,
+    width: Option<Dim>,
+    height: Option<Dim>,
+    palette: Palette,
+    base_dir: Option<&Path>,
+    block: bool,
+    cx: &mut Context<NoteApp>,
 ) -> gpui::AnyElement {
     let decoded_src = percent_decode(src);
-    let resolved: Option<PathBuf> = if decoded_src.starts_with("http://")
-        || decoded_src.starts_with("https://")
-        || decoded_src.starts_with("\\\\")
+    if decoded_src.starts_with("http://") || decoded_src.starts_with("https://") {
+        return remote_image_element(app, alt, &decoded_src, width, height, palette, block, cx);
+    }
+    let resolved: Option<PathBuf> = if decoded_src.starts_with("\\\\")
         || decoded_src.starts_with("//")
         || decoded_src.starts_with("data:")
+        || decoded_src.contains("://")
     {
-        // リモート／UNC／data URIは自動読み込みしない
+        // UNC／data URI／未知スキームは自動読み込みしない
         None
     } else {
         let path_part = decoded_src.split(['#', '?']).next().unwrap_or(&decoded_src);
@@ -549,28 +669,37 @@ fn render_image(
         (allowed_ext && size_ok).then_some(path)
     };
     match resolved {
-        Some(path) => div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .child(img(path).max_w_full().rounded_md()),
-            )
-            .when(!alt.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child(alt.to_string()),
-                )
-            })
-            .into_any_element(),
-        None => div()
+        Some(path) => sized_img(img(path), width, height).into_any_element(),
+        None => image_placeholder(alt, src, palette, block),
+    }
+}
+
+/// img 要素に width / height 指定を適用する。
+fn sized_img(element: gpui::Img, width: Option<Dim>, height: Option<Dim>) -> gpui::Img {
+    let mut element = element.max_w_full().object_fit(ObjectFit::Contain);
+    match width {
+        Some(Dim::Percent(percent)) => {
+            element = element.w(relative(percent as f32 / 100.0));
+        }
+        Some(Dim::Px(px_value)) => {
+            element = element.w(px(px_value as f32));
+        }
+        None => {}
+    }
+    if let Some(Dim::Px(px_value)) = height {
+        element = element.h(px(px_value as f32));
+    }
+    element
+}
+
+/// 取得できない画像の代替表示（alt テキスト）。
+fn image_placeholder(alt: &str, src: &str, palette: Palette, block: bool) -> gpui::AnyElement {
+    let label = tf(
+        "preview.image",
+        &[("alt", if alt.is_empty() { src } else { alt })],
+    );
+    if block {
+        div()
             .w_full()
             .min_w_0()
             .px_3()
@@ -580,12 +709,106 @@ fn render_image(
             .border_color(rgb(palette.border))
             .text_sm()
             .text_color(rgb(palette.muted))
-            .child(tf(
-                "preview.image",
-                &[("alt", if alt.is_empty() { src } else { alt })],
-            ))
-            .into_any_element(),
+            .child(label)
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .child(label)
+            .into_any_element()
     }
+}
+
+/// リモート画像。キャッシュに無ければバックグラウンド取得を開始し、
+/// 取得中は alt を表示する（プレビューをブロックしない）。
+#[allow(clippy::too_many_arguments)]
+fn remote_image_element(
+    app: &NoteApp,
+    alt: &str,
+    url: &str,
+    width: Option<Dim>,
+    height: Option<Dim>,
+    palette: Palette,
+    block: bool,
+    cx: &mut Context<NoteApp>,
+) -> gpui::AnyElement {
+    {
+        let mut cache = app.md_image_cache.borrow_mut();
+        match cache.get(url) {
+            Some(MdImageState::Loaded(image)) => {
+                return sized_img(img(image.clone()), width, height).into_any_element();
+            }
+            Some(MdImageState::Loading) => {
+                return image_placeholder(alt, url, palette, block);
+            }
+            Some(MdImageState::Failed) => {
+                return image_placeholder(alt, url, palette, block);
+            }
+            None => {
+                if cache.len() > 128 {
+                    cache.clear();
+                }
+                cache.insert(url.to_string(), MdImageState::Loading);
+            }
+        }
+    }
+    let fetch_url = url.to_string();
+    let cache_key = url.to_string();
+    cx.spawn(async move |this, cx| {
+        let image = cx
+            .background_executor()
+            .spawn(async move {
+                sagamicode_github::download_image(&fetch_url, 5 * 1024 * 1024)
+                    .ok()
+                    .and_then(|bytes| image_from_bytes(bytes))
+                    .map(|(image, _)| image)
+            })
+            .await;
+        let _ = this.update(cx, |this, cx| {
+            let state = match image {
+                Some(image) => MdImageState::Loaded(image),
+                None => MdImageState::Failed,
+            };
+            this.md_image_cache.borrow_mut().insert(cache_key, state);
+            cx.notify();
+        });
+    })
+    .detach();
+    image_placeholder(alt, url, palette, block)
+}
+
+/// 画像バイト列の形式を判定して GPUI 画像にする（SVGバッジ含む）。
+fn image_from_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, ImageFormat)> {
+    let format = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        ImageFormat::Gif
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ImageFormat::Webp
+    } else if bytes.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else if is_svg_bytes(&bytes) {
+        ImageFormat::Svg
+    } else {
+        return None;
+    };
+    Some((Arc::new(Image::from_bytes(format, bytes)), format))
+}
+
+/// SVG らしいバイト列か（先頭付近に `<svg` がある）。
+fn is_svg_bytes(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(2048)];
+    let text = String::from_utf8_lossy(head);
+    text.contains("<svg")
 }
 
 /// スパン列を1文字列＋スタイルラン＋リンク範囲に変換する。
@@ -627,7 +850,7 @@ fn build_span_text(
         }
         let start = text.len();
         text.push_str(&span_text);
-        let mut font = if span.code && !is_image {
+        let mut font = if (span.code || span.kbd) && !is_image {
             editor_font()
         } else {
             gpui::font(".SystemUIFont")
@@ -651,10 +874,18 @@ fn build_span_text(
             len: span_text.len(),
             font,
             color: color.into(),
-            background_color: (span.code || is_image).then(|| rgb(palette.panel).into()),
-            underline: span.link.as_ref().map(|_| UnderlineStyle {
+            background_color: (span.code || span.kbd || is_image)
+                .then(|| rgb(palette.panel).into()),
+            underline: (span.link.is_some() || span.underline).then(|| UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(rgb(palette.accent).into()),
+                color: Some(
+                    if span.link.is_some() {
+                        rgb(palette.accent)
+                    } else {
+                        rgb(palette.text)
+                    }
+                    .into(),
+                ),
                 wavy: false,
             }),
             strikethrough: span.strike.then(|| StrikethroughStyle {
@@ -680,10 +911,111 @@ fn build_span_text(
 /// GPUIのテキストレイアウトに利用可能幅で折り返させる（長いURL等の
 /// 空白なし文字列も文字単位で折れる）。リンクはInteractiveTextの
 /// クリック可能範囲で拾う。
+#[allow(clippy::too_many_arguments)]
 fn render_spans(
+    app: &NoteApp,
     spans: &[Span],
     palette: Palette,
     base_weight: FontWeight,
+    base_dir: Option<&Path>,
+    align: Align,
+    cx: &mut Context<NoteApp>,
+) -> gpui::AnyElement {
+    // 画像を含む段落（バッジ列等）は、テキストと画像を横に並べるフロー描画
+    if spans.iter().any(|span| span.image.is_some()) {
+        return render_spans_flow(app, spans, palette, base_weight, base_dir, align, cx);
+    }
+    render_spans_text(spans, palette, base_weight, true, cx)
+}
+
+/// 画像混じりのスパン列を flex 行（折り返し可）で描く。
+/// `<a href><img></a>` のバッジはクリックでブラウザを開く。
+#[allow(clippy::too_many_arguments)]
+fn render_spans_flow(
+    app: &NoteApp,
+    spans: &[Span],
+    palette: Palette,
+    base_weight: FontWeight,
+    base_dir: Option<&Path>,
+    align: Align,
+    cx: &mut Context<NoteApp>,
+) -> gpui::AnyElement {
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .when(align == Align::Center, |el| el.justify_center())
+        .when(align == Align::Right, |el| el.justify_end());
+    let mut text_chunk: Vec<Span> = Vec::new();
+    let flush_chunk = |row: gpui::Div, chunk: &mut Vec<Span>, cx: &mut Context<NoteApp>| {
+        let chunk = std::mem::take(chunk);
+        // バッジ間の改行・空白だけの断片は捨てる（gap で間隔を取る）
+        if chunk.iter().all(|span| span.text.trim().is_empty()) {
+            return row;
+        }
+        row.child(div().min_w_0().max_w_full().child(render_spans_text(
+            &chunk,
+            palette,
+            base_weight,
+            false,
+            cx,
+        )))
+    };
+    for span in spans {
+        if let Some(src) = &span.image {
+            row = flush_chunk(row, &mut text_chunk, cx);
+            let image = image_element(
+                app,
+                &span.text,
+                src,
+                span.image_width,
+                span.image_height,
+                palette,
+                base_dir,
+                false,
+                cx,
+            );
+            let wrapped = match &span.link {
+                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    url.hash(&mut hasher);
+                    src.hash(&mut hasher);
+                    let id = ElementId::named_usize("md-img-link", hasher.finish() as usize);
+                    let url = url.clone();
+                    div()
+                        .id(id)
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .child(image)
+                        .into_any_element()
+                }
+                _ => div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .child(image)
+                    .into_any_element(),
+            };
+            row = row.child(wrapped);
+        } else {
+            text_chunk.push(span.clone());
+        }
+    }
+    row = flush_chunk(row, &mut text_chunk, cx);
+    row.into_any_element()
+}
+
+fn render_spans_text(
+    spans: &[Span],
+    palette: Palette,
+    base_weight: FontWeight,
+    full_width: bool,
     cx: &mut Context<NoteApp>,
 ) -> gpui::AnyElement {
     let (text, runs, link_ranges, link_urls) = build_span_text(spans, palette, base_weight);
@@ -765,7 +1097,15 @@ fn render_spans(
             })
             .into_any_element()
     };
-    div().w_full().min_w_0().child(text_el).into_any_element()
+    if full_width {
+        div().w_full().min_w_0().child(text_el).into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .max_w_full()
+            .child(text_el)
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -798,6 +1138,22 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(&text[ranges[0].clone()], "実装状況");
         assert_eq!(urls, vec!["#実装状況".to_string()]);
+    }
+
+    #[test]
+    fn image_format_detection() {
+        // shields.io バッジ相当の SVG
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="100" height="28"></svg>"#;
+        assert_eq!(
+            image_from_bytes(svg.to_vec()).map(|(_, format)| format),
+            Some(ImageFormat::Svg)
+        );
+        assert_eq!(
+            image_from_bytes(vec![0x89, b'P', b'N', b'G', 0, 0]).map(|(_, f)| f),
+            Some(ImageFormat::Png)
+        );
+        assert!(image_from_bytes(b"<html>not image</html>".to_vec()).is_none());
+        assert!(image_from_bytes(Vec::new()).is_none());
     }
 
     #[test]

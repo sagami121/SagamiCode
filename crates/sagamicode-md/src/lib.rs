@@ -5,9 +5,11 @@
 //! （インデントによるネスト）、引用（再帰）、フェンス／インデントコード、
 //! 表、水平線、単独画像。インラインは太字・斜体・打ち消し・コード・
 //! リンク・画像・自動リンク・エスケープ・基本的な HTML 実体参照。
+//! README でよくある生 HTML のサブセット（`<p align="center">`、
+//! `<img width>`、バッジの `<a><img></a>`、`<b>` 等）にも対応する。
 //!
-//! 参照リンク（`[text][id]`）や脚注、HTML ブロックの生描画には対応しない
-//! （HTML タグは取り除いて中身のテキストだけを残す）。
+//! 参照リンク（`[text][id]`）や脚注には対応しない。
+//! script 等の危険なタグは中身ごと取り除く。
 
 /// 表の列の寄せ。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -19,6 +21,15 @@ pub enum Align {
     Right,
 }
 
+/// 画像の寸法指定（HTML の width / height 属性）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dim {
+    /// パーセント（60 なら 60%）。
+    Percent(u32),
+    /// ピクセル。
+    Px(u32),
+}
+
 /// インラインの装飾付きテキスト断片。
 /// 画像の場合は `text` が alt テキスト、`image` が画像 URL になる。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -28,8 +39,19 @@ pub struct Span {
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
+    pub underline: bool,
+    /// `<sub>`（下付き）。
+    pub sub: bool,
+    /// `<sup>`（上付き）。
+    pub sup: bool,
+    /// `<kbd>`（キー表示）。
+    pub kbd: bool,
     pub link: Option<String>,
     pub image: Option<String>,
+    /// HTML `<img width>` の指定。
+    pub image_width: Option<Dim>,
+    /// HTML `<img height>` の指定。
+    pub image_height: Option<Dim>,
 }
 
 impl Span {
@@ -109,6 +131,13 @@ pub enum Block {
     Image {
         alt: String,
         src: String,
+        width: Option<Dim>,
+        height: Option<Dim>,
+    },
+    /// `<p align="center">` 等の寄せ指定付きブロック列。
+    Aligned {
+        align: Align,
+        blocks: Vec<Block>,
     },
 }
 
@@ -238,6 +267,10 @@ fn parse_blocks(lines: &[&str], depth: usize) -> Vec<Block> {
             blocks.push(parse_indented_code(lines, &mut i));
             continue;
         }
+        if let Some(html_blocks) = parse_html_block(lines, &mut i, depth) {
+            blocks.extend(html_blocks);
+            continue;
+        }
         blocks.push(parse_paragraph(lines, &mut i));
     }
     blocks
@@ -272,6 +305,8 @@ fn parse_paragraph(lines: &[&str], i: &mut usize) -> Block {
             return Block::Image {
                 alt: spans[0].text.clone(),
                 src: src.clone(),
+                width: spans[0].image_width,
+                height: spans[0].image_height,
             };
         }
     }
@@ -337,6 +372,7 @@ fn interrupts_paragraph(lines: &[&str], i: usize) -> bool {
         || strip_quote(line).is_some()
         || is_rule(line)
         || table_start(lines, i).is_some()
+        || html_block_tag(line).is_some()
     {
         return true;
     }
@@ -359,7 +395,206 @@ fn is_block_start(line: &str) -> bool {
         || parse_atx_heading(line).is_some()
         || strip_quote(line).is_some()
         || is_rule(line)
+        || html_block_tag(line).is_some()
         || parse_list_marker(line).is_some_and(|m| m.indent <= 3)
+}
+
+// --- HTML ブロック ----------------------------------------------------------
+
+/// ブロックとして扱う HTML タグ名。
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "p",
+    "div",
+    "center",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "br",
+    "blockquote",
+    "details",
+    "summary",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "main",
+    "figure",
+    "figcaption",
+    "ul",
+    "ol",
+    "li",
+    "pre",
+];
+
+/// 行頭の HTML ブロック開始タグを返す。
+fn html_block_tag(line: &str) -> Option<HtmlTag> {
+    if leading_indent_cols(line) > 3 {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let mut budget = InlineBudget::for_text(trimmed);
+    let tag = parse_html_tag(trimmed, 0, &mut budget)?;
+    if tag.closing {
+        return None;
+    }
+    if HTML_BLOCK_TAGS.contains(&tag.name.as_str()) || is_dangerous_tag(&tag.name) {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+/// align 属性 / style="text-align: ..." から寄せを取り出す。
+fn html_align(tag: &HtmlTag) -> Align {
+    if tag.name == "center" {
+        return Align::Center;
+    }
+    let value = tag.attr("align").or_else(|| {
+        tag.attr("style").and_then(|style| {
+            style.split(';').find_map(|decl| {
+                let (key, value) = decl.split_once(':')?;
+                (key.trim() == "text-align").then(|| value.trim().to_string())
+            })
+        })
+    });
+    match value.as_deref().map(str::trim) {
+        Some("center") => Align::Center,
+        Some("right") => Align::Right,
+        Some("left") => Align::Left,
+        _ => Align::None,
+    }
+}
+
+/// HTML ブロックをパースする。HTML ブロックでなければ `None`。
+fn parse_html_block(lines: &[&str], i: &mut usize, depth: usize) -> Option<Vec<Block>> {
+    let first = html_block_tag(lines[*i])?;
+    let name = first.name.clone();
+    let align = html_align(&first);
+    // 対応する閉じタグまで（無ければ空行まで）行を集める
+    let mut collected: Vec<&str> = Vec::new();
+    let mut tag_depth = 0usize;
+    let mut closed = first.self_closing || matches!(name.as_str(), "hr" | "br");
+    while *i < lines.len() {
+        let line = lines[*i];
+        if !collected.is_empty() && line.trim().is_empty() && !closed {
+            break;
+        }
+        collected.push(line);
+        *i += 1;
+        if closed {
+            break;
+        }
+        // この行内の同名タグで深さを数える
+        let mut budget = InlineBudget::for_text(line);
+        let mut pos = 0usize;
+        while pos < line.len() {
+            let Some(offset) = line[pos..].find('<') else {
+                break;
+            };
+            pos += offset;
+            match parse_html_tag(line, pos, &mut budget) {
+                Some(tag) => {
+                    if tag.name == name {
+                        if tag.closing {
+                            tag_depth = tag_depth.saturating_sub(1);
+                            if tag_depth == 0 {
+                                closed = true;
+                            }
+                        } else if !tag.self_closing {
+                            tag_depth += 1;
+                        }
+                    }
+                    pos = tag.end;
+                }
+                None => pos += 1,
+            }
+        }
+        if closed {
+            break;
+        }
+    }
+    if is_dangerous_tag(&name) {
+        return Some(Vec::new());
+    }
+    match name.as_str() {
+        "hr" => return Some(vec![Block::Rule]),
+        "br" => {
+            return Some(vec![Block::Paragraph(vec![Span::plain("\n")])]);
+        }
+        _ => {}
+    }
+    // 外側の開き／閉じタグを取り除いた中身
+    let joined = collected.join("\n");
+    let trimmed = joined.trim_start();
+    let mut budget = InlineBudget::for_text(trimmed);
+    let open_end = parse_html_tag(trimmed, 0, &mut budget).map_or(0, |tag| tag.end);
+    let mut inner = &trimmed[open_end..];
+    // 末尾の対応閉じタグを取り除く
+    if let Some(close_start) = inner.rfind("</") {
+        let mut budget = InlineBudget::for_text(&inner[close_start..]);
+        if let Some(tag) = parse_html_tag(&inner[close_start..], 0, &mut budget) {
+            if tag.closing && tag.name == name && inner[close_start + tag.end..].trim().is_empty() {
+                inner = &inner[..close_start];
+            }
+        }
+    }
+    let inner = inner.trim_matches('\n');
+    let blocks = if let Some(level) = name
+        .strip_prefix('h')
+        .and_then(|digit| digit.parse::<u8>().ok())
+        .filter(|level| (1..=6).contains(level))
+    {
+        vec![Block::Heading {
+            level,
+            spans: parse_inline(inner.trim()),
+        }]
+    } else if name == "pre" {
+        vec![Block::Code {
+            lang: None,
+            text: inner.to_string(),
+        }]
+    } else if name == "summary" {
+        let mut spans = parse_inline(inner.trim());
+        for span in &mut spans {
+            span.bold = true;
+        }
+        vec![Block::Paragraph(spans)]
+    } else {
+        // ul / ol / li は Markdown リストに寄せてから再帰パースする
+        let transformed;
+        let inner_text = if matches!(name.as_str(), "ul" | "ol" | "li") {
+            transformed = inner
+                .replace("<li>", "\n- ")
+                .replace("</li>", "")
+                .replace("<ul>", "")
+                .replace("</ul>", "")
+                .replace("<ol>", "")
+                .replace("</ol>", "");
+            transformed.as_str()
+        } else {
+            inner
+        };
+        let inner_lines: Vec<&str> = inner_text.split('\n').collect();
+        parse_blocks(&inner_lines, depth + 1)
+    };
+    let blocks: Vec<Block> = blocks
+        .into_iter()
+        .filter(|block| !matches!(block, Block::Paragraph(spans) if spans.is_empty()))
+        .collect();
+    if name == "blockquote" {
+        Some(vec![Block::Quote(blocks)])
+    } else if align == Align::None {
+        Some(blocks)
+    } else {
+        Some(vec![Block::Aligned { align, blocks }])
+    }
 }
 
 /// `[!NOTE]` 形式のアラートマーカーを判定する。
@@ -914,6 +1149,10 @@ struct Style {
     italic: bool,
     strike: bool,
     code: bool,
+    underline: bool,
+    sub: bool,
+    sup: bool,
+    kbd: bool,
     link: Option<String>,
 }
 
@@ -923,6 +1162,10 @@ fn span_from(style: &Style, text: String, image: Option<String>) -> Span {
     span.italic = style.italic;
     span.strike = style.strike;
     span.code = style.code;
+    span.underline = style.underline;
+    span.sub = style.sub;
+    span.sup = style.sup;
+    span.kbd = style.kbd;
     span.link = style.link.clone();
     span.image = image;
     span
@@ -941,6 +1184,10 @@ fn push_span(spans: &mut Vec<Span>, span: Span) {
                 && last.italic == span.italic
                 && last.strike == span.strike
                 && last.code == span.code
+                && last.underline == span.underline
+                && last.sub == span.sub
+                && last.sup == span.sup
+                && last.kbd == span.kbd
                 && last.link == span.link
             {
                 last.text.push_str(&span.text);
@@ -1087,14 +1334,55 @@ fn parse_inline_with(
                 push_span(&mut spans, span_from(&link_style, label, None));
                 i = end;
                 prev_char = Some('>');
-            } else if let Some((name, end)) = parse_html_tag(text, i, budget) {
-                if name == "br" {
+            } else if let Some(tag) = parse_html_tag(text, i, budget) {
+                let end = tag.end;
+                if tag.closing {
+                    // 対応する開きタグ側で処理済み（単独の閉じタグは捨てる）
+                    i = end;
+                } else if is_dangerous_tag(&tag.name) {
+                    // script 等は中身ごと取り除く
+                    i = skip_html_element(text, &tag, budget);
+                } else if tag.name == "br" {
                     plain.push('\n');
-                    prev_char = Some('\n');
+                    i = end;
+                } else if tag.name == "img" {
+                    if let Some(src) = tag.attr("src").filter(|src| !src.trim().is_empty()) {
+                        flush_plain(&mut spans, &mut plain, style);
+                        let mut span = span_from(
+                            style,
+                            tag.attr("alt").unwrap_or_default(),
+                            Some(src.trim().to_string()),
+                        );
+                        span.image_width = tag.attr("width").and_then(|v| parse_dim(&v));
+                        span.image_height = tag.attr("height").and_then(|v| parse_dim(&v));
+                        push_span(&mut spans, span);
+                    }
+                    i = end;
+                } else if tag.self_closing {
+                    i = end;
+                } else if let Some(inner_style) = html_inline_style(&tag, style) {
+                    // <b>...</b> 等。閉じタグがあれば中身を装飾付きで再帰解析、
+                    // なければタグだけ捨てて続きを通常解析する
+                    match find_html_close(text, end, &tag.name, budget) {
+                        Some((inner_end, after_close)) => {
+                            flush_plain(&mut spans, &mut plain, style);
+                            for span in parse_inline_with(
+                                &text[end..inner_end],
+                                &inner_style,
+                                depth + 1,
+                                budget,
+                            ) {
+                                push_span(&mut spans, span);
+                            }
+                            i = after_close;
+                        }
+                        None => i = end,
+                    }
                 } else {
-                    prev_char = Some('>');
+                    // span / font 等の未知・透明タグはタグだけ捨てる
+                    i = end;
                 }
-                i = end;
+                prev_char = Some('>');
             } else {
                 plain.push('<');
                 i += 1;
@@ -1550,8 +1838,50 @@ fn parse_autolink(
     None
 }
 
-/// HTML タグを取り除くための検出。戻り値は (小文字のタグ名, 終了位置)。
-fn parse_html_tag(text: &str, start: usize, budget: &mut InlineBudget) -> Option<(String, usize)> {
+/// パースした HTML タグ。
+struct HtmlTag {
+    /// 小文字のタグ名（コメントは `!--`）。
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    attrs: Vec<(String, String)>,
+    /// タグ全体の終了位置（`>` の次）。
+    end: usize,
+}
+
+impl HtmlTag {
+    fn attr(&self, name: &str) -> Option<String> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// script 等、中身ごと取り除くタグ。
+fn is_dangerous_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "script"
+            | "style"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "form"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "math"
+            | "link"
+            | "meta"
+            | "base"
+            | "title"
+            | "head"
+    )
+}
+
+/// HTML タグを検出する。タグでなければ `None`。
+fn parse_html_tag(text: &str, start: usize, budget: &mut InlineBudget) -> Option<HtmlTag> {
     let rest = &text[start..];
     if let Some(comment) = rest.strip_prefix("<!--") {
         let end = match comment.find("-->") {
@@ -1566,16 +1896,23 @@ fn parse_html_tag(text: &str, start: usize, budget: &mut InlineBudget) -> Option
                 return None;
             }
         };
-        return Some(("!--".to_string(), start + 4 + end + 3));
+        return Some(HtmlTag {
+            name: "!--".to_string(),
+            closing: false,
+            self_closing: true,
+            attrs: Vec::new(),
+            end: start + 4 + end + 3,
+        });
     }
     let mut chars = rest[1..].char_indices();
     let (_, first) = chars.next()?;
-    let name_start = if first == '/' || first == '!' || first == '?' {
+    let closing = first == '/';
+    let name_start = if closing || first == '!' || first == '?' {
         2
     } else {
         1
     };
-    if first != '/' && first != '!' && first != '?' && !first.is_ascii_alphabetic() {
+    if !closing && first != '!' && first != '?' && !first.is_ascii_alphabetic() {
         return None;
     }
     let after = &rest[name_start..];
@@ -1592,22 +1929,197 @@ fn parse_html_tag(text: &str, start: usize, budget: &mut InlineBudget) -> Option
     if !tail.starts_with([' ', '\t', '\n', '/', '>']) {
         return None;
     }
-    let close = match tail.find('>') {
-        Some(close) => {
-            if !budget.charge(close) {
-                return None;
-            }
-            close
-        }
-        None => {
-            budget.charge(tail.len());
-            return None;
-        }
-    };
-    if tail[..close].contains('<') {
+    // 属性値の引用符の中の `>` で切らないよう、引用符を考慮して探す
+    let close = find_tag_close(tail, budget)?;
+    let inner = &tail[..close];
+    if inner.contains('<') {
         return None;
     }
-    Some((name, start + name_start + name_len + close + 1))
+    let self_closing = inner.trim_end().ends_with('/');
+    Some(HtmlTag {
+        attrs: parse_html_attrs(inner),
+        name,
+        closing,
+        self_closing,
+        end: start + name_start + name_len + close + 1,
+    })
+}
+
+/// タグ内の `>` の位置（引用符の中は除く）を返す。
+fn find_tag_close(tail: &str, budget: &mut InlineBudget) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (index, c) in tail.char_indices() {
+        if !budget.charge(1) {
+            return None;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '>' => return Some(index),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// 属性列（` src="a.png" width=60% alt='x'` 等）をパースする。
+fn parse_html_attrs(inner: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+            && !(bytes[i] as char).is_whitespace()
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = inner[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let value = inner[value_start..i].to_string();
+                i = (i + 1).min(bytes.len());
+                value
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !(bytes[i] as char).is_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                inner[value_start..i].trim_end_matches('/').to_string()
+            }
+        } else {
+            String::new()
+        };
+        attrs.push((name, decode_entities(&value)));
+    }
+    attrs
+}
+
+/// `60%` / `200` / `200px` 形式の寸法をパースする。
+fn parse_dim(value: &str) -> Option<Dim> {
+    let value = value.trim();
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent: f32 = percent.trim().parse().ok()?;
+        if percent > 0.0 {
+            return Some(Dim::Percent(percent.round().min(1000.0) as u32));
+        }
+        return None;
+    }
+    let number = value
+        .strip_suffix("px")
+        .or_else(|| value.strip_suffix("PX"))
+        .unwrap_or(value);
+    let px: f32 = number.trim().parse().ok()?;
+    if px > 0.0 {
+        Some(Dim::Px(px.round().min(10000.0) as u32))
+    } else {
+        None
+    }
+}
+
+/// インライン装飾タグなら、適用後のスタイルを返す。
+/// 透明タグ（span 等）は `None`。
+fn html_inline_style(tag: &HtmlTag, style: &Style) -> Option<Style> {
+    let mut next = style.clone();
+    match tag.name.as_str() {
+        "b" | "strong" => next.bold = true,
+        "i" | "em" => next.italic = true,
+        "s" | "del" | "strike" => next.strike = true,
+        "u" | "ins" => next.underline = true,
+        "code" | "tt" | "samp" => next.code = true,
+        "kbd" => next.kbd = true,
+        "sub" => next.sub = true,
+        "sup" => next.sup = true,
+        "a" => {
+            // href は http / https のみリンクにする（javascript: 等を弾く）
+            if let Some(href) = tag.attr("href") {
+                let href = href.trim();
+                if href.starts_with("http://") || href.starts_with("https://") {
+                    next.link = Some(href.to_string());
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(next)
+}
+
+/// 対応する閉じタグを探す。戻り値は (中身の終了, 閉じタグの終了)。
+fn find_html_close(
+    text: &str,
+    from: usize,
+    name: &str,
+    budget: &mut InlineBudget,
+) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut i = from;
+    while i < text.len() {
+        let Some(offset) = text[i..].find('<') else {
+            budget.charge(text.len() - i);
+            return None;
+        };
+        if !budget.charge(offset) {
+            return None;
+        }
+        i += offset;
+        match parse_html_tag(text, i, budget) {
+            Some(tag) if tag.name == name => {
+                if tag.closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((i, tag.end));
+                    }
+                } else if !tag.self_closing {
+                    depth += 1;
+                }
+                i = tag.end;
+            }
+            Some(tag) => i = tag.end,
+            None => i += 1,
+        }
+    }
+    None
+}
+
+/// 危険タグの要素全体（閉じタグまで）を読み飛ばした終了位置。
+fn skip_html_element(text: &str, tag: &HtmlTag, budget: &mut InlineBudget) -> usize {
+    if tag.self_closing {
+        return tag.end;
+    }
+    match find_html_close(text, tag.end, &tag.name, budget) {
+        Some((_, after_close)) => after_close,
+        None => text.len(),
+    }
 }
 
 /// `&amp;` などの実体参照を 1 文字に復号する。
@@ -2091,7 +2603,7 @@ mod tests {
     fn standalone_image_block() {
         let blocks = parse("![代替テキスト](photo.jpg)\n\n前 ![inline](a.png) 後");
         match &blocks[0] {
-            Block::Image { alt, src } => {
+            Block::Image { alt, src, .. } => {
                 assert_eq!(alt, "代替テキスト");
                 assert_eq!(src, "photo.jpg");
             }
@@ -2212,6 +2724,123 @@ mod tests {
         let blocks = parse("> ただの引用\n");
         assert!(matches!(blocks[0], Block::Quote(_)));
     }
+    #[test]
+    fn html_centered_image_block() {
+        let src = "<p align=\"center\">\n  <img src=\"img/header.png\" width=\"60%\"/>\n  <br>\n</p>\n\n本文";
+        let blocks = parse(src);
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            Block::Aligned { align, blocks } => {
+                assert_eq!(*align, Align::Center);
+                // 画像段落（+ <br> の空行相当）が入る
+                let image_span = blocks.iter().find_map(|block| match block {
+                    Block::Paragraph(spans) => {
+                        spans.iter().find(|span| span.image.is_some()).cloned()
+                    }
+                    Block::Image {
+                        alt, src, width, ..
+                    } => Some(Span {
+                        text: alt.clone(),
+                        image: Some(src.clone()),
+                        image_width: *width,
+                        ..Span::default()
+                    }),
+                    _ => None,
+                });
+                let span = image_span.expect("画像スパンがある");
+                assert_eq!(span.image.as_deref(), Some("img/header.png"));
+                assert_eq!(span.image_width, Some(Dim::Percent(60)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(texts(paragraph_spans(&blocks[1])), "本文");
+    }
+
+    #[test]
+    fn html_badge_links() {
+        let src = "<p align=\"center\">\n  <a href=\"https://github.com/x/y/releases/latest\" style=\"text-decoration: none;\">\n    <img src=\"https://img.shields.io/github/release/x/y.svg?style=for-the-badge&logo=github\" alt=\"Release\" />\n  </a>\n  <a href=\"https://example.com\"><img src=\"https://img.shields.io/badge/a-b.svg\" alt=\"B\" /></a>\n</p>";
+        let blocks = parse(src);
+        assert_eq!(blocks.len(), 1);
+        let Block::Aligned { align, blocks } = &blocks[0] else {
+            panic!("{:?}", blocks[0]);
+        };
+        assert_eq!(*align, Align::Center);
+        let spans: Vec<Span> = blocks
+            .iter()
+            .flat_map(|block| match block {
+                Block::Paragraph(spans) => spans.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let images: Vec<&Span> = spans.iter().filter(|span| span.image.is_some()).collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].text, "Release");
+        assert_eq!(
+            images[0].link.as_deref(),
+            Some("https://github.com/x/y/releases/latest")
+        );
+        assert!(
+            images[0]
+                .image
+                .as_deref()
+                .is_some_and(|src| src.starts_with("https://img.shields.io/"))
+        );
+        assert_eq!(images[1].link.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn html_inline_styles() {
+        let spans = parse_inline(
+            "<b>太</b><strong>強</strong> <i>斜</i><em>調</em> <code>code</code> <kbd>Ctrl</kbd> H<sub>2</sub>O x<sup>2</sup> <u>下線</u>",
+        );
+        assert_eq!(texts(&spans), "太強 斜調 code Ctrl H2O x2 下線");
+        assert!(spans.iter().any(|s| s.text == "太強" && s.bold));
+        assert!(spans.iter().any(|s| s.text == "斜調" && s.italic));
+        assert!(spans.iter().any(|s| s.text == "code" && s.code));
+        assert!(spans.iter().any(|s| s.text == "Ctrl" && s.kbd));
+        assert!(spans.iter().any(|s| s.text == "2" && s.sub));
+        assert!(spans.iter().any(|s| s.text == "2" && s.sup));
+        assert!(spans.iter().any(|s| s.text == "下線" && s.underline));
+    }
+
+    #[test]
+    fn html_dangerous_tags_removed() {
+        let blocks = parse("前\n\n<script>alert(1)</script>\n\n後 <script>x</script> 続き");
+        let all: String = blocks
+            .iter()
+            .map(|block| match block {
+                Block::Paragraph(spans) => texts(spans),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(!all.contains("alert"), "{all}");
+        assert!(all.contains("前") && all.contains("後") && all.contains("続き"));
+        // javascript: リンクはリンクにしない
+        let spans = parse_inline("<a href=\"javascript:alert(1)\">押すな</a>");
+        assert_eq!(texts(&spans), "押すな");
+        assert!(spans.iter().all(|s| s.link.is_none()));
+    }
+
+    #[test]
+    fn html_block_variants() {
+        // 見出しタグ + align、hr、div内のMarkdown
+        let blocks = parse(
+            "<h2 align=\"center\">タイトル</h2>\n\n<hr>\n\n<div>\n\n**太字**の段落\n\n</div>",
+        );
+        assert!(
+            matches!(&blocks[0], Block::Aligned { align: Align::Center, blocks }
+            if matches!(&blocks[0], Block::Heading { level: 2, .. }))
+        );
+        assert_eq!(blocks[1], Block::Rule);
+        assert!(matches!(&blocks[2], Block::Paragraph(spans) if spans.iter().any(|s| s.bold)));
+        // width の px 指定と引用符なし属性
+        let spans = parse_inline("<img src=a.png width=200 height='100px' alt=代替>");
+        assert_eq!(spans[0].image.as_deref(), Some("a.png"));
+        assert_eq!(spans[0].image_width, Some(Dim::Px(200)));
+        assert_eq!(spans[0].image_height, Some(Dim::Px(100)));
+        assert_eq!(spans[0].text, "代替");
+    }
+
     #[test]
     fn adversarial_inline_input_is_linear_enough() {
         // 閉じ記号のない開始記号が大量にある入力でも二乗時間にならない

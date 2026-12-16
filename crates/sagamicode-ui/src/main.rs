@@ -1127,6 +1127,8 @@ struct NoteApp {
     /// コミット作者アバターのキャッシュ（メール小文字→画像。
     /// Noneは取得中／失敗で頭文字丸表示）
     github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
+    /// Markdownプレビューのリモート画像キャッシュ（URL→取得状態）
+    md_image_cache: std::cell::RefCell<std::collections::HashMap<String, preview::MdImageState>>,
 }
 
 impl NoteApp {
@@ -1264,6 +1266,7 @@ impl NoteApp {
             branch_dialog: None,
             setup: show_setup.then(setup_ui::SetupState::new),
             github_avatar_cache: std::collections::HashMap::new(),
+            md_image_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
