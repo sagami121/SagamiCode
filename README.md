@@ -40,7 +40,10 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 
 ## ダウンロード
 
-[GitHub Releases](https://github.com/sagami121/SagamiCode/releases/latest) から最新の `SagamiCode-vX.Y.Z-windows-x64.zip` をダウンロードし、展開して `sagami-code.exe` を実行してください。インストールは不要です。
+[GitHub Releases](https://github.com/sagami121/SagamiCode/releases/latest) からダウンロードできます。
+
+- **MSIインストーラー**（おすすめ）：`SagamiCode-vX.Y.Z-windows-x64.msi` を実行すると `C:\Program Files\SagamiCode` にインストールされ、スタートメニューにショートカットが作られます。新しいバージョンを入れると旧バージョンは自動で置き換わります
+- **zip版**：`SagamiCode-vX.Y.Z-windows-x64.zip` を展開して `sagami-code.exe` を実行してください。インストールは不要です
 
 - 対応OS：Windows 10 / 11（64bit）
 - git 連動機能を使う場合は [Git for Windows](https://gitforwindows.org/) が必要です（無くてもメモ帳としては使えます）

@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SagamiCode MSIインストーラー（WiX v4/v5）。ビルド例は installer/README.md を参照。 -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SagamiCode"
+           Manufacturer="3aGaM1"
+           Version="$(var.Version)"
+           UpgradeCode="B662C083-D273-41B7-8EEA-2448261304BF"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <SummaryInformation Description="SagamiCode - git連動メモ帳／軽量コードエディタ" />
+
+    <!-- 新しいバージョンを入れたら旧バージョンを自動で削除する -->
+    <MajorUpgrade DowngradeErrorMessage="SagamiCode の新しいバージョンが既にインストールされています。" />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- プログラムと機能に表示するアイコン -->
+    <Icon Id="AppIcon.ico" SourceFile="crates\sagamicode-ui\assets\icon\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sagami121/SagamiCode" />
+
+    <Feature Id="Main" Title="SagamiCode" Level="1">
+      <ComponentGroupRef Id="AppComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!-- デスクトップショートカット（任意。既定で有効） -->
+    <Feature Id="DesktopShortcutFeature" Title="デスクトップショートカット" Level="1">
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SagamiCode" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="SagamiCode" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="09D675F1-F135-4B5A-8528-6BB1E6DCBBA1">
+        <File Id="SagamiCodeExe"
+              Source="$(var.ExePath)"
+              KeyPath="yes"
+              Checksum="yes" />
+      </Component>
+      <Component Id="Documents" Guid="7E382C10-EF4A-47BC-AC5A-5490CD1F73B6">
+        <File Id="ReadmeFile" Source="README.md" KeyPath="yes" />
+        <File Id="LicenseFile" Source="LICENSE" />
+        <File Id="ChangelogFile" Source="CHANGELOG.md" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="AppMenuFolder"
+               Guid="DF288C7B-63DB-43AC-BCFC-38CC18FC5D18">
+      <Shortcut Id="StartMenuShortcutLink"
+                Name="SagamiCode"
+                Description="git連動メモ帳／軽量コードエディタ"
+                Target="[INSTALLFOLDER]sagami-code.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RemoveFolder Id="RemoveAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\3aGaM1\SagamiCode"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut" Directory="DesktopFolder"
+               Guid="*">
+      <Shortcut Id="DesktopShortcutLink"
+                Name="SagamiCode"
+                Description="git連動メモ帳／軽量コードエディタ"
+                Target="[INSTALLFOLDER]sagami-code.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\3aGaM1\SagamiCode"
+                     Name="DesktopShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>
