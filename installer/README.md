@@ -1,15 +1,17 @@
 # MSIインストーラー
 
-WiX v4/v5（dotnet tool）でビルドします。リポジトリルートで実行してください
+WiX 5.0.2（dotnet tool）でビルドします。リポジトリルートで実行してください
 （`SagamiCode.wxs` 内の相対パスはルート基準です）。
 
 ```powershell
-dotnet tool install --global wix
+dotnet tool install --global wix --version 5.0.2
+wix extension add --global WixToolset.UI.wixext/5.0.2
 cargo build --release -p sagamicode-ui
 wix build installer/SagamiCode.wxs -arch x64 `
+  -ext WixToolset.UI.wixext `
   -d Version=0.1.0 `
   -d ExePath=target\release\sagami-code.exe `
-  -o SagamiCode-v0.1.0-windows-x64.msi
+  -o SagamiCode-0.1.0-Windows-Setup.msi
 ```
 
 - インストール先: `C:\Program Files\SagamiCode`
@@ -18,4 +20,4 @@ wix build installer/SagamiCode.wxs -arch x64 `
 - アンインストールは「設定 > アプリ」から。設定ファイル（`%APPDATA%\SagamiCode`）は残ります
 
 GitHub Actions（`.github/workflows/release.yml`）では、タグ `v*` のpushで
-zipとMSIの両方をビルドしてReleaseに添付します。
+WiX 5.0.2を使ってzipとMSIの両方をビルドしてReleaseに添付します。
