@@ -13,6 +13,7 @@ mod palette;
 mod preview;
 mod project;
 mod scrollbar;
+mod setup_ui;
 mod terminal_panel;
 mod titlebar;
 mod tooltip;
@@ -1093,6 +1094,8 @@ struct NoteApp {
     /// GitHubダイアログ（Gist選択／Issue・PR一覧）
     github_dialog: Option<github_ui::GithubDialog>,
     branch_dialog: Option<branch_ui::BranchDialog>,
+    /// 初回起動セットアップ（ウェルカムウィザード。表示中だけ Some）
+    setup: Option<setup_ui::SetupState>,
     /// コミット作者アバターのキャッシュ（メール小文字→画像。
     /// Noneは取得中／失敗で頭文字丸表示）
     github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
@@ -1114,6 +1117,9 @@ impl NoteApp {
                 t("settings.file_assoc_app_desc"),
             );
         }
+        // 初回起動（設定ファイルが無かった場合）だけセットアップを出す。
+        // 既存ユーザーは読み込み時に setup_completed = true になっている。
+        let show_setup = !config.setup_completed;
         let show_scm = config.show_source_control && !config.show_explorer;
         let show_explorer = config.show_explorer;
         let encoding = Encoding::from_name(&config.save_encoding).unwrap_or(Encoding::Utf8);
@@ -1225,6 +1231,7 @@ impl NoteApp {
             github_generation: 0,
             github_dialog: None,
             branch_dialog: None,
+            setup: show_setup.then(setup_ui::SetupState::new),
             github_avatar_cache: std::collections::HashMap::new(),
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
@@ -2767,6 +2774,7 @@ impl NoteApp {
             || self.preview.is_some()
             || self.github_dialog.is_some()
             || self.branch_dialog.is_some()
+            || self.setup.is_some()
     }
 
     /// 未使用の無題番号（閉じた番号の再利用による重複表示を防ぐ）。
@@ -5658,6 +5666,17 @@ impl NoteApp {
                         dialog.error = None;
                     }
                 }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 初回セットアップ表示中はEscで閉じる（完了扱い）、Enterで次へ
+        if self.setup.is_some() {
+            match key {
+                "escape" => self.close_setup(),
+                "enter" => self.setup_next(),
                 _ => {}
             }
             cx.notify();
@@ -9829,6 +9848,9 @@ impl Render for NoteApp {
             })
             .when(self.github_dialog.is_some(), |el| {
                 el.child(ui::render_github_dialog(self, palette, cx))
+            })
+            .when(self.setup.is_some(), |el| {
+                el.child(ui::render_setup(self, palette, light, cx))
             })
     }
 }

@@ -99,6 +99,14 @@ pub struct Config {
     pub recent_commands: Vec<String>,
     /// 最近開いたファイル（新しい順、最大10件）
     pub recent: Vec<String>,
+    /// 初回起動セットアップ（ウェルカムウィザード）を完了／スキップしたか。
+    /// 設定ファイルが無い初回起動では false。既存ユーザーの設定
+    /// （このキーが無い config.toml、旧 config.txt、旧 SagamiNote
+    /// ディレクトリからの移行）では読み込み時に true にされるので、
+    /// ウィザードは出ない。ウィザード表示中に設定が保存されると
+    /// false のままファイルに残り、次回起動でもう一度表示される
+    /// （完了・スキップ・閉じる操作で true にして保存する）。
+    pub setup_completed: bool,
 }
 
 impl Default for Config {
@@ -126,6 +134,7 @@ impl Default for Config {
             file_associations: false,
             recent_commands: Vec::new(),
             recent: Vec::new(),
+            setup_completed: false,
         }
     }
 }
@@ -295,7 +304,13 @@ fn load_from(dir: &std::path::Path, legacy_dir: &std::path::Path) -> Config {
     // 新 config.toml が読めればそれを使う。壊れていれば退避して
     // 次の候補へフォールバックする（既定値にリセットしない）。
     let new_toml_broken = match read_config_toml(&config_path_in(dir), true) {
-        (Some(config), _) => {
+        (Some(mut config), _) => {
+            // setup_completed キーが無い config.toml は、この機能より前から
+            // 使っている既存ユーザーのもの。ウィザードは出さず完了扱いにする
+            // （明示的に false が書かれている場合はウィザード未完了として出す）。
+            if !config_toml_has_setup_key(&config_path_in(dir)) {
+                config.setup_completed = true;
+            }
             note_migrated_if_legacy_remains(dir, legacy_dir, "config");
             return config;
         }
@@ -306,20 +321,24 @@ fn load_from(dir: &std::path::Path, legacy_dir: &std::path::Path) -> Config {
     if !new_toml_broken && migration_marker_path(dir, "config").exists() {
         return Config::default();
     }
-    if let Some(config) = read_legacy_config_txt(dir, true) {
+    if let Some(mut config) = read_legacy_config_txt(dir, true) {
+        // 旧形式からの移行は既存ユーザーなのでウィザードは出さない
+        config.setup_completed = true;
         if save_to(dir, &config).is_ok() {
             write_migration_marker(dir, "config");
         }
         return config;
     }
     if legacy_dir != dir {
-        if let Some(config) = read_config_toml(&config_path_in(legacy_dir), false).0 {
+        if let Some(mut config) = read_config_toml(&config_path_in(legacy_dir), false).0 {
+            config.setup_completed = true;
             if save_to(dir, &config).is_ok() {
                 write_migration_marker(dir, "config");
             }
             return config;
         }
-        if let Some(config) = read_legacy_config_txt(legacy_dir, false) {
+        if let Some(mut config) = read_legacy_config_txt(legacy_dir, false) {
+            config.setup_completed = true;
             if save_to(dir, &config).is_ok() {
                 write_migration_marker(dir, "config");
             }
@@ -350,6 +369,19 @@ fn read_config_toml(path: &std::path::Path, backup_broken: bool) -> (Option<Conf
             }
             (None, true)
         }
+    }
+}
+
+/// config.toml に `setup_completed` キーが書かれているか。
+/// キーが無いファイルは初回セットアップ機能より前の既存ユーザーの
+/// ものとみなす（読み込み側で完了扱いにする）。
+fn config_toml_has_setup_key(path: &std::path::Path) -> bool {
+    match read_text_file(path) {
+        ReadText::Text(text) => text
+            .parse::<toml::Table>()
+            .map(|table| table.contains_key("setup_completed"))
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -445,6 +477,7 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "animations" => set_bool!(animations),
             "show_minimap" => set_bool!(show_minimap),
             "file_associations" => set_bool!(file_associations),
+            "setup_completed" => set_bool!(setup_completed),
             "language" => {
                 if matches!(value, "system" | "ja" | "en" | "zh-CN" | "ko") {
                     config.language = value.to_string();
@@ -989,6 +1022,43 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(dir.join("config.toml.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_completed_first_run_detection() {
+        // 設定ファイルが無ければ初回起動（ウィザード表示）
+        let (dir, legacy_dir) = migration_dirs("setup-fresh");
+        assert!(!load_from(&dir, &legacy_dir).setup_completed);
+        remove_migration_dirs(&dir);
+
+        // キーが無い既存 config.toml は既存ユーザー（表示しない）
+        let (dir, legacy_dir) = migration_dirs("setup-existing");
+        std::fs::write(dir.join("config.toml"), "dark = false\n").unwrap();
+        assert!(load_from(&dir, &legacy_dir).setup_completed);
+        remove_migration_dirs(&dir);
+
+        // 明示的に false なら未完了（ウィザード表示中に保存された状態）
+        let (dir, legacy_dir) = migration_dirs("setup-incomplete");
+        std::fs::write(dir.join("config.toml"), "setup_completed = false\n").unwrap();
+        assert!(!load_from(&dir, &legacy_dir).setup_completed);
+        // true なら完了
+        std::fs::write(dir.join("config.toml"), "setup_completed = true\n").unwrap();
+        assert!(load_from(&dir, &legacy_dir).setup_completed);
+        remove_migration_dirs(&dir);
+
+        // 旧 config.txt からの移行は完了扱いで、移行先にも true が書かれる
+        let (dir, legacy_dir) = migration_dirs("setup-legacy-txt");
+        std::fs::write(dir.join("config.txt"), "dark=false\n").unwrap();
+        assert!(load_from(&dir, &legacy_dir).setup_completed);
+        let saved = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(saved.contains("setup_completed = true"), "{saved}");
+        remove_migration_dirs(&dir);
+
+        // 旧 SagamiNote ディレクトリからの移行も完了扱い
+        let (dir, legacy_dir) = migration_dirs("setup-legacy-dir");
+        std::fs::write(legacy_dir.join("config.toml"), "dark = false\n").unwrap();
+        assert!(load_from(&dir, &legacy_dir).setup_completed);
+        remove_migration_dirs(&dir);
     }
 
     #[test]

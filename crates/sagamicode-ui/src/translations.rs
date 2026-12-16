@@ -855,6 +855,52 @@ const JA: Table = &[
         "msg.session_write_failed",
         "セッションを保存できませんでした: {error}",
     ),
+    ("setup.title", "セットアップ"),
+    ("setup.welcome_title", "SagamiCodeへようこそ"),
+    (
+        "setup.welcome_desc",
+        "git連動のメモ帳／軽量コードエディタです。最初に表示言語を選んでください（あとで設定画面から変更できます）。",
+    ),
+    ("setup.step_of", "{current} / {total}"),
+    ("setup.back", "戻る"),
+    ("setup.next", "次へ"),
+    ("setup.skip", "スキップ"),
+    ("setup.finish", "始める"),
+    ("setup.appearance_title", "見た目"),
+    (
+        "setup.appearance_desc",
+        "テーマとエディタの文字サイズを選んでください。",
+    ),
+    ("setup.theme_light", "ライト"),
+    ("setup.theme_dark", "ダーク"),
+    ("setup.font_preview", "あいうえお ABC abc 0123"),
+    ("setup.editor_title", "エディタ"),
+    (
+        "setup.editor_desc",
+        "好みに合わせて切り替えてください（あとで設定画面から変更できます）。",
+    ),
+    (
+        "setup.github_desc",
+        "連携するとアバター表示、pull / push の認証、Gist共有、Issue / PR一覧が使えます。任意なのでスキップしても大丈夫です。",
+    ),
+    (
+        "setup.file_assoc_note",
+        "任意です。オンにするとテキストファイルの「プログラムから開く」候補に SagamiCode が追加されます（既定アプリは変更しません）。",
+    ),
+    ("setup.done_title", "準備ができました"),
+    (
+        "setup.done_desc",
+        "設定は設定画面からいつでも変更できます。セットアップは設定画面から再表示もできます。",
+    ),
+    ("setup.reopen", "セットアップを再表示"),
+    (
+        "setup.reopen_desc",
+        "初回起動時のセットアップ（言語・テーマ・GitHub連携など）をもう一度表示します",
+    ),
+    (
+        "setup.close_tip",
+        "セットアップを閉じる（完了扱いになります）",
+    ),
 ];
 
 const EN: Table = &[
@@ -1652,6 +1698,49 @@ const EN: Table = &[
         "msg.session_write_failed",
         "Could not save the session: {error}",
     ),
+    ("setup.title", "Setup"),
+    ("setup.welcome_title", "Welcome to SagamiCode"),
+    (
+        "setup.welcome_desc",
+        "A git-integrated notepad / lightweight code editor. First, choose your display language (you can change it later in Settings).",
+    ),
+    ("setup.step_of", "{current} / {total}"),
+    ("setup.back", "Back"),
+    ("setup.next", "Next"),
+    ("setup.skip", "Skip"),
+    ("setup.finish", "Get started"),
+    ("setup.appearance_title", "Appearance"),
+    (
+        "setup.appearance_desc",
+        "Choose a theme and the editor font size.",
+    ),
+    ("setup.theme_light", "Light"),
+    ("setup.theme_dark", "Dark"),
+    ("setup.font_preview", "The quick brown fox 0123"),
+    ("setup.editor_title", "Editor"),
+    (
+        "setup.editor_desc",
+        "Turn these on or off to your liking (you can change them later in Settings).",
+    ),
+    (
+        "setup.github_desc",
+        "Connecting enables your avatar, pull / push authentication, Gist sharing, and Issue / PR lists. Optional — feel free to skip.",
+    ),
+    (
+        "setup.file_assoc_note",
+        "Optional. Turning this on adds SagamiCode to the \"Open with\" choices for text files (your default app is not changed).",
+    ),
+    ("setup.done_title", "You're all set"),
+    (
+        "setup.done_desc",
+        "You can change these settings any time in Settings, where you can also run this setup again.",
+    ),
+    ("setup.reopen", "Run setup again"),
+    (
+        "setup.reopen_desc",
+        "Show the first-run setup (language, theme, GitHub, and more) again",
+    ),
+    ("setup.close_tip", "Close setup (treated as completed)"),
 ];
 
 const ZH_CN: Table = &[
@@ -2311,6 +2400,46 @@ const ZH_CN: Table = &[
     ("project.error_path_too_long", "项目名或目标路径过长"),
     ("msg.encoding_changed_dirty", "已更改编码（未保存）"),
     ("msg.session_write_failed", "无法保存会话：{error}"),
+    ("setup.title", "设置向导"),
+    ("setup.welcome_title", "欢迎使用 SagamiCode"),
+    (
+        "setup.welcome_desc",
+        "这是一款与 git 联动的记事本／轻量代码编辑器。首先请选择显示语言（之后可在设置中更改）。",
+    ),
+    ("setup.step_of", "{current} / {total}"),
+    ("setup.back", "上一步"),
+    ("setup.next", "下一步"),
+    ("setup.skip", "跳过"),
+    ("setup.finish", "开始使用"),
+    ("setup.appearance_title", "外观"),
+    ("setup.appearance_desc", "请选择主题和编辑器字体大小。"),
+    ("setup.theme_light", "浅色"),
+    ("setup.theme_dark", "深色"),
+    ("setup.font_preview", "中文预览 ABC abc 0123"),
+    ("setup.editor_title", "编辑器"),
+    (
+        "setup.editor_desc",
+        "按喜好开启或关闭（之后可在设置中更改）。",
+    ),
+    (
+        "setup.github_desc",
+        "连接后可使用头像显示、pull / push 认证、Gist 分享和 Issue / PR 列表。此项可选，可以跳过。",
+    ),
+    (
+        "setup.file_assoc_note",
+        "可选。开启后 SagamiCode 会出现在文本文件的“打开方式”候选中（不会更改默认应用）。",
+    ),
+    ("setup.done_title", "准备就绪"),
+    (
+        "setup.done_desc",
+        "这些设置随时可在设置中更改，也可以在那里重新运行本向导。",
+    ),
+    ("setup.reopen", "重新运行设置向导"),
+    (
+        "setup.reopen_desc",
+        "再次显示初次启动时的设置向导（语言、主题、GitHub 连接等）",
+    ),
+    ("setup.close_tip", "关闭向导（视为已完成）"),
 ];
 
 const KO: Table = &[
@@ -3114,6 +3243,49 @@ const KO: Table = &[
         "msg.session_write_failed",
         "세션을 저장할 수 없습니다: {error}",
     ),
+    ("setup.title", "설정"),
+    ("setup.welcome_title", "SagamiCode에 오신 것을 환영합니다"),
+    (
+        "setup.welcome_desc",
+        "git 연동 메모장／경량 코드 편집기입니다. 먼저 표시 언어를 선택하세요(나중에 설정에서 변경할 수 있습니다).",
+    ),
+    ("setup.step_of", "{current} / {total}"),
+    ("setup.back", "이전"),
+    ("setup.next", "다음"),
+    ("setup.skip", "건너뛰기"),
+    ("setup.finish", "시작하기"),
+    ("setup.appearance_title", "모양"),
+    (
+        "setup.appearance_desc",
+        "테마와 편집기 글꼴 크기를 선택하세요.",
+    ),
+    ("setup.theme_light", "라이트"),
+    ("setup.theme_dark", "다크"),
+    ("setup.font_preview", "가나다라마 ABC abc 0123"),
+    ("setup.editor_title", "편집기"),
+    (
+        "setup.editor_desc",
+        "취향에 맞게 켜거나 끄세요(나중에 설정에서 변경할 수 있습니다).",
+    ),
+    (
+        "setup.github_desc",
+        "연결하면 아바타 표시, pull / push 인증, Gist 공유, Issue / PR 목록을 사용할 수 있습니다. 선택 사항이니 건너뛰어도 됩니다.",
+    ),
+    (
+        "setup.file_assoc_note",
+        "선택 사항입니다. 켜면 텍스트 파일의 '연결 프로그램' 후보에 SagamiCode가 추가됩니다(기본 앱은 변경되지 않습니다).",
+    ),
+    ("setup.done_title", "준비가 완료되었습니다"),
+    (
+        "setup.done_desc",
+        "이 설정은 설정 화면에서 언제든 변경할 수 있으며, 거기서 이 설정을 다시 실행할 수도 있습니다.",
+    ),
+    ("setup.reopen", "설정 다시 실행"),
+    (
+        "setup.reopen_desc",
+        "첫 실행 설정(언어, 테마, GitHub 연동 등)을 다시 표시합니다",
+    ),
+    ("setup.close_tip", "설정 닫기(완료로 처리됩니다)"),
 ];
 
 /// 全言語のテーブル（言語, テーブル）。

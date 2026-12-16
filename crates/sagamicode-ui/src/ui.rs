@@ -1446,6 +1446,17 @@ pub fn render_settings(
                         cx,
                     ),
                 ],
+            ))
+            .child(chip_card(
+                t("setup.reopen"),
+                t("setup.reopen_desc"),
+                "tune",
+                vec![github_button(
+                    t("setup.reopen"),
+                    false,
+                    |this, _| this.open_setup(),
+                    cx,
+                )],
             )),
         1 => div()
             .flex()
@@ -3654,4 +3665,756 @@ pub fn render_branch_dialog(
     );
 
     dialog_overlay("branch-dialog", app.animations_enabled(), backdrop, card)
+}
+
+// ---------- 初回起動セットアップ（ウェルカムウィザード） ----------
+
+/// ステップ式セットアップダイアログ。見た目は設定画面（Fluent風カード）に
+/// 合わせ、ライト／ダーク両対応。閉じる操作はすべて完了扱い
+/// （setup_ui::NoteApp::close_setup）。
+pub fn render_setup(
+    app: &NoteApp,
+    palette: Palette,
+    light: bool,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    use crate::setup_ui::SetupStep;
+    let backdrop = overlay_backdrop(palette, cx, |this| this.close_setup());
+    let Some(state) = &app.setup else {
+        return dialog_overlay("setup", app.animations_enabled(), backdrop, div());
+    };
+    let step = state.current();
+    let step_index = state.step;
+    let total = state.total();
+
+    // 選択チップ（設定画面と同じ見た目。idは設定画面と重ならないよう分ける）
+    let chip = |id: &'static str,
+                label: &'static str,
+                selected: bool,
+                action: fn(&mut NoteApp),
+                cx: &mut Context<NoteApp>| {
+        div()
+            .id(id)
+            .tooltip(text_tooltip(
+                tf("settings.set_to", &[("label", label)]),
+                palette,
+            ))
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_sm()
+            .cursor_pointer()
+            .bg(app.hover_bg(
+                id,
+                Some(if selected {
+                    palette.accent
+                } else {
+                    palette.hover
+                }),
+                anim::blend_rgb(
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.hover
+                    },
+                    if selected { 0xffffff } else { palette.text },
+                    0.14,
+                ),
+            ))
+            .text_color(rgb(if selected { 0xffffff } else { palette.text }))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(id, *hovered);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    action(this);
+                    this.save_config();
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
+
+    // ON/OFFトグル行（設定画面と同じ見た目）
+    let toggle = |id: &'static str,
+                  label: &'static str,
+                  description: &'static str,
+                  icon_name: &'static str,
+                  value: bool,
+                  action: fn(&mut NoteApp),
+                  cx: &mut Context<NoteApp>| {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .child(icon(icon_name, light, 20.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(description),
+                    ),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .tooltip(text_tooltip(description, palette))
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(44.0))
+                    .h(px(24.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(rgb(anim::blend_rgb(
+                        palette.border,
+                        palette.accent,
+                        app.toggle_value(id, value),
+                    )))
+                    .active(|s| s.opacity(0.85))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.note_toggle_anim(id, value);
+                            action(this);
+                            this.save_config();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(anim::lerp(4.0, 24.0, app.toggle_value(id, value))))
+                            .top(px(4.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .bg(rgb(0xffffff))
+                            .shadow_sm(),
+                    ),
+            )
+    };
+
+    // チップ選択カード（2段構成。設定画面と同じ理由）
+    let chip_card = |title: &'static str,
+                     description: &'static str,
+                     icon_name: &'static str,
+                     chips: Vec<Stateful<Div>>| {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(icon_name, light, 20.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .text_color(rgb(palette.text))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(description),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .children(chips),
+            )
+    };
+
+    let heading = |title: &'static str, description: &'static str| {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(description),
+            )
+    };
+
+    // GitHubステップ用ボタン（設定画面のGitHubカードとidが重ならないよう分ける）
+    let github_button = |id: &'static str,
+                         label: &'static str,
+                         primary: bool,
+                         action: fn(&mut NoteApp, &mut Context<NoteApp>),
+                         cx: &mut Context<NoteApp>| {
+        div()
+            .id(id)
+            .tooltip(text_tooltip(label, palette))
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_sm()
+            .cursor_pointer()
+            .bg(app.hover_bg(
+                id,
+                Some(if primary {
+                    palette.accent
+                } else {
+                    palette.hover
+                }),
+                anim::blend_rgb(
+                    if primary {
+                        palette.accent
+                    } else {
+                        palette.hover
+                    },
+                    if primary { 0xffffff } else { palette.text },
+                    0.14,
+                ),
+            ))
+            .text_color(rgb(if primary { 0xffffff } else { palette.text }))
+            .active(|s| s.opacity(0.85))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hover(id, *hovered);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    action(this, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
+
+    let font_size = app.config.font_size;
+    let content = match step {
+        SetupStep::Welcome => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(t("setup.welcome_title"), t("setup.welcome_desc")))
+            .child(chip_card(
+                t("settings.language"),
+                t("settings.language_desc"),
+                "language",
+                vec![
+                    chip(
+                        "setup-lang-system",
+                        t("settings.language_system"),
+                        app.config.language == "system",
+                        |this| this.set_language("system"),
+                        cx,
+                    ),
+                    chip(
+                        "setup-lang-ja",
+                        "日本語",
+                        app.config.language == "ja",
+                        |this| this.set_language("ja"),
+                        cx,
+                    ),
+                    chip(
+                        "setup-lang-en",
+                        "English",
+                        app.config.language == "en",
+                        |this| this.set_language("en"),
+                        cx,
+                    ),
+                    chip(
+                        "setup-lang-zh",
+                        "简体中文",
+                        app.config.language == "zh-CN",
+                        |this| this.set_language("zh-CN"),
+                        cx,
+                    ),
+                    chip(
+                        "setup-lang-ko",
+                        "한국어",
+                        app.config.language == "ko",
+                        |this| this.set_language("ko"),
+                        cx,
+                    ),
+                ],
+            )),
+        SetupStep::Appearance => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(
+                t("setup.appearance_title"),
+                t("setup.appearance_desc"),
+            ))
+            .child(chip_card(
+                t("common.dark_theme"),
+                t("settings.dark_theme_desc"),
+                "dark_mode",
+                vec![
+                    chip(
+                        "setup-theme-light",
+                        t("setup.theme_light"),
+                        !app.config.dark,
+                        |this| this.config.dark = false,
+                        cx,
+                    ),
+                    chip(
+                        "setup-theme-dark",
+                        t("setup.theme_dark"),
+                        app.config.dark,
+                        |this| this.config.dark = true,
+                        cx,
+                    ),
+                ],
+            ))
+            .child(chip_card(
+                t("settings.font_size"),
+                t("settings.font_size_desc"),
+                "text_fields",
+                vec![
+                    chip(
+                        "setup-font-12",
+                        "12",
+                        font_size == 12.0,
+                        |this| this.config.font_size = 12.0,
+                        cx,
+                    ),
+                    chip(
+                        "setup-font-14",
+                        "14",
+                        font_size == 14.0,
+                        |this| this.config.font_size = 14.0,
+                        cx,
+                    ),
+                    chip(
+                        "setup-font-16",
+                        "16",
+                        font_size == 16.0,
+                        |this| this.config.font_size = 16.0,
+                        cx,
+                    ),
+                    chip(
+                        "setup-font-18",
+                        "18",
+                        font_size == 18.0,
+                        |this| this.config.font_size = 18.0,
+                        cx,
+                    ),
+                    chip(
+                        "setup-font-20",
+                        "20",
+                        font_size == 20.0,
+                        |this| this.config.font_size = 20.0,
+                        cx,
+                    ),
+                ],
+            ))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(palette.editor))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .text_size(px(font_size))
+                    .text_color(rgb(palette.text))
+                    .child(t("setup.font_preview")),
+            ),
+        SetupStep::Editor => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(t("setup.editor_title"), t("setup.editor_desc")))
+            .child(toggle(
+                "setup-toggle-wrap",
+                t("common.word_wrap"),
+                t("settings.word_wrap_desc"),
+                "wrap_text",
+                app.config.word_wrap,
+                |this| this.toggle_word_wrap(),
+                cx,
+            ))
+            .child(toggle(
+                "setup-toggle-minimap",
+                t("common.minimap"),
+                t("settings.minimap_desc"),
+                "split_screen",
+                app.config.show_minimap,
+                |this| this.config.show_minimap = !this.config.show_minimap,
+                cx,
+            ))
+            .child(toggle(
+                "setup-toggle-line-numbers",
+                t("common.line_numbers"),
+                t("settings.line_numbers_desc"),
+                "description",
+                app.config.show_line_numbers,
+                |this| this.config.show_line_numbers = !this.config.show_line_numbers,
+                cx,
+            )),
+        SetupStep::Github => {
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading(t("github.title"), t("setup.github_desc")));
+            body = match &app.github_state {
+                GithubState::LoggedOut => body.child(div().flex().flex_row().child(github_button(
+                    "setup-github-login",
+                    t("github.login"),
+                    true,
+                    |this, cx| this.github_login(cx),
+                    cx,
+                ))),
+                GithubState::Starting => body.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(t("common.loading")),
+                ),
+                GithubState::Waiting { user_code, .. } => body
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(tf("github.waiting", &[("code", user_code)])),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(github_button(
+                                "setup-github-open-browser",
+                                t("github.open_browser"),
+                                false,
+                                |this, cx| this.github_open_browser(cx),
+                                cx,
+                            ))
+                            .child(github_button(
+                                "setup-github-cancel",
+                                t("github.cancel"),
+                                false,
+                                |this, _| this.github_cancel(),
+                                cx,
+                            )),
+                    ),
+                GithubState::LoggedIn { user, avatar } => {
+                    let initial = user.login.chars().next().unwrap_or('?').to_string();
+                    let avatar_el = match avatar {
+                        Some(image) => div()
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(img(image.clone()).w(px(32.0)).h(px(32.0)).rounded_full()),
+                        None => div()
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(palette.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(0xffffff))
+                            .child(initial),
+                    };
+                    let display_name = user
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| user.login.clone());
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(palette.card))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .child(avatar_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(rgb(palette.text))
+                                            .child(display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(palette.muted))
+                                            .child(user.login.clone()),
+                                    ),
+                            )
+                            .child(icon("check_circle", light, 20.0)),
+                    )
+                }
+            };
+            body
+        }
+        #[cfg(windows)]
+        SetupStep::FileAssoc => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(
+                t("settings.file_assoc"),
+                t("setup.file_assoc_note"),
+            ))
+            .child(toggle(
+                "setup-toggle-file-assoc",
+                t("settings.file_assoc"),
+                t("settings.file_assoc_desc"),
+                "description",
+                app.config.file_associations,
+                |this| this.toggle_file_associations(),
+                cx,
+            )),
+        SetupStep::Done => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .pt_6()
+            .child(icon("check_circle", light, 48.0))
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_center()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child(t("setup.done_title")),
+            )
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_center()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(t("setup.done_desc")),
+            ),
+    };
+
+    // 進捗ドット
+    let dots = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children((0..total).map(|i| {
+            div()
+                .w(px(if i == step_index { 18.0 } else { 8.0 }))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(rgb(if i <= step_index {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+        }));
+
+    let mut footer = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2();
+    if !state.is_last() {
+        footer = footer.child(dialog_button(
+            app,
+            t("setup.skip"),
+            false,
+            palette,
+            |this, _, _| this.close_setup(),
+            cx,
+        ));
+    }
+    footer = footer
+        .child(div().flex_1())
+        .child(dots)
+        .child(div().flex_1());
+    if !state.is_first() {
+        footer = footer.child(dialog_button(
+            app,
+            t("setup.back"),
+            false,
+            palette,
+            |this, _, _| this.setup_back(),
+            cx,
+        ));
+    }
+    footer = footer.child(dialog_button(
+        app,
+        if state.is_last() {
+            t("setup.finish")
+        } else {
+            t("setup.next")
+        },
+        true,
+        palette,
+        |this, _, _| this.setup_next(),
+        cx,
+    ));
+
+    let card = div()
+        .w(px(640.0))
+        .max_w(relative(0.94))
+        .h(px(520.0))
+        .max_h(relative(0.92))
+        .rounded_lg()
+        .bg(rgb(palette.bg))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text))
+                        .child(t("setup.title")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(tf(
+                            "setup.step_of",
+                            &[
+                                ("current", &(step_index + 1).to_string()),
+                                ("total", &total.to_string()),
+                            ],
+                        )),
+                )
+                .child(
+                    div()
+                        .id("setup-close")
+                        .tooltip(text_tooltip(t("setup.close_tip"), palette))
+                        .p_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(app.hover_bg("setup-close", None, palette.hover))
+                        .active(|s| s.opacity(0.8))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_hover("setup-close", *hovered);
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_setup();
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon("close", light, 18.0)),
+                ),
+        )
+        .child(
+            // スクロール専用div > 内側flex列（小さいウィンドウでもはみ出さない）
+            div()
+                .id("setup-content")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(anim::fade_slide(
+                    content,
+                    gpui::SharedString::from(format!("setup-content-anim-{step_index}")),
+                    app.animations_enabled(),
+                    8.0,
+                    0.0,
+                )),
+        )
+        .child(footer);
+
+    dialog_overlay("setup", app.animations_enabled(), backdrop, card)
 }
