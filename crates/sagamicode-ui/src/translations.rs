@@ -163,6 +163,8 @@ const JA: Table = &[
     ("github.title", "GitHub"),
     ("github.desc", "GitHubアカウントと連携します"),
     ("github.login", "GitHubでログイン"),
+    ("github.waiting_short", "承認待ち…"),
+    ("github.account_tip", "GitHubアカウント: {login}"),
     ("github.logout", "ログアウト"),
     (
         "github.waiting",
@@ -1054,6 +1056,8 @@ const EN: Table = &[
     ("github.title", "GitHub"),
     ("github.desc", "Connect your GitHub account"),
     ("github.login", "Sign in with GitHub"),
+    ("github.waiting_short", "Waiting for approval…"),
+    ("github.account_tip", "GitHub account: {login}"),
     ("github.logout", "Sign out"),
     (
         "github.waiting",
@@ -1882,6 +1886,8 @@ const ZH_CN: Table = &[
     ("github.title", "GitHub"),
     ("github.desc", "连接你的 GitHub 账户"),
     ("github.login", "使用 GitHub 登录"),
+    ("github.waiting_short", "等待批准…"),
+    ("github.account_tip", "GitHub 账户：{login}"),
     ("github.logout", "退出登录"),
     ("github.waiting", "在浏览器中输入代码 {code} 以授权"),
     ("github.open_browser", "打开浏览器"),
@@ -2590,6 +2596,8 @@ const KO: Table = &[
     ("github.title", "GitHub"),
     ("github.desc", "GitHub 계정을 연결합니다"),
     ("github.login", "GitHub로 로그인"),
+    ("github.waiting_short", "승인 대기 중…"),
+    ("github.account_tip", "GitHub 계정: {login}"),
     ("github.logout", "로그아웃"),
     (
         "github.waiting",

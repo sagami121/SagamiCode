@@ -526,6 +526,8 @@ enum MenuKind {
     File,
     Edit,
     View,
+    /// 上部バーのGitHubアカウントボタンから開く小メニュー
+    Github,
 }
 
 /// メニュー項目の動作。
@@ -574,6 +576,10 @@ enum MenuAction {
     NewTerminal,
     CommandPalette,
     FilePalette,
+    GithubGist,
+    GithubIssues,
+    GithubSettings,
+    GithubLogout,
     /// 言語切替（設定値: "system" / "ja" / "en" / "zh-CN" / "ko"）
     SetLanguage(&'static str),
 }
@@ -5580,6 +5586,13 @@ impl NoteApp {
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
             MenuAction::SetLanguage(pref) => self.set_language(pref),
+            MenuAction::GithubGist => self.github_open_gist(),
+            MenuAction::GithubIssues => self.github_open_issues(cx),
+            MenuAction::GithubSettings => {
+                self.settings_tab = 0;
+                self.show_settings = true;
+            }
+            MenuAction::GithubLogout => self.github_logout(),
         }
         cx.notify();
     }
@@ -6724,6 +6737,136 @@ impl NoteApp {
     /// 上段：アプリマーク＋メニューバー＋タイトルバー一体。
     /// 空き領域ドラッグでウィンドウ移動、ダブルクリックで最大化。
     /// ドロップダウンは render_menu_overlay で最前面に描く。
+
+    /// 上部バーのGitHubアカウント表示（メニューとセグメントの間）。
+    /// ログイン中は丸アバター＋名前で小メニュー、未ログインはログインボタン。
+    /// ボタン以外の空き（flex_1）はウィンドウドロップ用のまま残す。
+    fn render_github_account(
+        &self,
+        palette: Palette,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // 狭いウィンドウでは名前を落としてアバター／短いラベルだけにする
+        let narrow = self.viewport_width < 900.0;
+        let base = div()
+            .id("github-account")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_full()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(palette.text))
+            .active(|style| style.opacity(0.85))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_hover("github-account", *hovered);
+                cx.notify();
+            }));
+        match &self.github_state {
+            github_ui::GithubState::LoggedIn { user, avatar } => {
+                let display_name = user
+                    .name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| user.login.clone());
+                let initial = user.login.chars().next().unwrap_or('?').to_string();
+                let avatar_el = match avatar {
+                    Some(image) => div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .child(
+                            gpui::img(image.clone())
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_full(),
+                        ),
+                    None => div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .child(initial),
+                };
+                let open = self.open_menu == Some(MenuKind::Github);
+                base.tooltip(tooltip::text_tooltip(
+                    tf("github.account_tip", &[("login", &user.login)]),
+                    palette,
+                ))
+                .bg(self.hover_bg(
+                    "github-account",
+                    if open { Some(palette.hover) } else { None },
+                    palette.hover,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_menu = if this.open_menu == Some(MenuKind::Github) {
+                            None
+                        } else {
+                            Some(MenuKind::Github)
+                        };
+                        this.show_recent = false;
+                        cx.notify();
+                    }),
+                )
+                .child(avatar_el)
+                .when(!narrow, |el| {
+                    el.child(div().max_w(px(140.0)).truncate().child(display_name))
+                })
+            }
+            github_ui::GithubState::Starting | github_ui::GithubState::Waiting { .. } => {
+                // 承認待ち中。クリックでコードが見える設定画面を開く
+                base.tooltip(tooltip::text_tooltip(t("github.waiting_short"), palette))
+                    .text_color(rgb(palette.muted))
+                    .bg(self.hover_bg("github-account", None, palette.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_menu = None;
+                            this.settings_tab = 0;
+                            this.show_settings = true;
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon("sync", light, 16.0))
+                    .when(!narrow, |el| el.child(t("github.waiting_short")))
+            }
+            github_ui::GithubState::LoggedOut => base
+                .tooltip(tooltip::text_tooltip(t("github.login"), palette))
+                .bg(self.hover_bg("github-account", None, palette.hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_menu = None;
+                        // 承認コードが見えるよう設定画面を開いてから開始する
+                        this.settings_tab = 0;
+                        this.show_settings = true;
+                        this.github_login(cx);
+                        cx.notify();
+                    }),
+                )
+                .child(icon("sync", light, 16.0))
+                .when(!narrow, |el| el.child(t("github.login"))),
+        }
+    }
+
     fn render_title_menu_bar(
         &self,
         window: &Window,
@@ -7044,6 +7187,7 @@ impl NoteApp {
                     )
                 })
         };
+        bar = bar.child(self.render_github_account(palette, light, cx));
         bar = bar
             .child(
                 div()
@@ -7683,6 +7827,13 @@ impl NoteApp {
                 None,
                 Some((t("common.settings"), "", false, MenuAction::Settings)),
             ],
+            MenuKind::Github => vec![
+                Some((t("cmd.github_gist"), "", false, MenuAction::GithubGist)),
+                Some((t("cmd.github_issues"), "", false, MenuAction::GithubIssues)),
+                None,
+                Some((t("common.settings"), "", false, MenuAction::GithubSettings)),
+                Some((t("github.logout"), "", false, MenuAction::GithubLogout)),
+            ],
         };
         // メニューバーは全幅なので、項目位置はラベル幅からの概算
         // （言語でラベル幅が変わるため、全角14px・半角7pxで見積もる）
@@ -7697,6 +7848,19 @@ impl NoteApp {
             MenuKind::File => 40.0,
             MenuKind::Edit => 40.0 + label_width(t("menu.file")),
             MenuKind::View => 40.0 + label_width(t("menu.file")) + label_width(t("menu.edit")),
+            MenuKind::Github => {
+                // アカウントボタンの右端にメニュー右端を合わせる概算。
+                // 右側は セグメント＋ターミナル＋設定＋ウィンドウボタン（＋Markdown切替）。
+                let seg_total: f32 = segment_widths(self.change_count()).iter().sum::<f32>() + 8.0;
+                let md_width = if self.tab().is_markdown() {
+                    3.0 * 26.0 + 3.0 * 4.0
+                } else {
+                    0.0
+                };
+                let right_fixed = seg_total + md_width + 24.0 + 24.0 + 138.0 + 5.0 * 4.0;
+                (self.viewport_width - right_fixed - 280.0)
+                    .clamp(8.0, (self.viewport_width - 288.0).max(8.0))
+            }
         };
         let mut menu = div()
             .absolute()
@@ -7789,6 +7953,7 @@ impl NoteApp {
                         MenuKind::File => "file",
                         MenuKind::Edit => "edit",
                         MenuKind::View => "view",
+                        MenuKind::Github => "github",
                     }
                 )),
                 self.animations_enabled(),
