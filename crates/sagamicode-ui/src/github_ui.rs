@@ -41,7 +41,11 @@ fn avatar_image(bytes: Vec<u8>) -> Option<Arc<Image>> {
 fn fetch_user_and_avatar(
     tokens: &github::Tokens,
 ) -> Result<(github::User, Option<Arc<Image>>), String> {
-    let user = github::fetch_user(&tokens.access_token)?;
+    let mut user = github::fetch_user(&tokens.access_token)?;
+    // 公開メール未設定でも自分のコミットと照合できるようプライマリメールで補う
+    if user.email.is_none() {
+        user.email = github::fetch_primary_email(&tokens.access_token);
+    }
     let avatar = github::download_avatar(&user.avatar_url)
         .ok()
         .and_then(avatar_image);
@@ -222,6 +226,81 @@ impl NoteApp {
         std::thread::spawn(|| {
             github::delete_tokens(&config::config_dir());
         });
+    }
+
+    /// 履歴グラフの作者アバターをバックグラウンドで先読みする。
+    /// noreplyメールからユーザー名が取れる作者だけ対象。取得中／失敗は
+    /// キャッシュに None を入れ、ホバーカードは頭文字丸のまま表示する。
+    pub fn github_prefetch_commit_avatars(&mut self, emails: Vec<String>, cx: &mut Context<Self>) {
+        // 無制限に溜めない（リポジトリを渡り歩いた場合の上限）
+        if self.github_avatar_cache.len() > 256 {
+            self.github_avatar_cache.clear();
+        }
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for email in emails {
+            let key = email.trim().to_ascii_lowercase();
+            if key.is_empty() || self.github_avatar_cache.contains_key(&key) {
+                continue;
+            }
+            let Some(username) = github::username_from_noreply_email(&email) else {
+                continue;
+            };
+            // ログイン中ユーザー自身は取得済みアバターを再利用する
+            if let GithubState::LoggedIn { user, .. } = &self.github_state
+                && user.login.eq_ignore_ascii_case(&username)
+            {
+                continue;
+            }
+            self.github_avatar_cache.insert(key.clone(), None);
+            targets.push((key, username));
+        }
+        for (key, username) in targets {
+            cx.spawn(async move |this, cx| {
+                let image = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let url = format!("https://github.com/{username}.png?size=64");
+                        github::download_avatar(&url).ok().and_then(avatar_image)
+                    })
+                    .await;
+                if image.is_some() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.github_avatar_cache.insert(key, image);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// コミット作者のアバター画像（取得済みの場合のみ）。
+    /// ログイン中ユーザーとメール／ユーザー名が一致すれば取得済み画像を再利用。
+    pub fn commit_avatar_image(&self, email: &str, author: &str) -> Option<Arc<Image>> {
+        if let GithubState::LoggedIn { user, avatar } = &self.github_state
+            && let Some(image) = avatar
+        {
+            let email_matches = user
+                .email
+                .as_deref()
+                .is_some_and(|own| own.trim().eq_ignore_ascii_case(email.trim()));
+            let username_matches = github::username_from_noreply_email(email)
+                .is_some_and(|username| username.eq_ignore_ascii_case(&user.login));
+            // 作者名がログイン名／表示名と一致する場合も自分のコミットとみなす
+            let author_matches = !author.trim().is_empty()
+                && (author.trim().eq_ignore_ascii_case(&user.login)
+                    || user
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| author.trim().eq_ignore_ascii_case(name.trim())));
+            if email_matches || username_matches || author_matches {
+                return Some(image.clone());
+            }
+        }
+        self.github_avatar_cache
+            .get(&email.trim().to_ascii_lowercase())
+            .cloned()
+            .flatten()
     }
 
     /// 承認ページをもう一度ブラウザで開く。

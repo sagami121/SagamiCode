@@ -5,9 +5,10 @@
 
 use crate::Palette;
 use gpui::{
-    AnyView, App, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
-    prelude::*, px, rgb,
+    AnyView, App, Context, Image, IntoElement, ParentElement, Render, SharedString, Styled, Window,
+    div, img, prelude::*, px, rgb,
 };
+use std::sync::Arc;
 
 struct TextTooltip {
     text: SharedString,
@@ -55,6 +56,8 @@ pub struct CommitCard {
     pub body: String,
     pub date: String,
     pub short_hash: String,
+    /// GitHubアバター（取得済みの場合のみ。無ければ頭文字丸）
+    pub avatar: Option<Arc<Image>>,
 }
 
 struct CommitTooltip {
@@ -100,8 +103,15 @@ impl Render for CommitTooltip {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
+                    .child(match &self.card.avatar {
+                        Some(image) => div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(img(image.clone()).w(px(20.0)).h(px(20.0)).rounded_full()),
+                        None => div()
                             .w(px(20.0))
                             .h(px(20.0))
                             .flex_shrink_0()
@@ -113,7 +123,7 @@ impl Render for CommitTooltip {
                             .text_xs()
                             .text_color(rgb(0xffffff))
                             .child(initial),
-                    )
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -170,6 +180,7 @@ pub fn commit_tooltip(
                 body: card.body.clone(),
                 date: card.date.clone(),
                 short_hash: card.short_hash.clone(),
+                avatar: card.avatar.clone(),
             },
             palette,
         })

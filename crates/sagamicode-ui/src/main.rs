@@ -1083,6 +1083,9 @@ struct NoteApp {
     github_generation: u64,
     /// GitHubダイアログ（Gist選択／Issue・PR一覧）
     github_dialog: Option<github_ui::GithubDialog>,
+    /// コミット作者アバターのキャッシュ（メール小文字→画像。
+    /// Noneは取得中／失敗で頭文字丸表示）
+    github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
 }
 
 impl NoteApp {
@@ -1210,6 +1213,7 @@ impl NoteApp {
             github_state: github_ui::GithubState::LoggedOut,
             github_generation: 0,
             github_dialog: None,
+            github_avatar_cache: std::collections::HashMap::new(),
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
@@ -3899,6 +3903,13 @@ impl NoteApp {
                     // スタンプを把握済みにする
                     if let Some(state) = &result {
                         this.scm_stamp = Some(state.status.stamp);
+                    }
+                    // 履歴グラフのホバーカード用に作者アバターを先読み
+                    // （表示をブロックしない。取得できたら再描画で反映）
+                    if let Some(state) = &result {
+                        let emails: Vec<String> =
+                            state.log.iter().map(|entry| entry.email.clone()).collect();
+                        this.github_prefetch_commit_avatars(emails, cx);
                     }
                     this.scm = result;
                     this.scm_loading = false;

@@ -2534,6 +2534,7 @@ pub fn render_scm_panel(
                         body: entry.body.clone(),
                         date: format_commit_date(&entry.date),
                         short_hash: entry.hash[..entry.hash.len().min(7)].to_string(),
+                        avatar: app.commit_avatar_image(&entry.email, &entry.author),
                     },
                     palette,
                 ))

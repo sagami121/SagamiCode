@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// OAuth App の Client ID（公開情報）。
 pub const CLIENT_ID: &str = "Ov23liymG7NSmh7Ctdag";
 /// 要求するスコープ（リポジトリ・Gist・ユーザー情報）。
-pub const SCOPES: &str = "repo gist read:user";
+pub const SCOPES: &str = "repo gist read:user user:email";
 const USER_AGENT: &str = "SagamiCode";
 /// Windows 資格情報マネージャーのターゲット名。
 #[cfg(windows)]
@@ -205,6 +205,54 @@ pub fn fetch_user(access_token: &str) -> Result<User, String> {
         .read_to_string()
         .map_err(|e| e.to_string())?;
     serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// コミット作者メールが GitHub の noreply 形式ならユーザー名を取り出す。
+/// `123456+username@users.noreply.github.com` /
+/// `username@users.noreply.github.com` に対応。それ以外は None。
+pub fn username_from_noreply_email(email: &str) -> Option<String> {
+    let local = email.trim().strip_suffix("@users.noreply.github.com")?;
+    let username = match local.split_once('+') {
+        Some((id, username)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+            username
+        }
+        Some(_) => return None,
+        None => local,
+    };
+    // URLにそのまま入れるため、GitHubユーザー名として妥当な文字だけ許可
+    let valid = !username.is_empty()
+        && username.len() <= 39
+        && !username.starts_with('-')
+        && !username.ends_with('-')
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    valid.then(|| username.to_string())
+}
+
+/// ログイン中ユーザーのプライマリメールを取得する。
+/// `user:email` スコープが無い古いトークンでは失敗し None を返す。
+pub fn fetch_primary_email(access_token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        email: String,
+        primary: bool,
+        verified: bool,
+    }
+    let mut response = agent()
+        .get("https://api.github.com/user/emails")
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .ok()?;
+    let body = response.body_mut().read_to_string().ok()?;
+    let entries: Vec<Entry> = serde_json::from_str(&body).ok()?;
+    entries
+        .iter()
+        .find(|entry| entry.primary && entry.verified)
+        .or_else(|| entries.iter().find(|entry| entry.verified))
+        .map(|entry| entry.email.clone())
 }
 
 /// アバター画像をダウンロードする（最大1MB）。
@@ -498,6 +546,27 @@ mod tests {
         }
         assert_eq!(parse_github_remote("https://example.com/a/b.git"), None);
         assert_eq!(parse_github_remote("https://github.com/onlyowner"), None);
+    }
+
+    #[test]
+    fn username_from_noreply() {
+        assert_eq!(
+            username_from_noreply_email("123456+sagami121@users.noreply.github.com"),
+            Some("sagami121".to_string())
+        );
+        assert_eq!(
+            username_from_noreply_email("sagami121@users.noreply.github.com"),
+            Some("sagami121".to_string())
+        );
+        assert_eq!(username_from_noreply_email("someone@example.com"), None);
+        assert_eq!(
+            username_from_noreply_email("abc+user@users.noreply.github.com"),
+            None
+        );
+        assert_eq!(
+            username_from_noreply_email("bad/name@users.noreply.github.com"),
+            None
+        );
     }
 
     #[cfg(not(windows))]
