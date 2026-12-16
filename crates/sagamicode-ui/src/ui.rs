@@ -1118,6 +1118,15 @@ pub fn render_settings(
                     cx,
                 )))
             }
+            // 復元確認中はログインボタンを出さない（押すと復元が破棄されるため）
+            GithubState::Restoring => card.child(
+                div().flex().flex_row().justify_end().child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(t("github.checking")),
+                ),
+            ),
             // 認証コードは専用ダイアログに表示する。カードは状態と再表示だけ
             GithubState::Starting | GithubState::Waiting { .. } => card.child(
                 div()
@@ -3416,6 +3425,24 @@ pub fn render_github_login_dialog(
                         cx,
                     )));
             }
+            // 復元確認中は通常ダイアログを開かないが、開いていたら確認中と出す
+            GithubState::Restoring => {
+                card = card
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(t("github.checking")),
+                    )
+                    .child(div().flex().flex_row().justify_end().child(dialog_button(
+                        app,
+                        t("github.close"),
+                        false,
+                        palette,
+                        |this, _, _| this.close_github_login_dialog(),
+                        cx,
+                    )));
+            }
             GithubState::LoggedOut => {
                 card = card.child(div().flex().flex_row().justify_end().child(dialog_button(
                     app,
@@ -4346,6 +4373,13 @@ pub fn render_setup(
                     |this, cx| this.github_login(cx),
                     cx,
                 ))),
+                // 復元確認中はログインボタンを出さない
+                GithubState::Restoring => body.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(t("github.checking")),
+                ),
                 // 認証コードは専用ダイアログ（ウィザードの前面）に表示する
                 GithubState::Starting | GithubState::Waiting { .. } => body.child(
                     div()

@@ -166,6 +166,7 @@ const JA: Table = &[
     ("github.desc", "GitHubアカウントと連携します"),
     ("github.login", "GitHubでログイン"),
     ("github.waiting_short", "承認待ち…"),
+    ("github.checking", "確認中…"),
     ("github.account_tip", "GitHubアカウント: {login}"),
     ("github.logout", "ログアウト"),
     (
@@ -471,7 +472,7 @@ const JA: Table = &[
     ("settings.language_system", "システムに従う"),
     (
         "settings.dark_theme_desc",
-        "オフでライトテーマ",
+        "オフでライトテーマ（Windows 11 Fluent風）",
     ),
     ("settings.font_size", "フォントサイズ"),
     ("settings.font_size_desc", "エディタの文字サイズ"),
@@ -1071,6 +1072,7 @@ const EN: Table = &[
     ("github.desc", "Connect your GitHub account"),
     ("github.login", "Sign in with GitHub"),
     ("github.waiting_short", "Waiting for approval…"),
+    ("github.checking", "Checking…"),
     ("github.account_tip", "GitHub account: {login}"),
     ("github.logout", "Sign out"),
     (
@@ -1349,7 +1351,7 @@ const EN: Table = &[
     ("settings.language_system", "Follow System"),
     (
         "settings.dark_theme_desc",
-        "Off for light theme",
+        "Off for light theme (Windows 11 Fluent style)",
     ),
     ("settings.font_size", "Font Size"),
     ("settings.font_size_desc", "Editor text size"),
@@ -1916,6 +1918,7 @@ const ZH_CN: Table = &[
     ("github.desc", "连接你的 GitHub 账户"),
     ("github.login", "使用 GitHub 登录"),
     ("github.waiting_short", "等待批准…"),
+    ("github.checking", "正在检查…"),
     ("github.account_tip", "GitHub 账户：{login}"),
     ("github.logout", "退出登录"),
     ("github.waiting", "在浏览器中输入代码 {code} 以授权"),
@@ -2131,7 +2134,7 @@ const ZH_CN: Table = &[
     ("settings.language_system", "跟随系统"),
     (
         "settings.dark_theme_desc",
-        "关闭则为浅色主题",
+        "关闭则为浅色主题（Windows 11 Fluent 风格）",
     ),
     ("settings.font_size", "字体大小"),
     ("settings.font_size_desc", "编辑器文字大小"),
@@ -2638,6 +2641,7 @@ const KO: Table = &[
     ("github.desc", "GitHub 계정을 연결합니다"),
     ("github.login", "GitHub로 로그인"),
     ("github.waiting_short", "승인 대기 중…"),
+    ("github.checking", "확인 중…"),
     ("github.account_tip", "GitHub 계정: {login}"),
     ("github.logout", "로그아웃"),
     (
@@ -2922,7 +2926,7 @@ const KO: Table = &[
     ("settings.language_system", "시스템 따르기"),
     (
         "settings.dark_theme_desc",
-        "끄면 라이트 테마",
+        "끄면 라이트 테마(Windows 11 Fluent 스타일)",
     ),
     ("settings.font_size", "글꼴 크기"),
     ("settings.font_size_desc", "편집기 글자 크기"),

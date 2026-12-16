@@ -827,9 +827,17 @@ pub fn render_panel(
                         .rounded_md()
                         .text_sm()
                         .text_color(rgb(0xffffff))
-                        .bg(rgb(palette.button))
+                        .bg(app.hover_bg(
+                            "explorer-pick-root",
+                            Some(palette.button),
+                            palette.button_hover,
+                        ))
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
+                        .active(|s| s.opacity(0.85))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_hover("explorer-pick-root", *hovered);
+                            cx.notify();
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {

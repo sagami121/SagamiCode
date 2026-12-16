@@ -6883,6 +6883,21 @@ impl NoteApp {
                     el.child(div().max_w(px(140.0)).truncate().child(display_name))
                 })
             }
+            github_ui::GithubState::Restoring => {
+                // 保存済みトークンの確認中。押してもログインは始まらず、
+                // 復元結果も破棄されない無効表示にする
+                base.tooltip(tooltip::text_tooltip(t("github.checking"), palette))
+                    .text_color(rgb(palette.muted))
+                    .cursor_default()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon("sync", light, 16.0))
+                    .when(!narrow, |el| el.child(t("github.checking")))
+            }
             github_ui::GithubState::Starting | github_ui::GithubState::Waiting { .. } => {
                 // 承認待ち中。クリックで認証コードダイアログを再表示する
                 base.tooltip(tooltip::text_tooltip(t("github.waiting_short"), palette))
@@ -7906,15 +7921,15 @@ impl NoteApp {
             MenuKind::Edit => 40.0 + label_width(t("menu.file")),
             MenuKind::View => 40.0 + label_width(t("menu.file")) + label_width(t("menu.edit")),
             MenuKind::Github => {
-                // アカウントボタンの右端にメニュー右端を合わせる概算。
-                // 右側は セグメント＋ターミナル＋設定＋ウィンドウボタン（＋Markdown切替）。
+                // アカウントボタンの右端にメニュー右端を合わせる。
+                // ボタンより右にあるのは セグメント＋ターミナル＋設定＋
+                // ウィンドウボタンだけで、Markdown切替はボタンの左側なので
+                // 数えない。バーの gap_1（4px）は右側の要素間で4つ。
+                // セグメントは左右パディング2px＋要素間gap2px×2で +8、
+                // ターミナル／設定は p_1＋アイコン16px で各24px、
+                // ウィンドウボタンは 46px×3=138px（右パディングなし）。
                 let seg_total: f32 = segment_widths(self.change_count()).iter().sum::<f32>() + 8.0;
-                let md_width = if self.tab().is_markdown() {
-                    3.0 * 26.0 + 3.0 * 4.0
-                } else {
-                    0.0
-                };
-                let right_fixed = seg_total + md_width + 24.0 + 24.0 + 138.0 + 5.0 * 4.0;
+                let right_fixed = seg_total + 24.0 + 24.0 + 138.0 + 4.0 * 4.0;
                 (self.viewport_width - right_fixed - 280.0)
                     .clamp(8.0, (self.viewport_width - 288.0).max(8.0))
             }
@@ -8197,7 +8212,7 @@ impl NoteApp {
                                 .text_sm()
                                 .cursor_pointer()
                                 .bg(rgb(if self.case_sensitive {
-                                    palette.accent
+                                    palette.button
                                 } else {
                                     palette.hover
                                 }))
@@ -8558,19 +8573,21 @@ impl NoteApp {
                 effective_of(cursor.line, &around, start)
             };
             let cursor_raw = leading_indent_units(tab.buffer.line(cursor.line));
-            // 閉じ括弧だけの行（インデント0）では、そのブロックの
-            // ガイド（x=0）をアクティブにする
-            let closing_line = cursor_raw == Some(0.0)
-                && tab
-                    .buffer
+            // 閉じ括弧で始まる行では、インデントの深さによらず
+            // その行のインデント位置のガイド（閉じるブロックのガイド）を
+            // アクティブにする。インデント0なら x=0、 `    }` なら x=4。
+            // 通常行の判定（最も内側のガイド）だと `    }` では x=0 になり、
+            // ブロックの下まで濃いガイドが伸びてしまう。
+            let closing_indent = cursor_raw.filter(|_| {
+                tab.buffer
                     .line(cursor.line)
                     .trim_start()
-                    .starts_with(['}', ']', ')']);
-            let active_x = active_indent_guide(cursor_indent, unit).or(if closing_line {
-                Some(0.0)
-            } else {
-                None
+                    .starts_with(['}', ']', ')'])
             });
+            let active_x = match closing_indent {
+                Some(indent) => Some(indent),
+                None => active_indent_guide(cursor_indent, unit),
+            };
             let active = active_x.map(|x| {
                 // ブロック範囲: 空行か、インデントがガイドより深い行が
                 // 続く範囲（走査は前後2000行まで）
@@ -8585,7 +8602,8 @@ impl NoteApp {
                     start -= 1;
                 }
                 let mut end = cursor.line;
-                if !closing_line {
+                // 閉じ括弧行がブロックの終端なので、下へは伸ばさない
+                if closing_indent.is_none() {
                     while end + 1 < line_count && end - cursor.line < 2000 && continues(end + 1) {
                         end += 1;
                     }
@@ -8694,17 +8712,23 @@ impl NoteApp {
                 .line_height(px(line_height))
                 .text_color(rgb(palette.text));
             // インデントガイドをテキストの下に絶対配置で描く。
-            // text_row の ml（横スクロール補正）がそのまま効くので、
-            // 横スクロール時も文字と一緒に動き、クリップもされる。
+            // 窓テキストは行頭から skipped_width 単位の位置から始まるので、
+            // ガイドの text_row 内 x は (x_units - skipped_width) 基準にする。
+            // これに ml（shift_px）を足すと画面上は
+            // (x_units - scroll_col) 単位の位置になり、文字と一緒に動く。
+            // skipped_width を引かないと横スクロール時に左端へ残ってしまう。
+            // 折り返し時は skipped_width=0・shift_px=0 で従来どおり。
             // 折り返しの2行目以降も同じ位置に描いて縦線を継続させる。
             if let Some(guides) = &guides {
                 let indent = guides.effective.get(&line_index).copied().unwrap_or(0.0);
                 for x_units in indent_guide_positions(indent, guides.unit) {
-                    let x_px = x_units * half_px;
-                    if x_px + shift_px < -1.0 {
+                    let x_px = (x_units - skipped_width) * half_px;
+                    // クリップ領域内での画面上の x でカリングする
+                    let screen_x_px = x_px + shift_px;
+                    if screen_x_px < -1.0 {
                         continue;
                     }
-                    if bounds_width > 0.0 && x_px + shift_px > bounds_width {
+                    if bounds_width > 0.0 && screen_x_px > bounds_width {
                         continue;
                     }
                     let is_active = guides.active.is_some_and(|(active_x, start, end)| {

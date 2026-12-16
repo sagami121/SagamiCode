@@ -13,6 +13,9 @@ use std::time::Duration;
 
 pub enum GithubState {
     LoggedOut,
+    /// 起動時: 保存済みトークンの確認中。この間ログイン操作は受け付けない
+    /// （先にログインを始めると世代が進み、復元結果が破棄されてしまうため）。
+    Restoring,
     /// デバイスコード取得中。
     Starting,
     /// ブラウザでの承認待ち。
@@ -54,7 +57,9 @@ fn fetch_user_and_avatar(
 
 impl NoteApp {
     /// 起動時: 保存済みトークンがあればログイン状態を復元する。
+    /// 完了までは Restoring にして、ログインボタンを無効表示にする。
     pub fn github_restore(&mut self, cx: &mut Context<Self>) {
+        self.github_state = GithubState::Restoring;
         let generation = self.github_generation;
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -74,16 +79,19 @@ impl NoteApp {
                     fetch_user_and_avatar(&tokens).ok()
                 })
                 .await;
-            if let Some((user, avatar)) = result {
-                let _ = this.update(cx, |this, cx| {
-                    if this.github_generation == generation
-                        && matches!(this.github_state, GithubState::LoggedOut)
-                    {
-                        this.github_state = GithubState::LoggedIn { user, avatar };
-                        cx.notify();
-                    }
-                });
-            }
+            // トークンがない／取得に失敗した場合も Restoring のままにせず、
+            // 必ず LoggedOut へ戻してログインボタンを有効化する
+            let _ = this.update(cx, |this, cx| {
+                if this.github_generation == generation
+                    && matches!(this.github_state, GithubState::Restoring)
+                {
+                    this.github_state = match result {
+                        Some((user, avatar)) => GithubState::LoggedIn { user, avatar },
+                        None => GithubState::LoggedOut,
+                    };
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -119,7 +127,12 @@ impl NoteApp {
     /// ブラウザ→承認ポーリング。どの入口（設定／上部バー／セットアップ）
     /// からでもコードはダイアログに表示する。
     pub fn github_login(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.github_state, GithubState::LoggedIn { .. }) {
+        // 復元確認中は始めない（世代を進めると復元結果が破棄される）。
+        // どの入口から押されても同じで、表示側も「確認中…」の無効表示にする
+        if matches!(
+            self.github_state,
+            GithubState::LoggedIn { .. } | GithubState::Restoring
+        ) {
             return;
         }
         if matches!(
@@ -203,19 +216,27 @@ impl NoteApp {
                     Ok(github::PollOutcome::Pending) => {}
                     Ok(github::PollOutcome::SlowDown) => interval += 5,
                     Ok(github::PollOutcome::Tokens(tokens)) => {
-                        let result = cx
+                        // ここではまだ保存しない。ユーザー情報の取得中に
+                        // キャンセル／再ログインされても、保存済みトークンや
+                        // git用トークンが残ったり古いアカウントで上書き
+                        // したりしないよう、保存は世代チェック後まで遅らせる
+                        let (tokens, result) = cx
                             .background_executor()
                             .spawn(async move {
-                                let dir = config::config_dir();
-                                let _ = github::save_tokens(&dir, &tokens);
-                                crate::git::set_github_token(Some(tokens.access_token.clone()));
-                                fetch_user_and_avatar(&tokens)
+                                let result = fetch_user_and_avatar(&tokens);
+                                (tokens, result)
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
                             if this.github_generation != generation {
                                 return;
                             }
+                            // キャンセル／ログアウト／再ログインも同じ
+                            // UIスレッドで処理されるため、この世代チェックと
+                            // 保存の間に割り込まれることはない。保存自体は
+                            // 資格情報マネージャー／小さなファイルへの書き込みで軽い
+                            let _ = github::save_tokens(&config::config_dir(), &tokens);
+                            crate::git::set_github_token(Some(tokens.access_token.clone()));
                             match result {
                                 Ok((user, avatar)) => {
                                     this.status = tf("github.logged_in", &[("login", &user.login)]);
@@ -269,9 +290,10 @@ impl NoteApp {
         self.github_generation += 1;
         crate::git::set_github_token(None);
         self.github_state = GithubState::LoggedOut;
-        std::thread::spawn(|| {
-            github::delete_tokens(&config::config_dir());
-        });
+        // 別アカウントで再ログインした際の保存と競合しないよう同期削除する
+        // （資格情報マネージャー／ファイル削除で軽い。遅れた削除が
+        // 新しいアカウントの保存を消す経路を塞ぐ）
+        github::delete_tokens(&config::config_dir());
     }
 
     /// 履歴グラフの作者アバターをバックグラウンドで先読みする。
