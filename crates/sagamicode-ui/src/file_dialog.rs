@@ -121,8 +121,16 @@ mod windows_impl {
 
         let (_strings, filters) = make_filters(&[
             (
+                t("dialog_filter.text_and_image_files"),
+                "*.txt;*.md;*.log;*.csv;*.json;*.toml;*.rs;*.py;*.ini;*.xml;*.html;*.css;*.js;*.ts;*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.ico",
+            ),
+            (
                 t("dialog_filter.text_files"),
                 "*.txt;*.md;*.log;*.csv;*.json;*.toml;*.rs;*.py;*.ini;*.xml;*.html;*.css;*.js;*.ts",
+            ),
+            (
+                t("dialog_filter.image_files"),
+                "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.ico",
             ),
             (t("dialog_filter.all_files"), "*.*"),
         ]);
@@ -130,7 +138,7 @@ mod windows_impl {
         unsafe { dialog.SetFileTypes(&filters) }.map_err(dialog_error)?;
         // SAFETY: dialog は有効な IFileOpenDialog。
         let _ = unsafe { dialog.SetFileTypeIndex(1) };
-        let title = wide(t("dialog_filter.open_text"));
+        let title = wide(t("common.open_file"));
         // SAFETY: title は呼び出し中生存するヌル終端文字列。
         let _ = unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) };
 

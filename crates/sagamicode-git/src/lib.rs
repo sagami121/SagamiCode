@@ -15,6 +15,9 @@
 //! - detached HEAD・マージ等の操作中は、孤児コミットや部分コミットを
 //!   作らないようコミット系を拒否する（マージ完了のためのステージ済み
 //!   コミットだけは許可する）。
+//! - スタッシュ適用（[`apply_stash`]）が競合してもスタッシュは
+//!   削除されずに残る。参照は `stash@{N}` の正規形だけを受け付け、
+//!   一覧取得時のハッシュ照合で index のずれによる取り違えを防ぐ。
 //! - [`discard_file`] はステージ済み・未ステージ両方を破棄する破壊的操作。
 //!   範囲を限定したい場合は [`discard_file_scoped`] を使う。
 //! - すべての git 実行にタイムアウトと出力上限があり、親プロセスの
@@ -1249,6 +1252,9 @@ fn stamp_for_root(root: &Path) -> u64 {
     }
     // packed-refs（fetch・gc等）。巨大になり得るのでメタデータだけ見る。
     hash_file_meta(&common.join("packed-refs"), &mut hasher);
+    // スタッシュの reflog（最新以外を削除しても refs/stash 自体は
+    // 変わらないため、外部でのスタッシュ操作を検知できるよう見る）。
+    hash_file_meta(&common.join("logs/refs/stash"), &mut hasher);
     // config（上流ブランチ変更等でahead/behindが変わる）。
     hash_file_meta(&common.join("config"), &mut hasher);
     // loose refs（ブランチ・タグ・リモート追跡ブランチの移動）。
@@ -1709,6 +1715,349 @@ pub fn create_branch(path: &Path, name: &str) -> Result<String, String> {
         } else {
             Err(checkout_error(&output))
         }
+    }
+}
+
+/// スタッシュ一覧の1件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    /// `stash@{index}` の index（0が最新）。
+    pub index: usize,
+    /// `stash@{0}` 形式の参照（[`apply_stash`] 等にそのまま渡せる）。
+    pub reference: String,
+    /// スタッシュコミットのフルハッシュ。一覧取得後に別のスタッシュが
+    /// 追加／削除されると index がずれるため、操作時は
+    /// [`apply_stash`] の `expected_hash` にこれを渡して取り違えを防ぐ。
+    pub hash: String,
+    /// 作成日時（ローカル時刻、`YYYY-MM-DD HH:MM` 形式）。
+    pub date: String,
+    /// メッセージ（`On main: …` の接頭辞を除いた部分）。
+    /// メッセージなしで作成した場合は元のコミット件名を含む。
+    pub message: String,
+    /// 作成時のブランチ名。判定できない場合は `None`。
+    pub branch: Option<String>,
+}
+
+/// スタッシュ一覧の取得上限（巨大な reflog でも固まらないよう打ち切る）。
+pub const MAX_STASH_ENTRIES: usize = 500;
+
+/// スタッシュ参照が `stash@{N}` の正規形か検証し、index を返す。
+/// オプション誤認（`--index` 等）や reflog の別形式（`stash@{-1}` 等）を
+/// argv に渡さないため、数字だけの正規形以外はすべて弾く。
+fn validate_stash_reference(reference: &str) -> Result<usize, String> {
+    let invalid = || format!("不正なスタッシュ参照です: {reference}");
+    let digits = reference
+        .strip_prefix("stash@{")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or_else(invalid)?;
+    // 先行ゼロ（stash@{01}）は git が別解釈し得るので正規形だけ許可する
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Err(invalid());
+    }
+    let index: usize = digits.parse().map_err(|_| invalid())?;
+    if index > 100_000 {
+        return Err(invalid());
+    }
+    Ok(index)
+}
+
+/// スタッシュの reflog 件名（`On main: msg` / `WIP on main: abc 件名`）を
+/// ブランチ名とメッセージに分ける。ブランチ名に `:` は使えないので
+/// 最初の `: ` で分けてよい。形式が違えば全体をメッセージにする。
+fn parse_stash_subject(subject: &str) -> (Option<String>, String) {
+    for prefix in ["On ", "WIP on "] {
+        if let Some(rest) = subject.strip_prefix(prefix)
+            && let Some((branch, message)) = rest.split_once(": ")
+            && !branch.is_empty()
+        {
+            return (Some(branch.to_string()), message.to_string());
+        }
+    }
+    (None, subject.to_string())
+}
+
+/// スタッシュ一覧を新しい順に返す（最大 [`MAX_STASH_ENTRIES`] 件）。
+/// リポジトリ外・git 未導入は `Err`。スタッシュがなければ空の `Vec`。
+pub fn list_stashes(path: &Path) -> Result<Vec<StashEntry>, String> {
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    let output = run_git_query(
+        &repo.root,
+        &["stash", "list", "--format=%gd%x09%H%x09%ci%x09%gs"],
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "スタッシュ一覧を取得できませんでした: {}",
+            summarize_output(&output)
+        ));
+    }
+    let text = decode_text_bytes(&output.stdout);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if entries.len() >= MAX_STASH_ENTRIES {
+            break;
+        }
+        // メッセージにタブが含まれても壊れないよう4分割で止める
+        let mut fields = line.splitn(4, '\t');
+        let (Some(reference), Some(hash), Some(date), Some(subject)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(index) = validate_stash_reference(reference) else {
+            continue;
+        };
+        let (branch, message) = parse_stash_subject(subject);
+        entries.push(StashEntry {
+            index,
+            reference: reference.to_string(),
+            hash: hash.trim().to_string(),
+            // "2026-12-16 14:50:26 +0900" → "2026-12-16 14:50"
+            date: date.chars().take(16).collect(),
+            message,
+            branch,
+        });
+    }
+    Ok(entries)
+}
+
+/// スタッシュを作成・適用してよい状態か確認する。
+/// マージ等の操作中・未解決の競合がある間は、競合状態をさらに
+/// 壊さないよう拒否する（削除だけは [`drop_stash`] で許可する）。
+fn ensure_stash_operable(root: &Path) -> Result<(), String> {
+    if let Some(op) = operation_in_progress(root) {
+        return Err(format!(
+            "{op}の最中のためスタッシュを操作できません（操作を完了／中止してからにしてください）"
+        ));
+    }
+    if has_unmerged(root, None)? {
+        return Err(
+            "未解決の競合があるためスタッシュを操作できません（競合を解決してからにしてください）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 対象スタッシュが存在し、`expected_hash` があれば内容が
+/// 一覧取得時と同じか確認する。index のずれによる取り違え防止。
+fn verify_stash_target(
+    root: &Path,
+    reference: &str,
+    expected_hash: Option<&str>,
+) -> Result<(), String> {
+    if let Some(hash) = expected_hash
+        && !((hash.len() == 40 || hash.len() == 64) && hash.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(format!("不正なスタッシュ参照です: {reference}"));
+    }
+    let output = run_git_query(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{reference}^{{commit}}"),
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "スタッシュが見つかりません（既に削除／適用済みの可能性があります）: {reference}"
+        ));
+    }
+    if let Some(expected) = expected_hash {
+        let actual = decode_text_bytes(&output.stdout).trim().to_string();
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "スタッシュ一覧が古くなっています（{reference} の内容が変わりました）。一覧を更新してから再試行してください"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 失敗出力から要点行（競合ファイル・error行）だけを抜き出す。
+/// 全文は長く、要約の末尾切り捨てでは競合行が落ちるため。
+fn stash_error_detail(output: &Output) -> String {
+    let combined = format!(
+        "{}\n{}",
+        decode_text_bytes(&output.stdout),
+        decode_text_bytes(&output.stderr)
+    );
+    let mut lines: Vec<&str> = Vec::new();
+    for line in combined.lines() {
+        let line = line.trim_end();
+        let interesting = line.contains("CONFLICT")
+            || line.starts_with("error:")
+            || line.contains("already exists")
+            || line.contains("would be overwritten")
+            || line.contains("could not restore untracked")
+            || line.contains("stash entry is kept");
+        if interesting && !lines.contains(&line) {
+            lines.push(line);
+        }
+        if lines.len() >= 10 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        summarize_combined(output)
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// 現在の変更をスタッシュに退避する（`git stash push`）。
+///
+/// ステージ済み・未ステージの追跡ファイル変更が対象で、退避後は
+/// 作業ツリーが HEAD の状態に戻る（ステージ状態も退避側に入る）。
+/// `include_untracked=true` のときだけ未追跡ファイルも含める
+/// （無視ファイルは含めない）。`message` は任意（空なら既定の件名）。
+///
+/// 退避する変更がない場合は成功扱いにせず `Err` を返す。
+/// 初回コミット前・マージ等の操作中・未解決の競合がある場合は `Err`。
+/// 未保存タブの扱いは呼び出し側（UI）の責任。
+pub fn create_stash(
+    path: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<String, String> {
+    let message = message.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(message) = message
+        && (message.chars().count() > 1000 || message.chars().any(|c| c.is_control()))
+    {
+        return Err("スタッシュのメッセージが長すぎるか、改行・制御文字を含んでいます".to_string());
+    }
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    if !head_exists(&repo.root) {
+        return Err("初回コミット前はスタッシュを作成できません".to_string());
+    }
+    ensure_stash_operable(&repo.root)?;
+    let mut args: Vec<&str> = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if let Some(message) = message {
+        // -m の値として渡すので、"-" で始まるメッセージでも
+        // オプションとして解釈されない
+        args.push("-m");
+        args.push(message);
+    }
+    let output = run_git(&repo.root, &args)?;
+    let stdout = decode_text_bytes(&output.stdout);
+    if output.status.success() {
+        // git は変更なしでも終了コード0で "No local changes to save"
+        if stdout.contains("No local changes to save") {
+            return Err(if include_untracked {
+                "退避する変更がありません".to_string()
+            } else {
+                "退避する変更がありません（未追跡ファイルだけの場合は「未追跡ファイルも含める」を有効にしてください）"
+                    .to_string()
+            });
+        }
+        return Ok(match message {
+            Some(message) => format!("変更をスタッシュに退避しました: {message}"),
+            None => "変更をスタッシュに退避しました".to_string(),
+        });
+    }
+    Err(format!(
+        "スタッシュを作成できませんでした\n{}",
+        stash_error_detail(&output)
+    ))
+}
+
+/// スタッシュを作業ツリーに適用する（`git stash apply` / `pop`）。
+///
+/// `pop=true` は適用に成功したときだけスタッシュを削除する。
+/// 競合した場合は競合マーカーが作業ツリーに残り、スタッシュは
+/// 削除されずに残る（`pop` でも同様）ので、解決後に再適用や
+/// 削除を選び直せる。作業ツリーの変更・未追跡ファイルと競合する
+/// 場合は git が上書きを拒否し、どちらも失われない。
+/// ステージ状態は復元されず、適用された変更は未ステージになる。
+///
+/// `expected_hash` に一覧取得時の [`StashEntry::hash`] を渡すと、
+/// index のずれで別のスタッシュを適用する事故を防げる。
+/// マージ等の操作中・未解決の競合がある場合は `Err`。
+/// 未保存タブの扱いは呼び出し側（UI）の責任。
+pub fn apply_stash(
+    path: &Path,
+    reference: &str,
+    expected_hash: Option<&str>,
+    pop: bool,
+) -> Result<String, String> {
+    validate_stash_reference(reference)?;
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    if !head_exists(&repo.root) {
+        return Err("初回コミット前はスタッシュを適用できません".to_string());
+    }
+    ensure_stash_operable(&repo.root)?;
+    verify_stash_target(&repo.root, reference, expected_hash)?;
+    let output = run_git(
+        &repo.root,
+        &["stash", if pop { "pop" } else { "apply" }, reference],
+    )?;
+    if output.status.success() {
+        return Ok(if pop {
+            format!("スタッシュを適用して削除しました: {reference}")
+        } else {
+            format!("スタッシュを適用しました: {reference}")
+        });
+    }
+    let combined = format!(
+        "{}\n{}",
+        decode_text_bytes(&output.stdout),
+        decode_text_bytes(&output.stderr)
+    );
+    let detail = stash_error_detail(&output);
+    if combined.contains("CONFLICT") || combined.contains("Automatic merge failed") {
+        Err(format!(
+            "競合が発生したためスタッシュを適用できませんでした。競合マーカーのあるファイルを解決してください（{reference}は削除されずに残っています）\n{detail}"
+        ))
+    } else if combined.contains("would be overwritten") {
+        Err(format!(
+            "作業ツリーの変更と競合するためスタッシュを適用できませんでした（変更もスタッシュもそのまま残っています。変更をコミットするか退避してから再試行してください）\n{detail}"
+        ))
+    } else if combined.contains("already exists, no checkout")
+        || combined.contains("could not restore untracked")
+    {
+        Err(format!(
+            "未追跡ファイルが既に存在するため、スタッシュ内の未追跡ファイルを復元できませんでした（既存ファイルは上書きされず、スタッシュも残っています。追跡ファイルの変更だけ適用されている場合があります）\n{detail}"
+        ))
+    } else if combined.contains("No stash entries found")
+        || combined.contains("not a valid reference")
+    {
+        Err(format!(
+            "スタッシュが見つかりません（既に削除／適用済みの可能性があります）: {reference}"
+        ))
+    } else {
+        Err(format!(
+            "スタッシュを適用できませんでした（スタッシュは残っています）\n{detail}"
+        ))
+    }
+}
+
+/// スタッシュを削除する（`git stash drop`）。元に戻せない。
+/// 削除すると後続スタッシュの index が1つずつ繰り上がる。
+/// マージ等の操作中でも削除だけは許可する（reflog操作のみのため）。
+/// `expected_hash` の意味は [`apply_stash`] と同じ。
+pub fn drop_stash(
+    path: &Path,
+    reference: &str,
+    expected_hash: Option<&str>,
+) -> Result<String, String> {
+    validate_stash_reference(reference)?;
+    let repo = locate(path).ok_or_else(|| "Gitリポジトリ内ではありません".to_string())?;
+    verify_stash_target(&repo.root, reference, expected_hash)?;
+    let output = run_git(&repo.root, &["stash", "drop", reference])?;
+    if output.status.success() {
+        Ok(format!("スタッシュを削除しました: {reference}"))
+    } else {
+        Err(format!(
+            "スタッシュを削除できませんでした\n{}",
+            stash_error_detail(&output)
+        ))
     }
 }
 
@@ -4836,6 +5185,193 @@ mod tests {
         assert_eq!(list.current, None);
         assert!(list.detached.is_some());
         assert!(list.branches.iter().all(|b| !b.current));
+    }
+
+    #[test]
+    fn stash_create_list_apply_pop_drop() {
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let file = repo.write("a.txt", "one\n");
+        exec_git(&repo.dir, &["add", "."]);
+        exec_git(&repo.dir, &["commit", "-m", "init"]);
+
+        // スタッシュなし・変更なし
+        assert!(list_stashes(&file).expect("一覧").is_empty());
+        let error = create_stash(&file, Some("nothing"), false).expect_err("変更なしはエラー");
+        assert!(error.contains("退避する変更がありません"), "{error}");
+
+        // 未追跡だけでは退避されず、含める指定で退避される
+        repo.write("u.txt", "untracked\n");
+        let error = create_stash(&file, None, false).expect_err("未追跡だけはエラー");
+        assert!(error.contains("未追跡ファイルも含める"), "{error}");
+        assert!(repo.path("u.txt").exists(), "ファイルは残る");
+        let message = create_stash(&file, Some("-leading dash"), true).expect("退避できる");
+        assert!(message.contains("-leading dash"), "{message}");
+        assert!(!repo.path("u.txt").exists(), "未追跡も退避された");
+
+        // 追跡ファイルの変更（ステージ済み＋未ステージ）も退避される
+        repo.write("a.txt", "staged\n");
+        exec_git(&repo.dir, &["add", "a.txt"]);
+        repo.write("a.txt", "staged+worktree\n");
+        create_stash(&file, Some("wip work"), false).expect("退避できる");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+        // 一覧（新しい順、メッセージ・ブランチ・日時）
+        let list = list_stashes(&file).expect("一覧");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].reference, "stash@{0}");
+        assert_eq!(list[0].index, 0);
+        assert_eq!(list[0].message, "wip work");
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert_eq!(list[0].date.len(), "2026-12-16 14:50".len());
+        assert_eq!(list[1].message, "-leading dash");
+        assert_ne!(list[0].hash, list[1].hash);
+
+        // index がずれた想定: ハッシュ不一致では適用・削除しない
+        let error = apply_stash(&file, "stash@{0}", Some(&list[1].hash), false)
+            .expect_err("取り違えを防ぐ");
+        assert!(error.contains("古くなっています"), "{error}");
+        assert!(drop_stash(&file, "stash@{0}", Some(&list[1].hash)).is_err());
+        assert_eq!(list_stashes(&file).unwrap().len(), 2);
+
+        // apply はスタッシュを残し、変更は未ステージで戻る
+        let message =
+            apply_stash(&file, &list[0].reference, Some(&list[0].hash), false).expect("適用");
+        assert!(message.contains("stash@{0}"), "{message}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "staged+worktree\n");
+        assert_eq!(list_stashes(&file).unwrap().len(), 2);
+        exec_git(&repo.dir, &["checkout", "--", "a.txt"]);
+
+        // pop は適用して削除する
+        let list = list_stashes(&file).unwrap();
+        apply_stash(&file, &list[0].reference, Some(&list[0].hash), true).expect("pop");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "staged+worktree\n");
+        let list = list_stashes(&file).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].message, "-leading dash");
+        exec_git(&repo.dir, &["checkout", "--", "a.txt"]);
+
+        // drop で未追跡入りスタッシュを消す（ファイルは戻らない）
+        let stamp_before = repo_stamp(&repo.dir).expect("スタンプ");
+        drop_stash(&file, &list[0].reference, Some(&list[0].hash)).expect("削除");
+        assert!(list_stashes(&file).unwrap().is_empty());
+        assert!(!repo.path("u.txt").exists());
+        assert_ne!(
+            repo_stamp(&repo.dir).expect("スタンプ"),
+            stamp_before,
+            "スタッシュ削除でスタンプが変わる"
+        );
+
+        // 不正な参照・存在しない参照・不正なメッセージは弾く
+        for bad in [
+            "--index",
+            "stash@{-1}",
+            "stash@{x}",
+            "stash@{01}",
+            "stash@{0} --index",
+            "refs/stash",
+            "stash@{999999}",
+            "",
+        ] {
+            assert!(apply_stash(&file, bad, None, false).is_err(), "{bad}");
+            assert!(drop_stash(&file, bad, None).is_err(), "{bad}");
+        }
+        let error = apply_stash(&file, "stash@{5}", None, false).expect_err("存在しない");
+        assert!(error.contains("見つかりません"), "{error}");
+        repo.write("a.txt", "two\n");
+        assert!(create_stash(&file, Some("line1\nline2"), false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn stash_conflicts_keep_stash_and_changes() {
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let file = repo.write("a.txt", "base\n");
+        exec_git(&repo.dir, &["add", "."]);
+        exec_git(&repo.dir, &["commit", "-m", "init"]);
+
+        // 競合する pop: マーカーが残り、スタッシュも残る
+        repo.write("a.txt", "stashed\n");
+        create_stash(&file, Some("conflict me"), false).expect("退避");
+        repo.write("a.txt", "head\n");
+        exec_git(&repo.dir, &["commit", "-am", "head"]);
+        let list = list_stashes(&file).unwrap();
+        let error = apply_stash(&file, &list[0].reference, Some(&list[0].hash), true)
+            .expect_err("競合で失敗する");
+        assert!(error.contains("競合"), "{error}");
+        assert!(error.contains("残っています"), "{error}");
+        assert!(error.contains("CONFLICT"), "gitの詳細を含む: {error}");
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("<<<<<<<"), "{content}");
+        assert!(content.contains("stashed"), "{content}");
+        assert_eq!(list_stashes(&file).unwrap().len(), 1, "スタッシュは残る");
+
+        // 競合中は作成・再適用を拒否する（削除だけは許可）
+        assert!(create_stash(&file, None, false).is_err());
+        assert!(apply_stash(&file, "stash@{0}", None, false).is_err());
+        // 解決してから削除できる
+        repo.write("a.txt", "resolved\n");
+        exec_git(&repo.dir, &["add", "a.txt"]);
+        drop_stash(&file, "stash@{0}", None).expect("競合解決後は削除できる");
+        exec_git(&repo.dir, &["checkout", "--", "a.txt"]);
+        exec_git(&repo.dir, &["reset", "--hard", "-q", "HEAD"]);
+
+        // 作業ツリー変更と競合する apply は上書きせず拒否する
+        repo.write("a.txt", "stashed2\n");
+        create_stash(&file, Some("second"), false).expect("退避");
+        repo.write("a.txt", "local\n");
+        let error = apply_stash(&file, "stash@{0}", None, false).expect_err("上書き拒否");
+        assert!(error.contains("競合"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "local\n");
+        assert_eq!(list_stashes(&file).unwrap().len(), 1);
+        exec_git(&repo.dir, &["checkout", "--", "a.txt"]);
+        drop_stash(&file, "stash@{0}", None).expect("削除");
+
+        // 未追跡ファイルが既にあると復元できず、既存ファイルは残る
+        repo.write("u.txt", "stashed untracked\n");
+        create_stash(&file, Some("with untracked"), true).expect("退避");
+        repo.write("u.txt", "local untracked\n");
+        let error = apply_stash(&file, "stash@{0}", None, true).expect_err("復元失敗");
+        assert!(error.contains("未追跡ファイルが既に存在"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(repo.path("u.txt")).unwrap(),
+            "local untracked\n"
+        );
+        assert_eq!(list_stashes(&file).unwrap().len(), 1, "popでも残る");
+    }
+
+    #[test]
+    fn stash_guards_unborn_and_operation() {
+        // 初回コミット前は作成できない
+        let repo = TempDir::new();
+        init_repo(&repo.dir);
+        let file = repo.write("a.txt", "one\n");
+        let error = create_stash(&file, None, true).expect_err("初回コミット前");
+        assert!(error.contains("初回コミット前"), "{error}");
+        assert!(list_stashes(&file).expect("一覧は空").is_empty());
+
+        // マージ等の操作中は作成・適用を拒否する
+        exec_git(&repo.dir, &["add", "."]);
+        exec_git(&repo.dir, &["commit", "-m", "init"]);
+        repo.write("a.txt", "two\n");
+        create_stash(&file, Some("saved"), false).expect("退避");
+        repo.write("a.txt", "three\n");
+        let head = exec_git(&repo.dir, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.path(".git/MERGE_HEAD"), format!("{head}\n")).expect("書ける");
+        let error = create_stash(&file, None, false).expect_err("マージ中は作成不可");
+        assert!(error.contains("マージ"), "{error}");
+        assert!(apply_stash(&file, "stash@{0}", None, false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
+        std::fs::remove_file(repo.path(".git/MERGE_HEAD")).expect("消せる");
+
+        // リポジトリ外
+        let plain = TempDir::new();
+        let outside = plain.write("memo.txt", "hello\n");
+        assert!(list_stashes(&outside).is_err());
+        assert!(create_stash(&outside, None, false).is_err());
+        assert!(apply_stash(&outside, "stash@{0}", None, false).is_err());
+        assert!(drop_stash(&outside, "stash@{0}", None).is_err());
     }
 
     #[test]

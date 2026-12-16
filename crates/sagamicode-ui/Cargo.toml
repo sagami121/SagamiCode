@@ -28,6 +28,9 @@ sagamicode-github = { path = "../sagamicode-github" }
 # MarkdownプレビューのSVG（shieldsバッジ等）を表示サイズより高解像度で
 # ラスタライズするため。gpui経由で既に依存ツリーにあるバージョンに合わせる
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# 画像プレビュータブのデコード検証・縮小・GIF先頭フレーム/ICOのPNG化用。
+# gpui経由で既に依存ツリーにあるバージョンに合わせ、必要な形式だけ有効化する
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 [target.'cfg(windows)'.dependencies]
 # ファイル関連付け（レジストリ登録・Shell通知・既定アプリ設定画面）用に

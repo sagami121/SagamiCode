@@ -175,6 +175,8 @@ pub fn render_bar(
         return div().into_any_element();
     }
     let horizontal = target.horizontal();
+    // 構築時のアクティブタブのペイン（分割描画ではペインごとに切り替わる）
+    let pane = app.tab().pane;
     let dragging = app
         .scrollbar_drag
         .as_ref()
@@ -220,7 +222,7 @@ pub fn render_bar(
     };
 
     let track = div()
-        .id(target.id())
+        .id(gpui::SharedString::from(format!("{}-{pane}", target.id())))
         .group(group)
         .absolute()
         .cursor_default()
@@ -231,6 +233,14 @@ pub fn render_bar(
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 // 下のエディタ／行／リンク等にクリックを渡さない
                 cx.stop_propagation();
+                if matches!(
+                    target,
+                    ScrollTarget::EditorVertical
+                        | ScrollTarget::EditorHorizontal
+                        | ScrollTarget::MdPreview
+                ) {
+                    this.focus_pane(pane, cx);
+                }
                 this.begin_scrollbar_drag(target, geom, event, cx);
             }),
         )
@@ -267,7 +277,7 @@ impl NoteApp {
             ScrollTarget::EditorVertical
             | ScrollTarget::EditorHorizontal
             | ScrollTarget::Terminal => None,
-            ScrollTarget::MdPreview => Some(self.md_scroll.clone()),
+            ScrollTarget::MdPreview => Some(self.md_scroll[self.focused_pane].clone()),
             ScrollTarget::Explorer => Some(self.explorer.scroll.clone()),
             ScrollTarget::Scm => Some(self.scm_scroll.clone()),
             ScrollTarget::History => Some(self.history_scroll.clone()),

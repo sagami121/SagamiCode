@@ -33,7 +33,7 @@ const BODY_PADDING_X: f32 = 64.0;
 /// 画像の%指定などの基準になる本文幅。
 /// スクロール領域の実測幅（前フレーム）から求める。
 fn content_width(app: &NoteApp) -> f32 {
-    let bounds_width = f32::from(app.md_scroll.bounds().size.width);
+    let bounds_width = f32::from(app.md_scroll[app.tab().pane].bounds().size.width);
     let viewport = if bounds_width > 0.0 {
         bounds_width
     } else {
@@ -101,18 +101,18 @@ pub fn render_preview(
         .bg(rgb(palette.editor))
         .child(
             div()
-                .id("md-preview")
+                .id(gpui::SharedString::from(format!("md-preview-{}", tab.pane)))
                 .absolute()
                 .inset_0()
                 .overflow_y_scroll()
                 .overflow_x_hidden()
-                .track_scroll(&app.md_scroll)
+                .track_scroll(&app.md_scroll[tab.pane])
                 .child(div().w_full().flex().flex_col().items_center().child(body)),
         )
         .child(scrollbar::render_bar(
             app,
             ScrollTarget::MdPreview,
-            scrollbar::handle_geom(&app.md_scroll),
+            scrollbar::handle_geom(&app.md_scroll[tab.pane]),
             palette,
             cx,
         ))
@@ -132,7 +132,7 @@ fn cached_blocks(app: &NoteApp) -> Rc<Vec<Block>> {
             .unwrap_or_default(),
         tab.title.clone(),
     );
-    if let Some((cached_key, blocks, parsed_at)) = &*app.md_cache.borrow() {
+    if let Some((cached_key, blocks, parsed_at)) = &app.md_cache.borrow()[tab.pane] {
         if *cached_key == key {
             return blocks.clone();
         }
@@ -149,7 +149,7 @@ fn cached_blocks(app: &NoteApp) -> Rc<Vec<Block>> {
         text
     };
     let blocks = Rc::new(sagamicode_md::parse(&text));
-    *app.md_cache.borrow_mut() = Some((key, blocks.clone(), std::time::Instant::now()));
+    app.md_cache.borrow_mut()[tab.pane] = Some((key, blocks.clone(), std::time::Instant::now()));
     blocks
 }
 
@@ -977,6 +977,19 @@ fn process_image_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, Option<(f32, f32)>
 /// SVG を固有サイズの最大4倍（辺2048px・総画素数上限あり）で描く。
 /// バッジ（高さ28px程度）なら112px高で描かれ、150%表示でも鮮明。
 fn rasterize_svg(bytes: &[u8]) -> Option<(Vec<u8>, (f32, f32))> {
+    rasterize_svg_limited(bytes, 4.0, 2048.0, 4_000_000.0)
+}
+
+/// SVG を辺・総画素数の上限内でできるだけ高解像度に描く。
+/// 画像プレビュータブはズームに耐えるよう上限を大きくして使う。
+/// `max_scale` は固有サイズに対する倍率の上限（小さいSVGを
+/// 際限なく巨大化しないため）。
+pub(crate) fn rasterize_svg_limited(
+    bytes: &[u8],
+    max_scale: f32,
+    max_edge: f32,
+    max_pixels: f32,
+) -> Option<(Vec<u8>, (f32, f32))> {
     use resvg::usvg;
     // フォント解決はGPUIのSvgRendererと同じ方式にする。
     // Options.fontdb に直接渡すだけだと、Verdana等の無い環境で
@@ -1009,10 +1022,10 @@ fn rasterize_svg(bytes: &[u8]) -> Option<(Vec<u8>, (f32, f32))> {
     if !(iw > 0.0 && ih > 0.0) {
         return None;
     }
-    let scale = (4.0f32)
-        .min(2048.0 / iw)
-        .min(2048.0 / ih)
-        .min((4_000_000.0 / (iw * ih)).sqrt())
+    let scale = max_scale
+        .min(max_edge / iw)
+        .min(max_edge / ih)
+        .min((max_pixels / (iw * ih)).sqrt())
         .max(0.05);
     let pixmap_w = (iw * scale).ceil().max(1.0) as u32;
     let pixmap_h = (ih * scale).ceil().max(1.0) as u32;
@@ -1222,7 +1235,7 @@ fn render_spans(
     if spans.iter().any(|span| span.image.is_some()) {
         return render_spans_flow(app, spans, palette, base_weight, base_dir, align, cx);
     }
-    render_spans_text(spans, palette, base_weight, true, cx)
+    render_spans_text(app.tab().pane, spans, palette, base_weight, true, cx)
 }
 
 /// 画像混じりのスパン列を flex 行（折り返し可）で描く。
@@ -1256,6 +1269,7 @@ fn render_spans_flow(
             return row;
         }
         row.child(div().min_w_0().max_w_full().child(render_spans_text(
+            app.tab().pane,
             &chunk,
             palette,
             base_weight,
@@ -1310,6 +1324,7 @@ fn render_spans_flow(
 }
 
 fn render_spans_text(
+    pane: usize,
     spans: &[Span],
     palette: Palette,
     base_weight: FontWeight,
@@ -1336,6 +1351,8 @@ fn render_spans_text(
                     return;
                 };
                 entity.update(cx, |this, cx| {
+                    // リンクをクリックしたペインを対象にする
+                    this.focus_pane(pane, cx);
                     if url.starts_with("http://")
                         || url.starts_with("https://")
                         || url.starts_with("mailto:")
@@ -1352,7 +1369,7 @@ fn render_spans_text(
                         });
                         match found {
                             Some(index) => {
-                                this.md_scroll
+                                this.md_scroll[pane]
                                     .set_offset(gpui::point(px(0.0), px(-(index as f32) * 48.0)));
                             }
                             None => {
@@ -1430,8 +1447,11 @@ mod tests {
             link,
             span("を参照。"),
         ];
-        let (text, runs, ranges, urls) =
-            build_span_text(&spans, Palette::for_dark(true), FontWeight::NORMAL);
+        let (text, runs, ranges, urls) = build_span_text(
+            &spans,
+            Palette::for_dark_accent(true, "blue"),
+            FontWeight::NORMAL,
+        );
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
         assert_eq!(ranges.len(), 1);
         assert_eq!(&text[ranges[0].clone()], "実装状況");
@@ -1529,7 +1549,7 @@ mod tests {
         image.image = Some("img.png".to_string());
         let (text, runs, ranges, _) = build_span_text(
             &[span(""), image],
-            Palette::for_dark(false),
+            Palette::for_dark_accent(false, "blue"),
             FontWeight::NORMAL,
         );
         // 画像ラベルは表示言語で変わる（「画像: 」/ "Image: " 等）ので、

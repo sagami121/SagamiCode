@@ -7,8 +7,8 @@ use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::{CommitCard, commit_tooltip, text_tooltip};
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{
-    Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, editor_font, icon,
-    line_window, styled_line_div, token_color, utf16_to_byte,
+    Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, accent, editor_font,
+    icon, icon_colored, line_window, styled_line_div, token_color, utf16_to_byte,
 };
 use gpui::{
     Context, Div, IntoElement, MouseButton, ParentElement, ScrollWheelEvent, Stateful, Styled,
@@ -768,6 +768,337 @@ pub fn render_preview(
     )
 }
 
+/// アクセント色プリセットの表示名。
+fn accent_preset_name(id: &str) -> &'static str {
+    match id {
+        "green" => t("settings.accent_green"),
+        "purple" => t("settings.accent_purple"),
+        "pink" => t("settings.accent_pink"),
+        "orange" => t("settings.accent_orange"),
+        "teal" => t("settings.accent_teal"),
+        _ => t("settings.accent_blue"),
+    }
+}
+
+/// アクセント色選択カード（設定画面と初回セットアップで共用）。
+/// プリセットのスウォッチ＋カスタム色（#RRGGBB）入力。選ぶと即時反映される。
+fn accent_card(
+    app: &NoteApp,
+    palette: Palette,
+    light: bool,
+    id_prefix: &'static str,
+    cx: &mut Context<NoteApp>,
+) -> Div {
+    let dark = !light;
+    let current = app.config.accent_color.clone();
+    let custom_selected = current.starts_with('#');
+
+    // プリセットのスウォッチ（円＋名前。選択中はリング＋チェック）
+    let swatches: Vec<_> = accent::PRESETS
+        .iter()
+        .map(|preset| {
+            let selected = current == preset.id;
+            let name = accent_preset_name(preset.id);
+            let id = format!("{id_prefix}-{}", preset.id);
+            let hover_id = id.clone();
+            let ring = if selected {
+                palette.accent
+            } else {
+                anim::blend_rgb(palette.card, palette.muted, app.hover_factor(&id))
+            };
+            div()
+                .id(gpui::SharedString::from(id.clone()))
+                .tooltip(text_tooltip(
+                    tf("settings.set_to", &[("label", name)]),
+                    palette,
+                ))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.85))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(&hover_id, *hovered);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_accent_color(preset.id);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(ring))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .bg(rgb(accent::swatch_color(preset.id, dark)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |el| {
+                                    // 明るいスウォッチでは白チェックが見えないので濃色にする
+                                    let swatch = accent::swatch_color(preset.id, dark);
+                                    let check = if accent::contrast_ratio(swatch, 0xffffff) >= 2.5 {
+                                        0xffffff
+                                    } else {
+                                        0x1b1b1b
+                                    };
+                                    el.child(icon_colored("check", check, 18.0))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if selected {
+                            palette.text
+                        } else {
+                            palette.muted
+                        }))
+                        .child(name),
+                )
+        })
+        .collect();
+
+    // カスタム色入力（#RRGGBB、Enter／適用ボタンで反映）
+    let focused = app.target == FocusTarget::AccentColor;
+    let input_text = app.accent_input.clone();
+    let (before, marked, after) = if focused {
+        if let Some(range) = &app.marked_utf16 {
+            let start = utf16_to_byte(&input_text, range.start);
+            let end = utf16_to_byte(&input_text, range.end);
+            (
+                input_text[..start].to_string(),
+                input_text[start..end].to_string(),
+                input_text[end..].to_string(),
+            )
+        } else {
+            (input_text.clone(), String::new(), String::new())
+        }
+    } else {
+        (input_text.clone(), String::new(), String::new())
+    };
+    // 入力中の色のプレビュー（不正なら現在のカスタム色、それも無ければ枠色）
+    let preview = sagamicode_config::normalize_accent_color(&input_text)
+        .filter(|value| value.starts_with('#'))
+        .map(|value| accent::swatch_color(&value, dark))
+        .or_else(|| custom_selected.then(|| accent::swatch_color(&current, dark)))
+        .unwrap_or(palette.border);
+    let apply_id = format!("{id_prefix}-apply");
+    let apply_hover_id = apply_id.clone();
+    let custom_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(rgb(if custom_selected {
+                    palette.text
+                } else {
+                    palette.muted
+                }))
+                .child(t("settings.accent_custom")),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded_full()
+                .bg(rgb(preview))
+                .border_1()
+                .border_color(rgb(if custom_selected {
+                    palette.accent
+                } else {
+                    palette.border
+                })),
+        )
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-input")))
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w(px(132.0))
+                .min_h(px(30.0))
+                .px_2()
+                .rounded_md()
+                .bg(rgb(palette.input))
+                .border_1()
+                .border_color(rgb(if app.accent_input_error {
+                    0xf85149
+                } else if focused {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .text_sm()
+                .line_height(px(20.0))
+                .cursor_text()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reset_caret_blink();
+                        this.target = FocusTarget::AccentColor;
+                        cx.notify();
+                    }),
+                )
+                .child(if input_text.is_empty() && marked.is_empty() {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_height(px(20.0))
+                        .text_color(rgb(palette.muted))
+                        .truncate()
+                        .child("#RRGGBB")
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(20.0))
+                        .line_height(px(20.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(palette.text))
+                        .child(before)
+                        .when(!marked.is_empty(), |el| {
+                            el.child(div().underline().child(marked))
+                        })
+                        .child(after)
+                        .when(focused, |el| {
+                            el.child(
+                                div()
+                                    .w(px(2.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .when(app.caret_visible(), |el| el.bg(rgb(palette.accent))),
+                            )
+                        })
+                })
+                .when(focused, |el| el.child(app.ime_canvas(cx, false, true))),
+        )
+        .child(
+            div()
+                .id(gpui::SharedString::from(apply_id.clone()))
+                .tooltip(text_tooltip(t("settings.accent_apply"), palette))
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .text_sm()
+                .cursor_pointer()
+                .bg(app.hover_bg(&apply_id, Some(palette.button), palette.button_hover))
+                .text_color(rgb(0xffffff))
+                .active(|s| s.opacity(0.85))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(&apply_hover_id, *hovered);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.apply_accent_input();
+                        cx.notify();
+                    }),
+                )
+                .child(t("settings.accent_apply")),
+        );
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(rgb(palette.card))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    // 現在のアクセント色の円（アイコン代わり）
+                    div()
+                        .flex_shrink_0()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded_full()
+                        .bg(rgb(palette.button)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(rgb(palette.text))
+                                .child(t("settings.accent_color")),
+                        )
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(t("settings.accent_color_desc")),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_3()
+                .children(swatches),
+        )
+        .child(custom_row)
+        .child(
+            div()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(if app.accent_input_error {
+                    0xf85149
+                } else {
+                    palette.muted
+                }))
+                .child(if app.accent_input_error {
+                    t("settings.accent_invalid")
+                } else {
+                    t("settings.accent_custom_hint")
+                }),
+        )
+}
+
 /// Fluent風設定画面。
 pub fn render_settings(
     app: &NoteApp,
@@ -1266,6 +1597,7 @@ pub fn render_settings(
                 |this| this.config.dark = !this.config.dark,
                 cx,
             ))
+            .child(accent_card(app, palette, light, "settings-accent", cx))
             .child(chip_card(
                 t("settings.font_size"),
                 t("settings.font_size_desc"),
@@ -1940,6 +2272,496 @@ fn scm_section_header(
         .child(diff_stats(Some(added), Some(deleted), light))
 }
 
+/// スタッシュセクション内の小さいピル型ボタン。
+#[allow(clippy::too_many_arguments)]
+fn stash_small_button(
+    app: &NoteApp,
+    id: String,
+    label: &'static str,
+    tip: &'static str,
+    palette: Palette,
+    primary: bool,
+    danger: bool,
+    disabled: bool,
+    action: impl Fn(&mut NoteApp, &mut Context<NoteApp>) + 'static,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let base = if danger {
+        Some(0xc42b1c)
+    } else if primary {
+        Some(palette.button)
+    } else {
+        None
+    };
+    let hover = if primary {
+        palette.button_hover
+    } else {
+        anim::blend_rgb(base.unwrap_or(palette.hover), 0xffffff, 0.14)
+    };
+    div()
+        .id(gpui::SharedString::from(id.clone()))
+        .tooltip(text_tooltip(tip, palette))
+        .flex_shrink_0()
+        .px_2()
+        .py(px(2.0))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(base.unwrap_or(palette.border)))
+        .text_xs()
+        .text_color(rgb(if primary || danger {
+            0xffffff
+        } else {
+            palette.text
+        }))
+        .cursor_pointer()
+        .when(disabled, |el| el.opacity(0.45))
+        .bg(app.hover_bg(&id, base, hover))
+        .active(|s| s.opacity(0.85))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.set_hover(&id, *hovered);
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !disabled {
+                    action(this, cx);
+                }
+                cx.notify();
+            }),
+        )
+        .child(label)
+}
+
+/// ソース管理パネルのスタッシュセクション（一覧・退避フォーム・
+/// 適用／Pop／削除）。失敗理由はセクション内に表示する。
+fn render_stash_section(
+    app: &NoteApp,
+    scm: &crate::ScmState,
+    palette: Palette,
+    light: bool,
+    busy: bool,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let mut section = div().flex_shrink_0().flex().flex_col().pb_1();
+
+    // 見出し（タイトル＋件数＋退避ボタン）
+    section = section.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .pt_3()
+            .pb_1()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child(t("stash.title")),
+            )
+            .child(
+                div()
+                    .min_w(px(18.0))
+                    .h(px(16.0))
+                    .px_1()
+                    .rounded_full()
+                    .bg(rgb(palette.hover))
+                    .text_xs()
+                    .text_color(rgb(palette.text))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(format!("{}", scm.stashes.len())),
+            )
+            .child(div().flex_1())
+            .child(stash_small_button(
+                app,
+                "stash-create-open".to_string(),
+                t("stash.create"),
+                t("stash.create_tip"),
+                palette,
+                false,
+                false,
+                busy,
+                |this, cx| {
+                    if this.stash_form_open {
+                        this.close_stash_form();
+                    } else {
+                        this.open_stash_form(cx);
+                    }
+                },
+                cx,
+            )),
+    );
+
+    // 操作の失敗理由（競合ファイル等の詳細行を含む）
+    if let Some(error) = &app.stash_error {
+        let mut error_box = div()
+            .mx_3()
+            .mb_2()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0xf85149))
+            .flex()
+            .flex_col()
+            .gap_1();
+        for line in error.lines() {
+            error_box = error_box.child(
+                div()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(0xf85149))
+                    .child(line.to_string()),
+            );
+        }
+        section = section.child(error_box);
+    }
+
+    // 退避フォーム（メッセージ＋未追跡指定＋退避／キャンセル）
+    if app.stash_form_open {
+        let focused = app.target == FocusTarget::StashMessage;
+        let message = app.stash_message.clone();
+        let (before, marked, after) = if focused {
+            if let Some(range) = &app.marked_utf16 {
+                let start = utf16_to_byte(&message, range.start);
+                let end = utf16_to_byte(&message, range.end);
+                (
+                    message[..start].to_string(),
+                    message[start..end].to_string(),
+                    message[end..].to_string(),
+                )
+            } else {
+                (message.clone(), String::new(), String::new())
+            }
+        } else {
+            (message.clone(), String::new(), String::new())
+        };
+        let include_untracked = app.stash_include_untracked;
+        section = section.child(
+            div()
+                .mx_3()
+                .mb_2()
+                .p_3()
+                .rounded_xl()
+                .bg(rgb(palette.card))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .id("stash-message-input")
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_h(px(30.0))
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgb(palette.input))
+                        .border_1()
+                        .border_color(rgb(if focused {
+                            palette.accent
+                        } else {
+                            palette.border
+                        }))
+                        .text_sm()
+                        .line_height(px(20.0))
+                        .cursor_text()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.reset_caret_blink();
+                                this.target = FocusTarget::StashMessage;
+                                cx.notify();
+                            }),
+                        )
+                        .when(message.is_empty() && marked.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
+                                    .child(t("stash.message_placeholder")),
+                            )
+                        })
+                        .child(div().whitespace_nowrap().child(before))
+                        .when(!marked.is_empty(), |el| {
+                            el.child(div().whitespace_nowrap().underline().child(marked))
+                        })
+                        .child(div().whitespace_nowrap().child(after))
+                        .child(crate::cursor_bar(
+                            16.0,
+                            palette,
+                            focused && app.caret_visible(),
+                        ))
+                        .when(focused, |el| el.child(app.ime_canvas(cx, false, true))),
+                )
+                .child(
+                    div()
+                        .id("stash-include-untracked")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(palette.hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.stash_include_untracked = !this.stash_include_untracked;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if include_untracked {
+                                    palette.button
+                                } else {
+                                    palette.border
+                                }))
+                                .when(include_untracked, |el| {
+                                    el.bg(rgb(palette.button))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon("check", false, 12.0))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.text))
+                                .child(t("stash.include_untracked")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(stash_small_button(
+                            app,
+                            "stash-create-cancel".to_string(),
+                            t("common.cancel"),
+                            t("common.cancel"),
+                            palette,
+                            false,
+                            false,
+                            busy,
+                            |this, _| this.close_stash_form(),
+                            cx,
+                        ))
+                        .child(stash_small_button(
+                            app,
+                            "stash-create-submit".to_string(),
+                            t("stash.create_submit"),
+                            t("stash.create_tip"),
+                            palette,
+                            true,
+                            false,
+                            busy,
+                            |this, cx| this.create_stash(cx),
+                            cx,
+                        )),
+                ),
+        );
+    }
+
+    // 一覧
+    if let Some(error) = &scm.stash_list_error {
+        let localized = localize_git_message(error);
+        let first = localized.lines().next().unwrap_or("").to_string();
+        section = section.child(
+            div()
+                .px_4()
+                .py_1()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(tf("stash.list_failed", &[("error", &first)])),
+        );
+    } else if scm.stashes.is_empty() {
+        section = section.child(
+            div()
+                .px_4()
+                .py_1()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(t("stash.empty")),
+        );
+    }
+    for entry in &scm.stashes {
+        let reference = entry.reference.clone();
+        let hash = entry.hash.clone();
+        let apply_reference = reference.clone();
+        let apply_hash = hash.clone();
+        let pop_reference = reference.clone();
+        let pop_hash = hash.clone();
+        let drop_reference = reference.clone();
+        let drop_hash = hash.clone();
+        let confirming = app
+            .stash_drop_confirm
+            .as_ref()
+            .is_some_and(|(r, h)| r == &reference && h == &hash);
+        let mut sub = reference.clone();
+        if let Some(branch) = &entry.branch {
+            sub.push_str(" · ");
+            sub.push_str(branch);
+        }
+        sub.push_str(" · ");
+        sub.push_str(&format_commit_date(&entry.date));
+        let tooltip_text = format!("{}\n{sub}", entry.message);
+        let mut row = div()
+            .id(gpui::SharedString::from(format!(
+                "stash-row-{}",
+                entry.index
+            )))
+            .tooltip(text_tooltip(tooltip_text, palette))
+            .mx_2()
+            .px_2()
+            .py(px(4.0))
+            .rounded_lg()
+            .flex()
+            .flex_col()
+            .hover(|style| style.bg(rgb(palette.hover)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(entry.message.clone()),
+                    )
+                    .child(stash_small_button(
+                        app,
+                        format!("stash-apply-{}", entry.index),
+                        t("stash.apply"),
+                        t("stash.apply_tip"),
+                        palette,
+                        false,
+                        false,
+                        busy,
+                        move |this, cx| {
+                            this.apply_stash(apply_reference.clone(), apply_hash.clone(), false, cx)
+                        },
+                        cx,
+                    ))
+                    .child(stash_small_button(
+                        app,
+                        format!("stash-pop-{}", entry.index),
+                        t("stash.pop"),
+                        t("stash.pop_tip"),
+                        palette,
+                        false,
+                        false,
+                        busy,
+                        move |this, cx| {
+                            this.apply_stash(pop_reference.clone(), pop_hash.clone(), true, cx)
+                        },
+                        cx,
+                    ))
+                    .child(scm_icon_button(
+                        app,
+                        format!("stash-drop-{}", entry.index),
+                        "delete",
+                        t("stash.drop_tip"),
+                        light,
+                        palette,
+                        busy,
+                        move |this, _| {
+                            this.stash_drop_confirm =
+                                Some((drop_reference.clone(), drop_hash.clone()));
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(sub),
+            );
+        if confirming {
+            let confirm_reference = reference.clone();
+            let confirm_hash = hash.clone();
+            row = row.child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(0xf85149))
+                            .child(tf("stash.drop_confirm", &[("reference", &reference)])),
+                    )
+                    .child(stash_small_button(
+                        app,
+                        format!("stash-drop-confirm-{}", entry.index),
+                        t("common.delete"),
+                        t("stash.drop_tip"),
+                        palette,
+                        false,
+                        true,
+                        busy,
+                        move |this, cx| {
+                            this.drop_stash(confirm_reference.clone(), confirm_hash.clone(), cx)
+                        },
+                        cx,
+                    ))
+                    .child(stash_small_button(
+                        app,
+                        format!("stash-drop-cancel-{}", entry.index),
+                        t("common.cancel"),
+                        t("common.cancel"),
+                        palette,
+                        false,
+                        false,
+                        busy,
+                        |this, _| this.stash_drop_confirm = None,
+                        cx,
+                    )),
+            );
+        }
+        section = section.child(row);
+    }
+    section
+}
+
 /// ソース管理パネル（左側、幅は境界ドラッグで可変）。
 /// 見た目はカード＋角丸＋余白のFluent寄りで、VSCodeの模倣にはしない。
 pub fn render_scm_panel(
@@ -2375,6 +3197,9 @@ pub fn render_scm_panel(
             app, rel_path, status, false, added, deleted, orig_path, palette, light, busy, cx,
         ));
     }
+
+    // スタッシュ（一覧・退避・適用／Pop／削除）
+    scroll = scroll.child(render_stash_section(app, scm, palette, light, busy, cx));
 
     // グラフ（コミット履歴）
     scroll = scroll.child(
@@ -2817,6 +3642,7 @@ pub fn render_diff_tab(
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
     let tab = app.tab();
+    let pane = tab.pane;
     let diff = tab.diff_tab.as_ref().unwrap();
     let font_size = app.config.font_size;
     let line_height = app.line_height();
@@ -2830,7 +3656,7 @@ pub fn render_diff_tab(
     let visible = app.visible_lines() + 2;
     let start = tab.scroll_line.min(diff.lines.len().saturating_sub(1));
     let end = (start + visible).min(diff.lines.len());
-    let bounds_width = f32::from(app.editor_bounds.get().size.width);
+    let bounds_width = f32::from(app.editor_bounds[app.tab().pane].get().size.width);
     let width_budget = if bounds_width > 0.0 {
         ((bounds_width - gutter_width - 12.0) / app.editor_char_widths().0 + 8.0).clamp(40.0, 800.0)
     } else {
@@ -2877,13 +3703,14 @@ pub fn render_diff_tab(
             )
             .child(scm_icon_button(
                 app,
-                "diff-open-file".to_string(),
+                format!("diff-open-file-{pane}"),
                 "edit",
                 t("diff.open_file"),
                 light,
                 palette,
                 false,
                 move |this, cx| {
+                    this.focus_pane(pane, cx);
                     this.open_change_file(&open_rel, cx);
                     if this.show_scm {
                         this.refresh_scm(cx);
@@ -3080,23 +3907,24 @@ pub fn render_diff_tab(
     }
 
     let (v_bar, h_bar) = app.editor_scrollbar_geoms(gutter_width, false);
-    let bounds_cell = app.editor_bounds.clone();
+    let bounds_cell = app.editor_bounds[app.tab().pane].clone();
     div()
-        .id("diff-tab")
+        .id(gpui::SharedString::from(format!("diff-tab-{pane}")))
         .relative()
         .flex_1()
         .min_h_0()
         .min_w_0()
         .bg(rgb(palette.editor))
         .overflow_hidden()
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-            this.on_editor_scroll(event, cx);
+        .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+            this.with_pane_active(pane, |this| this.on_editor_scroll(event, cx));
         }))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
                 this.open_menu = None;
                 this.show_recent = false;
+                this.focus_pane(pane, cx);
                 this.target = FocusTarget::Editor;
                 cx.notify();
             }),
@@ -4273,6 +5101,7 @@ pub fn render_setup(
                     ),
                 ],
             ))
+            .child(accent_card(app, palette, light, "setup-accent", cx))
             .child(chip_card(
                 t("settings.font_size"),
                 t("settings.font_size_desc"),

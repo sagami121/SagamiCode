@@ -49,11 +49,52 @@ pub const AUTOSAVE_SECS_MIN: u64 = 5;
 /// 自動保存間隔の最大値（秒）。
 pub const AUTOSAVE_SECS_MAX: u64 = 86_400;
 
+/// アクセント色のプリセットID（`accent_color` に保存される値）。
+/// 実際の色（ライト／ダーク別の明度調整）は UI 側で決める。
+pub const ACCENT_PRESET_IDS: &[&str] = &["blue", "green", "purple", "pink", "orange", "teal"];
+
+/// 既定のアクセント色（従来の青）。
+pub const ACCENT_COLOR_DEFAULT: &str = "blue";
+
+/// アクセント色の指定を正規化する。
+/// プリセットID（大文字小文字不問）はそのID、カスタム色は
+/// `#rrggbb`（小文字）にそろえる。`#RGB` 短縮形と `#` 無しの
+/// 16進数も受け付ける。不正な値は None。
+pub fn normalize_accent_color(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if ACCENT_PRESET_IDS.contains(&value.as_str()) {
+        return Some(value);
+    }
+    parse_accent_hex(&value).map(|rgb| format!("#{rgb:06x}"))
+}
+
+/// `#RRGGBB` / `RRGGBB` / `#RGB` 形式の色を 0xRRGGBB に変換する。
+/// プリセットIDや不正な値は None。
+pub fn parse_accent_hex(value: &str) -> Option<u32> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    let expanded;
+    let hex = if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        expanded = hex.bytes().flat_map(|b| [b, b]).collect::<Vec<_>>();
+        // SAFETY: ASCII16進数字だけなので UTF-8 として正しい
+        std::str::from_utf8(&expanded).ok()?
+    } else {
+        hex
+    };
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// ダークテーマか
     pub dark: bool,
+    /// アクセント色（プリセットID: "blue" / "green" / "purple" /
+    /// "pink" / "orange" / "teal"、またはカスタム色 "#rrggbb"）。
+    /// キーが無い既存設定では既定の青になる
+    pub accent_color: String,
     /// エディタのフォントサイズ（pt）
     pub font_size: f32,
     /// 行番号を表示するか
@@ -115,6 +156,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             dark: true,
+            accent_color: ACCENT_COLOR_DEFAULT.to_string(),
             font_size: 14.0,
             show_line_numbers: true,
             word_wrap: true,
@@ -210,6 +252,9 @@ fn normalize(mut config: Config) -> Config {
         "shift_jis" | "shift-jis" | "shiftjis" | "sjis" => "shift_jis".to_string(),
         _ => "utf-8".to_string(),
     };
+    // アクセント色はプリセットIDか #rrggbb にそろえ、不正値は既定の青に戻す
+    config.accent_color = normalize_accent_color(&config.accent_color)
+        .unwrap_or_else(|| ACCENT_COLOR_DEFAULT.to_string());
     config.recent_commands.retain(|c| !c.is_empty());
     config.recent_commands.truncate(RECENT_MAX);
     config.recent.retain(|r| !r.is_empty());
@@ -482,6 +527,12 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "show_indent_guides" => set_bool!(show_indent_guides),
             "file_associations" => set_bool!(file_associations),
             "setup_completed" => set_bool!(setup_completed),
+            "accent_color" => {
+                if let Some(color) = normalize_accent_color(value) {
+                    config.accent_color = color;
+                    recognized += 1;
+                }
+            }
             "language" => {
                 if matches!(value, "system" | "ja" | "en" | "zh-CN" | "ko") {
                     config.language = value.to_string();
@@ -970,6 +1021,7 @@ mod tests {
     fn toml_round_trip() {
         let mut config = Config {
             dark: false,
+            accent_color: "#7c3aed".to_string(),
             font_size: 16.0,
             language: "en".to_string(),
             terminal_shell: "pwsh".to_string(),
@@ -992,6 +1044,8 @@ mod tests {
         assert_eq!(loaded.font_size, Config::default().font_size);
         // 後から追加されたキーが無い既存設定でも既定ONになる
         assert!(loaded.show_indent_guides);
+        // アクセント色キーが無い既存設定は既定の青
+        assert_eq!(loaded.accent_color, "blue");
     }
 
     #[test]
@@ -1065,6 +1119,36 @@ mod tests {
         std::fs::write(legacy_dir.join("config.toml"), "dark = false\n").unwrap();
         assert!(load_from(&dir, &legacy_dir).setup_completed);
         remove_migration_dirs(&dir);
+    }
+
+    #[test]
+    fn accent_color_normalize_and_legacy() {
+        // プリセットID（大文字小文字・前後空白は吸収）
+        assert_eq!(normalize_accent_color(" Blue "), Some("blue".to_string()));
+        assert_eq!(normalize_accent_color("teal"), Some("teal".to_string()));
+        // カスタム色は #rrggbb 小文字にそろう（短縮形・#無しも可）
+        assert_eq!(
+            normalize_accent_color("#7C3AED"),
+            Some("#7c3aed".to_string())
+        );
+        assert_eq!(normalize_accent_color("f0a"), Some("#ff00aa".to_string()));
+        assert_eq!(parse_accent_hex("#ff00aa"), Some(0xff00aa));
+        // 不正値は None（normalize では既定の青に戻る）
+        for invalid in ["", "red", "#12345", "#gggggg", "#1234567", "blue-ish"] {
+            assert_eq!(normalize_accent_color(invalid), None, "{invalid}");
+        }
+        let config = normalize(Config {
+            accent_color: "not-a-color".to_string(),
+            ..Config::default()
+        });
+        assert_eq!(config.accent_color, "blue");
+        // 旧 config.txt でも accent_color を読める（不正値は既定のまま）
+        let legacy = parse_legacy_config_txt("dark=false\naccent_color=#F0A35E\n").unwrap();
+        assert_eq!(legacy.accent_color, "#f0a35e");
+        let legacy = parse_legacy_config_txt("dark=false\naccent_color=purple\n").unwrap();
+        assert_eq!(legacy.accent_color, "purple");
+        let legacy = parse_legacy_config_txt("dark=false\naccent_color=zzz\n").unwrap();
+        assert_eq!(legacy.accent_color, "blue");
     }
 
     #[test]

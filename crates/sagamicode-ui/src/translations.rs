@@ -245,6 +245,52 @@ const JA: Table = &[
         "branch.list_failed",
         "ブランチ一覧を取得できませんでした: {error}",
     ),
+    ("cmd.stash_create", "Git: 変更をスタッシュに退避"),
+    ("cmd.split_editor_right", "エディタを右に分割"),
+    ("cmd.focus_left_pane", "左ペインにフォーカス"),
+    ("cmd.focus_right_pane", "右ペインにフォーカス"),
+    ("cmd.move_tab_to_other_pane", "タブを反対側のペインへ移動"),
+    ("cmd.close_split", "分割を解除"),
+    ("tab.open_in_right_pane", "右に分割して開く"),
+    ("tab.move_to_other_pane", "反対側のペインへ移動"),
+    ("tab.close", "タブを閉じる"),
+    ("stash.title", "スタッシュ"),
+    ("stash.create", "変更を退避"),
+    ("stash.create_tip", "変更をスタッシュに退避"),
+    ("stash.message_placeholder", "メッセージ（任意）"),
+    ("stash.include_untracked", "未追跡ファイルも含める"),
+    ("stash.create_submit", "退避する"),
+    ("stash.empty", "スタッシュはありません"),
+    ("stash.apply", "適用"),
+    (
+        "stash.apply_tip",
+        "作業ツリーに適用（スタッシュは残ります）",
+    ),
+    ("stash.pop", "Pop"),
+    (
+        "stash.pop_tip",
+        "適用してスタッシュを削除（競合時は残ります）",
+    ),
+    ("stash.drop_tip", "スタッシュを削除"),
+    (
+        "stash.drop_confirm",
+        "{reference} を削除しますか？元に戻せません",
+    ),
+    (
+        "stash.save_first_create",
+        "未保存のタブがあります。先に保存してから退避してください",
+    ),
+    (
+        "stash.save_first_apply",
+        "未保存のタブがあります。先に保存してから適用してください",
+    ),
+    (
+        "stash.list_failed",
+        "スタッシュ一覧を取得できませんでした: {error}",
+    ),
+    ("stash.op_create", "スタッシュ作成"),
+    ("stash.op_apply", "スタッシュ適用"),
+    ("stash.op_drop", "スタッシュ削除"),
     ("cmd.github_gist", "GitHub: Gistに共有"),
     ("cmd.github_issues", "GitHub: Issue / PR一覧"),
     ("settings.file_assoc", "ファイル関連付け"),
@@ -474,6 +520,27 @@ const JA: Table = &[
         "settings.dark_theme_desc",
         "オフでライトテーマ（Windows 11 Fluent風）",
     ),
+    ("settings.accent_color", "アクセント色"),
+    (
+        "settings.accent_color_desc",
+        "ボタン・選択・カーソルなどの色（すぐに切り替わります）",
+    ),
+    ("settings.accent_blue", "青"),
+    ("settings.accent_green", "緑"),
+    ("settings.accent_purple", "紫"),
+    ("settings.accent_pink", "ピンク"),
+    ("settings.accent_orange", "オレンジ"),
+    ("settings.accent_teal", "ティール"),
+    ("settings.accent_custom", "カスタム"),
+    (
+        "settings.accent_custom_hint",
+        "#RRGGBB 形式で入力して Enter（明度は自動調整）",
+    ),
+    ("settings.accent_apply", "適用"),
+    (
+        "settings.accent_invalid",
+        "#RRGGBB 形式で入力してください（例: #7c3aed）",
+    ),
     ("settings.font_size", "フォントサイズ"),
     ("settings.font_size_desc", "エディタの文字サイズ"),
     ("settings.line_numbers_desc", "左端に行番号を表示する"),
@@ -566,6 +633,29 @@ const JA: Table = &[
     ("diff.tab_title_staged", "{name} (ステージ済み差分)"),
     ("diff.readonly", "読み取り専用"),
     ("diff.open_file", "ファイルを開く"),
+    ("image.fit", "フィット"),
+    ("image.fit_tip", "表示領域に合わせる"),
+    ("image.actual_tip", "100%表示"),
+    ("image.zoom_in_tip", "拡大"),
+    ("image.zoom_out_tip", "縮小"),
+    ("image.readonly", "読み取り専用"),
+    (
+        "msg.image_invalid",
+        "画像として開けません（形式が一致しないか、壊れています）: {path}",
+    ),
+    (
+        "msg.image_dimensions_too_large",
+        "画像の寸法が大きすぎるため開けません: {path}",
+    ),
+    ("msg.image_readonly", "画像プレビューは読み取り専用です"),
+    (
+        "dialog_filter.image_files",
+        "画像ファイル (*.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
+    (
+        "dialog_filter.text_and_image_files",
+        "テキスト／画像ファイル (*.txt; *.md; *.log; *.csv; *.json; *.toml; *.rs; *.py; *.ini; *.xml; *.html; *.css; *.js; *.ts; *.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
     ("scm.discard_change", "変更を破棄"),
     ("scm.unstage_change", "ステージを取り消す"),
     ("scm.stage_change", "変更をステージ"),
@@ -715,6 +805,88 @@ const JA: Table = &[
     (
         "gitmsg.branch_list_failed",
         "ブランチ一覧を取得できませんでした: {detail}",
+    ),
+    ("gitmsg.stash_created", "変更をスタッシュに退避しました"),
+    (
+        "gitmsg.stash_created_message",
+        "変更をスタッシュに退避しました: {message}",
+    ),
+    (
+        "gitmsg.stash_applied",
+        "スタッシュを適用しました: {reference}",
+    ),
+    (
+        "gitmsg.stash_popped",
+        "スタッシュを適用して削除しました: {reference}",
+    ),
+    (
+        "gitmsg.stash_dropped",
+        "スタッシュを削除しました: {reference}",
+    ),
+    ("gitmsg.stash_no_changes", "退避する変更がありません"),
+    (
+        "gitmsg.stash_no_changes_hint",
+        "退避する変更がありません（未追跡ファイルだけの場合は「未追跡ファイルも含める」を有効にしてください）",
+    ),
+    (
+        "gitmsg.stash_invalid_reference",
+        "不正なスタッシュ参照です: {reference}",
+    ),
+    (
+        "gitmsg.stash_not_found",
+        "スタッシュが見つかりません（既に削除／適用済みの可能性があります）: {reference}",
+    ),
+    (
+        "gitmsg.stash_stale",
+        "スタッシュ一覧が古くなっています（{reference} の内容が変わりました）。一覧を更新してから再試行してください",
+    ),
+    (
+        "gitmsg.stash_unborn_create",
+        "初回コミット前はスタッシュを作成できません",
+    ),
+    (
+        "gitmsg.stash_unborn_apply",
+        "初回コミット前はスタッシュを適用できません",
+    ),
+    (
+        "gitmsg.stash_message_invalid",
+        "スタッシュのメッセージが長すぎるか、改行・制御文字を含んでいます",
+    ),
+    (
+        "gitmsg.stash_operation_in_progress",
+        "{op}の最中のためスタッシュを操作できません（操作を完了／中止してからにしてください）",
+    ),
+    (
+        "gitmsg.stash_unmerged",
+        "未解決の競合があるためスタッシュを操作できません（競合を解決してからにしてください）",
+    ),
+    (
+        "gitmsg.stash_conflict",
+        "競合が発生したためスタッシュを適用できませんでした。競合マーカーのあるファイルを解決してください（{reference}は削除されずに残っています）",
+    ),
+    (
+        "gitmsg.stash_worktree_conflict",
+        "作業ツリーの変更と競合するためスタッシュを適用できませんでした（変更もスタッシュもそのまま残っています。変更をコミットするか退避してから再試行してください）",
+    ),
+    (
+        "gitmsg.stash_untracked_exists",
+        "未追跡ファイルが既に存在するため、スタッシュ内の未追跡ファイルを復元できませんでした（既存ファイルは上書きされず、スタッシュも残っています。追跡ファイルの変更だけ適用されている場合があります）",
+    ),
+    (
+        "gitmsg.stash_apply_failed",
+        "スタッシュを適用できませんでした（スタッシュは残っています）",
+    ),
+    (
+        "gitmsg.stash_create_failed",
+        "スタッシュを作成できませんでした",
+    ),
+    (
+        "gitmsg.stash_drop_failed",
+        "スタッシュを削除できませんでした",
+    ),
+    (
+        "gitmsg.stash_list_failed",
+        "スタッシュ一覧を取得できませんでした: {detail}",
     ),
     ("gitmsg.staged", "ステージしました: {path}"),
     ("gitmsg.unstaged", "ステージを解除しました: {path}"),
@@ -884,7 +1056,7 @@ const JA: Table = &[
     ("setup.appearance_title", "見た目"),
     (
         "setup.appearance_desc",
-        "テーマとエディタの文字サイズを選んでください。",
+        "テーマ、アクセント色、エディタの文字サイズを選んでください。",
     ),
     ("setup.theme_light", "ライト"),
     ("setup.theme_dark", "ダーク"),
@@ -1136,6 +1308,46 @@ const EN: Table = &[
     ),
     ("branch.not_a_repo", "Open a file inside a Git repository"),
     ("branch.list_failed", "Could not list branches: {error}"),
+    ("cmd.stash_create", "Git: Stash Changes"),
+    ("cmd.split_editor_right", "Split Editor Right"),
+    ("cmd.focus_left_pane", "Focus Left Pane"),
+    ("cmd.focus_right_pane", "Focus Right Pane"),
+    ("cmd.move_tab_to_other_pane", "Move Tab to Other Pane"),
+    ("cmd.close_split", "Close Split"),
+    ("tab.open_in_right_pane", "Open in Right Pane (Split)"),
+    ("tab.move_to_other_pane", "Move to Other Pane"),
+    ("tab.close", "Close Tab"),
+    ("stash.title", "Stashes"),
+    ("stash.create", "Stash changes"),
+    ("stash.create_tip", "Stash your changes"),
+    ("stash.message_placeholder", "Message (optional)"),
+    ("stash.include_untracked", "Include untracked files"),
+    ("stash.create_submit", "Stash"),
+    ("stash.empty", "No stashes"),
+    ("stash.apply", "Apply"),
+    ("stash.apply_tip", "Apply to working tree (stash is kept)"),
+    ("stash.pop", "Pop"),
+    (
+        "stash.pop_tip",
+        "Apply and drop the stash (kept on conflict)",
+    ),
+    ("stash.drop_tip", "Drop stash"),
+    (
+        "stash.drop_confirm",
+        "Drop {reference}? This cannot be undone",
+    ),
+    (
+        "stash.save_first_create",
+        "There are unsaved tabs. Save them before stashing",
+    ),
+    (
+        "stash.save_first_apply",
+        "There are unsaved tabs. Save them before applying",
+    ),
+    ("stash.list_failed", "Could not list stashes: {error}"),
+    ("stash.op_create", "Stash create"),
+    ("stash.op_apply", "Stash apply"),
+    ("stash.op_drop", "Stash drop"),
     ("cmd.github_gist", "GitHub: Share as Gist"),
     ("cmd.github_issues", "GitHub: Issues / PRs"),
     ("settings.file_assoc", "File associations"),
@@ -1353,6 +1565,27 @@ const EN: Table = &[
         "settings.dark_theme_desc",
         "Off for light theme (Windows 11 Fluent style)",
     ),
+    ("settings.accent_color", "Accent Color"),
+    (
+        "settings.accent_color_desc",
+        "Color for buttons, selection, cursor, and more (applies immediately)",
+    ),
+    ("settings.accent_blue", "Blue"),
+    ("settings.accent_green", "Green"),
+    ("settings.accent_purple", "Purple"),
+    ("settings.accent_pink", "Pink"),
+    ("settings.accent_orange", "Orange"),
+    ("settings.accent_teal", "Teal"),
+    ("settings.accent_custom", "Custom"),
+    (
+        "settings.accent_custom_hint",
+        "Enter in #RRGGBB format and press Enter (lightness is adjusted automatically)",
+    ),
+    ("settings.accent_apply", "Apply"),
+    (
+        "settings.accent_invalid",
+        "Enter a color in #RRGGBB format (e.g. #7c3aed)",
+    ),
     ("settings.font_size", "Font Size"),
     ("settings.font_size_desc", "Editor text size"),
     (
@@ -1448,6 +1681,29 @@ const EN: Table = &[
     ("diff.tab_title_staged", "{name} (Staged Diff)"),
     ("diff.readonly", "Read-only"),
     ("diff.open_file", "Open File"),
+    ("image.fit", "Fit"),
+    ("image.fit_tip", "Fit to window"),
+    ("image.actual_tip", "Actual size (100%)"),
+    ("image.zoom_in_tip", "Zoom in"),
+    ("image.zoom_out_tip", "Zoom out"),
+    ("image.readonly", "Read-only"),
+    (
+        "msg.image_invalid",
+        "Cannot open as an image (format mismatch or corrupt): {path}",
+    ),
+    (
+        "msg.image_dimensions_too_large",
+        "Image dimensions are too large to open: {path}",
+    ),
+    ("msg.image_readonly", "Image preview is read-only"),
+    (
+        "dialog_filter.image_files",
+        "Image Files (*.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
+    (
+        "dialog_filter.text_and_image_files",
+        "Text / Image Files (*.txt; *.md; *.log; *.csv; *.json; *.toml; *.rs; *.py; *.ini; *.xml; *.html; *.css; *.js; *.ts; *.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
     ("scm.discard_change", "Discard Change"),
     ("scm.unstage_change", "Unstage Change"),
     ("scm.stage_change", "Stage Change"),
@@ -1594,6 +1850,76 @@ const EN: Table = &[
     (
         "gitmsg.branch_list_failed",
         "Could not list branches: {detail}",
+    ),
+    ("gitmsg.stash_created", "Stashed your changes"),
+    (
+        "gitmsg.stash_created_message",
+        "Stashed your changes: {message}",
+    ),
+    ("gitmsg.stash_applied", "Applied stash: {reference}"),
+    (
+        "gitmsg.stash_popped",
+        "Applied and dropped stash: {reference}",
+    ),
+    ("gitmsg.stash_dropped", "Dropped stash: {reference}"),
+    ("gitmsg.stash_no_changes", "No changes to stash"),
+    (
+        "gitmsg.stash_no_changes_hint",
+        "No changes to stash (if only untracked files changed, enable “Include untracked files”)",
+    ),
+    (
+        "gitmsg.stash_invalid_reference",
+        "Invalid stash reference: {reference}",
+    ),
+    (
+        "gitmsg.stash_not_found",
+        "Stash not found (it may already have been dropped or applied): {reference}",
+    ),
+    (
+        "gitmsg.stash_stale",
+        "The stash list is out of date ({reference} has changed). Refresh the list and try again",
+    ),
+    (
+        "gitmsg.stash_unborn_create",
+        "Cannot create a stash before the first commit",
+    ),
+    (
+        "gitmsg.stash_unborn_apply",
+        "Cannot apply a stash before the first commit",
+    ),
+    (
+        "gitmsg.stash_message_invalid",
+        "The stash message is too long or contains line breaks / control characters",
+    ),
+    (
+        "gitmsg.stash_operation_in_progress",
+        "Cannot operate on stashes while {op} is in progress (finish or abort it first)",
+    ),
+    (
+        "gitmsg.stash_unmerged",
+        "Cannot operate on stashes while there are unresolved conflicts (resolve them first)",
+    ),
+    (
+        "gitmsg.stash_conflict",
+        "Could not apply the stash because of conflicts. Resolve the files with conflict markers ({reference} was not dropped and is still there)",
+    ),
+    (
+        "gitmsg.stash_worktree_conflict",
+        "Could not apply the stash because it conflicts with working tree changes (both your changes and the stash are untouched. Commit or stash your changes and try again)",
+    ),
+    (
+        "gitmsg.stash_untracked_exists",
+        "Could not restore untracked files from the stash because they already exist (existing files were not overwritten and the stash is kept. Tracked changes may already have been applied)",
+    ),
+    (
+        "gitmsg.stash_apply_failed",
+        "Could not apply the stash (the stash is kept)",
+    ),
+    ("gitmsg.stash_create_failed", "Could not create the stash"),
+    ("gitmsg.stash_drop_failed", "Could not drop the stash"),
+    (
+        "gitmsg.stash_list_failed",
+        "Could not list stashes: {detail}",
     ),
     ("gitmsg.staged", "Staged: {path}"),
     ("gitmsg.unstaged", "Unstaged: {path}"),
@@ -1745,7 +2071,7 @@ const EN: Table = &[
     ("setup.appearance_title", "Appearance"),
     (
         "setup.appearance_desc",
-        "Choose a theme and the editor font size.",
+        "Choose a theme, accent color, and the editor font size.",
     ),
     ("setup.theme_light", "Light"),
     ("setup.theme_dark", "Dark"),
@@ -1970,6 +2296,40 @@ const ZH_CN: Table = &[
     ("branch.save_first", "有未保存的标签页。请先保存再切换"),
     ("branch.not_a_repo", "请打开 Git 仓库内的文件"),
     ("branch.list_failed", "无法获取分支列表: {error}"),
+    ("cmd.stash_create", "Git：将更改贮藏"),
+    ("cmd.split_editor_right", "向右拆分编辑器"),
+    ("cmd.focus_left_pane", "聚焦左侧窗格"),
+    ("cmd.focus_right_pane", "聚焦右侧窗格"),
+    ("cmd.move_tab_to_other_pane", "将标签页移到另一窗格"),
+    ("cmd.close_split", "关闭拆分"),
+    ("tab.open_in_right_pane", "在右侧窗格中打开（拆分）"),
+    ("tab.move_to_other_pane", "移到另一窗格"),
+    ("tab.close", "关闭标签页"),
+    ("stash.title", "贮藏"),
+    ("stash.create", "贮藏更改"),
+    ("stash.create_tip", "将更改贮藏起来"),
+    ("stash.message_placeholder", "消息（可选）"),
+    ("stash.include_untracked", "包含未跟踪文件"),
+    ("stash.create_submit", "贮藏"),
+    ("stash.empty", "没有贮藏"),
+    ("stash.apply", "应用"),
+    ("stash.apply_tip", "应用到工作区（保留贮藏）"),
+    ("stash.pop", "Pop"),
+    ("stash.pop_tip", "应用并删除贮藏（冲突时保留）"),
+    ("stash.drop_tip", "删除贮藏"),
+    (
+        "stash.drop_confirm",
+        "要删除 {reference} 吗？此操作无法撤销",
+    ),
+    (
+        "stash.save_first_create",
+        "有未保存的标签页。请先保存再贮藏",
+    ),
+    ("stash.save_first_apply", "有未保存的标签页。请先保存再应用"),
+    ("stash.list_failed", "无法获取贮藏列表: {error}"),
+    ("stash.op_create", "创建贮藏"),
+    ("stash.op_apply", "应用贮藏"),
+    ("stash.op_drop", "删除贮藏"),
     ("cmd.github_gist", "GitHub：分享为 Gist"),
     ("cmd.github_issues", "GitHub：Issue / PR 列表"),
     ("settings.file_assoc", "文件关联"),
@@ -2136,6 +2496,27 @@ const ZH_CN: Table = &[
         "settings.dark_theme_desc",
         "关闭则为浅色主题（Windows 11 Fluent 风格）",
     ),
+    ("settings.accent_color", "强调色"),
+    (
+        "settings.accent_color_desc",
+        "按钮、选区、光标等的颜色（立即生效）",
+    ),
+    ("settings.accent_blue", "蓝色"),
+    ("settings.accent_green", "绿色"),
+    ("settings.accent_purple", "紫色"),
+    ("settings.accent_pink", "粉色"),
+    ("settings.accent_orange", "橙色"),
+    ("settings.accent_teal", "青绿色"),
+    ("settings.accent_custom", "自定义"),
+    (
+        "settings.accent_custom_hint",
+        "以 #RRGGBB 格式输入并按 Enter（明度会自动调整）",
+    ),
+    ("settings.accent_apply", "应用"),
+    (
+        "settings.accent_invalid",
+        "请以 #RRGGBB 格式输入（例如 #7c3aed）",
+    ),
     ("settings.font_size", "字体大小"),
     ("settings.font_size_desc", "编辑器文字大小"),
     ("settings.line_numbers_desc", "在左侧显示行号"),
@@ -2219,6 +2600,29 @@ const ZH_CN: Table = &[
     ("diff.tab_title_staged", "{name}（已暂存差异）"),
     ("diff.readonly", "只读"),
     ("diff.open_file", "打开文件"),
+    ("image.fit", "适应窗口"),
+    ("image.fit_tip", "适应显示区域"),
+    ("image.actual_tip", "实际大小（100%）"),
+    ("image.zoom_in_tip", "放大"),
+    ("image.zoom_out_tip", "缩小"),
+    ("image.readonly", "只读"),
+    (
+        "msg.image_invalid",
+        "无法作为图片打开（格式不符或文件已损坏）: {path}",
+    ),
+    (
+        "msg.image_dimensions_too_large",
+        "图片尺寸过大，无法打开: {path}",
+    ),
+    ("msg.image_readonly", "图片预览为只读"),
+    (
+        "dialog_filter.image_files",
+        "图片文件 (*.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
+    (
+        "dialog_filter.text_and_image_files",
+        "文本／图片文件 (*.txt; *.md; *.log; *.csv; *.json; *.toml; *.rs; *.py; *.ini; *.xml; *.html; *.css; *.js; *.ts; *.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
     ("scm.discard_change", "放弃更改"),
     ("scm.unstage_change", "取消暂存更改"),
     ("scm.stage_change", "暂存更改"),
@@ -2333,6 +2737,58 @@ const ZH_CN: Table = &[
     ),
     ("gitmsg.branch_switch_failed", "无法切换分支: {detail}"),
     ("gitmsg.branch_list_failed", "无法获取分支列表: {detail}"),
+    ("gitmsg.stash_created", "已将更改贮藏"),
+    ("gitmsg.stash_created_message", "已将更改贮藏: {message}"),
+    ("gitmsg.stash_applied", "已应用贮藏: {reference}"),
+    ("gitmsg.stash_popped", "已应用并删除贮藏: {reference}"),
+    ("gitmsg.stash_dropped", "已删除贮藏: {reference}"),
+    ("gitmsg.stash_no_changes", "没有可贮藏的更改"),
+    (
+        "gitmsg.stash_no_changes_hint",
+        "没有可贮藏的更改（如果只有未跟踪文件，请启用「包含未跟踪文件」）",
+    ),
+    (
+        "gitmsg.stash_invalid_reference",
+        "无效的贮藏引用: {reference}",
+    ),
+    (
+        "gitmsg.stash_not_found",
+        "找不到贮藏（可能已被删除或应用）: {reference}",
+    ),
+    (
+        "gitmsg.stash_stale",
+        "贮藏列表已过期（{reference} 的内容已变化）。请刷新列表后重试",
+    ),
+    ("gitmsg.stash_unborn_create", "首次提交前无法创建贮藏"),
+    ("gitmsg.stash_unborn_apply", "首次提交前无法应用贮藏"),
+    (
+        "gitmsg.stash_message_invalid",
+        "贮藏消息过长，或包含换行/控制字符",
+    ),
+    (
+        "gitmsg.stash_operation_in_progress",
+        "正在进行{op}，无法操作贮藏（请先完成或中止该操作）",
+    ),
+    (
+        "gitmsg.stash_unmerged",
+        "存在未解决的冲突，无法操作贮藏（请先解决冲突）",
+    ),
+    (
+        "gitmsg.stash_conflict",
+        "因发生冲突无法应用贮藏。请解决带有冲突标记的文件（{reference} 未被删除，仍然保留）",
+    ),
+    (
+        "gitmsg.stash_worktree_conflict",
+        "因与工作区更改冲突无法应用贮藏（更改和贮藏均保持原样。请先提交或贮藏更改后重试）",
+    ),
+    (
+        "gitmsg.stash_untracked_exists",
+        "因未跟踪文件已存在，无法恢复贮藏中的未跟踪文件（现有文件未被覆盖，贮藏仍然保留。已跟踪文件的更改可能已被应用）",
+    ),
+    ("gitmsg.stash_apply_failed", "无法应用贮藏（贮藏仍然保留）"),
+    ("gitmsg.stash_create_failed", "无法创建贮藏"),
+    ("gitmsg.stash_drop_failed", "无法删除贮藏"),
+    ("gitmsg.stash_list_failed", "无法获取贮藏列表: {detail}"),
     ("gitmsg.staged", "已暂存：{path}"),
     ("gitmsg.unstaged", "已取消暂存：{path}"),
     (
@@ -2460,7 +2916,10 @@ const ZH_CN: Table = &[
     ("setup.skip", "跳过"),
     ("setup.finish", "开始使用"),
     ("setup.appearance_title", "外观"),
-    ("setup.appearance_desc", "请选择主题和编辑器字体大小。"),
+    (
+        "setup.appearance_desc",
+        "请选择主题、强调色和编辑器字体大小。",
+    ),
     ("setup.theme_light", "浅色"),
     ("setup.theme_dark", "深色"),
     ("setup.font_preview", "中文预览 ABC abc 0123"),
@@ -2714,6 +3173,46 @@ const KO: Table = &[
         "branch.list_failed",
         "브랜치 목록을 가져오지 못했습니다: {error}",
     ),
+    ("cmd.stash_create", "Git: 변경 사항 스태시"),
+    ("cmd.split_editor_right", "편집기 오른쪽 분할"),
+    ("cmd.focus_left_pane", "왼쪽 창 포커스"),
+    ("cmd.focus_right_pane", "오른쪽 창 포커스"),
+    ("cmd.move_tab_to_other_pane", "탭을 반대쪽 창으로 이동"),
+    ("cmd.close_split", "분할 닫기"),
+    ("tab.open_in_right_pane", "오른쪽 창에서 열기 (분할)"),
+    ("tab.move_to_other_pane", "반대쪽 창으로 이동"),
+    ("tab.close", "탭 닫기"),
+    ("stash.title", "스태시"),
+    ("stash.create", "변경 사항 스태시"),
+    ("stash.create_tip", "변경 사항을 스태시에 보관"),
+    ("stash.message_placeholder", "메시지(선택)"),
+    ("stash.include_untracked", "추적되지 않은 파일 포함"),
+    ("stash.create_submit", "스태시"),
+    ("stash.empty", "스태시가 없습니다"),
+    ("stash.apply", "적용"),
+    ("stash.apply_tip", "작업 트리에 적용(스태시는 유지됨)"),
+    ("stash.pop", "Pop"),
+    ("stash.pop_tip", "적용하고 스태시 삭제(충돌 시 유지됨)"),
+    ("stash.drop_tip", "스태시 삭제"),
+    (
+        "stash.drop_confirm",
+        "{reference}을(를) 삭제하시겠습니까? 되돌릴 수 없습니다",
+    ),
+    (
+        "stash.save_first_create",
+        "저장되지 않은 탭이 있습니다. 먼저 저장한 뒤 스태시하세요",
+    ),
+    (
+        "stash.save_first_apply",
+        "저장되지 않은 탭이 있습니다. 먼저 저장한 뒤 적용하세요",
+    ),
+    (
+        "stash.list_failed",
+        "스태시 목록을 가져오지 못했습니다: {error}",
+    ),
+    ("stash.op_create", "스태시 생성"),
+    ("stash.op_apply", "스태시 적용"),
+    ("stash.op_drop", "스태시 삭제"),
     ("cmd.github_gist", "GitHub: Gist로 공유"),
     ("cmd.github_issues", "GitHub: Issue / PR 목록"),
     ("settings.file_assoc", "파일 연결"),
@@ -2928,6 +3427,27 @@ const KO: Table = &[
         "settings.dark_theme_desc",
         "끄면 라이트 테마(Windows 11 Fluent 스타일)",
     ),
+    ("settings.accent_color", "강조 색상"),
+    (
+        "settings.accent_color_desc",
+        "버튼, 선택 영역, 커서 등의 색상(바로 전환됩니다)",
+    ),
+    ("settings.accent_blue", "파랑"),
+    ("settings.accent_green", "초록"),
+    ("settings.accent_purple", "보라"),
+    ("settings.accent_pink", "분홍"),
+    ("settings.accent_orange", "주황"),
+    ("settings.accent_teal", "청록"),
+    ("settings.accent_custom", "사용자 지정"),
+    (
+        "settings.accent_custom_hint",
+        "#RRGGBB 형식으로 입력하고 Enter(명도는 자동 조정)",
+    ),
+    ("settings.accent_apply", "적용"),
+    (
+        "settings.accent_invalid",
+        "#RRGGBB 형식으로 입력하세요(예: #7c3aed)",
+    ),
     ("settings.font_size", "글꼴 크기"),
     ("settings.font_size_desc", "편집기 글자 크기"),
     ("settings.line_numbers_desc", "왼쪽에 줄 번호 표시"),
@@ -3017,6 +3537,29 @@ const KO: Table = &[
     ("diff.tab_title_staged", "{name} (스테이지된 차이)"),
     ("diff.readonly", "읽기 전용"),
     ("diff.open_file", "파일 열기"),
+    ("image.fit", "맞춤"),
+    ("image.fit_tip", "표시 영역에 맞추기"),
+    ("image.actual_tip", "실제 크기 (100%)"),
+    ("image.zoom_in_tip", "확대"),
+    ("image.zoom_out_tip", "축소"),
+    ("image.readonly", "읽기 전용"),
+    (
+        "msg.image_invalid",
+        "이미지로 열 수 없습니다 (형식이 다르거나 손상됨): {path}",
+    ),
+    (
+        "msg.image_dimensions_too_large",
+        "이미지 크기가 너무 커서 열 수 없습니다: {path}",
+    ),
+    ("msg.image_readonly", "이미지 미리보기는 읽기 전용입니다"),
+    (
+        "dialog_filter.image_files",
+        "이미지 파일 (*.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
+    (
+        "dialog_filter.text_and_image_files",
+        "텍스트／이미지 파일 (*.txt; *.md; *.log; *.csv; *.json; *.toml; *.rs; *.py; *.ini; *.xml; *.html; *.css; *.js; *.ts; *.png; *.jpg; *.jpeg; *.gif; *.webp; *.bmp; *.svg; *.ico)",
+    ),
     ("scm.discard_change", "변경 버리기"),
     ("scm.unstage_change", "스테이지 취소"),
     ("scm.stage_change", "변경 스테이지"),
@@ -3160,6 +3703,76 @@ const KO: Table = &[
     (
         "gitmsg.branch_list_failed",
         "브랜치 목록을 가져오지 못했습니다: {detail}",
+    ),
+    ("gitmsg.stash_created", "변경 사항을 스태시에 보관했습니다"),
+    (
+        "gitmsg.stash_created_message",
+        "변경 사항을 스태시에 보관했습니다: {message}",
+    ),
+    ("gitmsg.stash_applied", "스태시를 적용했습니다: {reference}"),
+    (
+        "gitmsg.stash_popped",
+        "스태시를 적용하고 삭제했습니다: {reference}",
+    ),
+    ("gitmsg.stash_dropped", "스태시를 삭제했습니다: {reference}"),
+    ("gitmsg.stash_no_changes", "스태시할 변경 사항이 없습니다"),
+    (
+        "gitmsg.stash_no_changes_hint",
+        "스태시할 변경 사항이 없습니다(추적되지 않은 파일만 있다면 「추적되지 않은 파일 포함」을 켜세요)",
+    ),
+    (
+        "gitmsg.stash_invalid_reference",
+        "잘못된 스태시 참조입니다: {reference}",
+    ),
+    (
+        "gitmsg.stash_not_found",
+        "스태시를 찾을 수 없습니다(이미 삭제/적용되었을 수 있습니다): {reference}",
+    ),
+    (
+        "gitmsg.stash_stale",
+        "스태시 목록이 오래되었습니다({reference}의 내용이 바뀌었습니다). 목록을 새로고침한 뒤 다시 시도하세요",
+    ),
+    (
+        "gitmsg.stash_unborn_create",
+        "첫 커밋 전에는 스태시를 만들 수 없습니다",
+    ),
+    (
+        "gitmsg.stash_unborn_apply",
+        "첫 커밋 전에는 스태시를 적용할 수 없습니다",
+    ),
+    (
+        "gitmsg.stash_message_invalid",
+        "스태시 메시지가 너무 길거나 줄바꿈/제어 문자를 포함합니다",
+    ),
+    (
+        "gitmsg.stash_operation_in_progress",
+        "{op} 진행 중이라 스태시를 조작할 수 없습니다(작업을 완료/중단한 뒤에 하세요)",
+    ),
+    (
+        "gitmsg.stash_unmerged",
+        "해결되지 않은 충돌이 있어 스태시를 조작할 수 없습니다(충돌을 해결한 뒤에 하세요)",
+    ),
+    (
+        "gitmsg.stash_conflict",
+        "충돌이 발생해 스태시를 적용하지 못했습니다. 충돌 마커가 있는 파일을 해결하세요({reference}은(는) 삭제되지 않고 남아 있습니다)",
+    ),
+    (
+        "gitmsg.stash_worktree_conflict",
+        "작업 트리 변경 사항과 충돌해 스태시를 적용하지 못했습니다(변경 사항도 스태시도 그대로 남아 있습니다. 변경 사항을 커밋하거나 스태시한 뒤 다시 시도하세요)",
+    ),
+    (
+        "gitmsg.stash_untracked_exists",
+        "추적되지 않은 파일이 이미 있어 스태시 안의 추적되지 않은 파일을 복원하지 못했습니다(기존 파일은 덮어쓰지 않았고 스태시도 남아 있습니다. 추적 파일의 변경만 적용되었을 수 있습니다)",
+    ),
+    (
+        "gitmsg.stash_apply_failed",
+        "스태시를 적용하지 못했습니다(스태시는 남아 있습니다)",
+    ),
+    ("gitmsg.stash_create_failed", "스태시를 만들지 못했습니다"),
+    ("gitmsg.stash_drop_failed", "스태시를 삭제하지 못했습니다"),
+    (
+        "gitmsg.stash_list_failed",
+        "스태시 목록을 가져오지 못했습니다: {detail}",
     ),
     ("gitmsg.staged", "스테이지했습니다: {path}"),
     ("gitmsg.unstaged", "스테이지를 해제했습니다: {path}"),
@@ -3323,7 +3936,7 @@ const KO: Table = &[
     ("setup.appearance_title", "모양"),
     (
         "setup.appearance_desc",
-        "테마와 편집기 글꼴 크기를 선택하세요.",
+        "테마, 강조 색상, 편집기 글꼴 크기를 선택하세요.",
     ),
     ("setup.theme_light", "라이트"),
     ("setup.theme_dark", "다크"),
@@ -3410,6 +4023,28 @@ pub fn apply_language_pref(pref: &str) -> Language {
     language
 }
 
+/// gitクレートの操作名（`operation_in_progress` の戻り値）を現在の言語にする。
+/// 未知の名前はそのまま返す。
+fn localize_operation_name(op: &str) -> &str {
+    match (current_language(), op) {
+        (Language::Japanese, _) => op,
+        (Language::English, "マージ") => "a merge",
+        (Language::English, "リベース") => "a rebase",
+        (Language::English, "リベース／am") => "a rebase/am",
+        (Language::English, "sequencer操作") => "a sequencer operation",
+        (Language::SimplifiedChinese, "マージ") => "合并",
+        (Language::SimplifiedChinese, "リベース") => "变基",
+        (Language::SimplifiedChinese, "リベース／am") => "变基/am",
+        (Language::SimplifiedChinese, "sequencer操作") => "sequencer 操作",
+        (Language::Korean, "マージ") => "병합",
+        (Language::Korean, "リベース") => "리베이스",
+        (Language::Korean, "リベース／am") => "리베이스/am",
+        (Language::Korean, "sequencer操作") => "sequencer 작업",
+        // cherry-pick / revert / bisect は各言語とも英語表記のまま
+        _ => op,
+    }
+}
+
 /// gitクレートが返す日本語メッセージを現在の言語に置き換える。
 ///
 /// gitクレートはUI言語を知らない（依存を増やさない）ため、既知の
@@ -3465,8 +4100,11 @@ pub fn localize_git_message(message: &str) -> String {
             {
                 // detail / error の中身も git メッセージなら再帰的に訳す
                 // （"pullに失敗しました: git pull が失敗しました: …" 等）
+                // op は git クレート側の操作名（マージ等）を訳す
                 let value = if matches!(name, "detail" | "error") {
                     localize_git_message(value)
+                } else if name == "op" {
+                    localize_operation_name(value).to_string()
                 } else {
                     value.to_string()
                 };
@@ -3735,6 +4373,31 @@ mod tests {
                 "作業ツリーの変更を破棄しました（ステージ済み変更は残ります）: src/main.rs"
             ),
             "Discarded worktree changes (staged changes kept): src/main.rs"
+        );
+        // スタッシュ関連（成功・競合・操作中・複数行の詳細はそのまま）
+        assert_eq!(
+            localize_git_message("変更をスタッシュに退避しました: wip"),
+            "Stashed your changes: wip"
+        );
+        assert_eq!(
+            localize_git_message("スタッシュを適用して削除しました: stash@{0}"),
+            "Applied and dropped stash: stash@{0}"
+        );
+        assert_eq!(
+            localize_git_message(
+                "競合が発生したためスタッシュを適用できませんでした。競合マーカーのあるファイルを解決してください（stash@{1}は削除されずに残っています）\nCONFLICT (content): Merge conflict in a.txt"
+            ),
+            "Could not apply the stash because of conflicts. Resolve the files with conflict markers (stash@{1} was not dropped and is still there)\nCONFLICT (content): Merge conflict in a.txt"
+        );
+        assert_eq!(
+            localize_git_message(
+                "マージの最中のためスタッシュを操作できません（操作を完了／中止してからにしてください）"
+            ),
+            "Cannot operate on stashes while a merge is in progress (finish or abort it first)"
+        );
+        assert_eq!(
+            localize_git_message("退避する変更がありません"),
+            "No changes to stash"
         );
         set_language(Language::Japanese);
         assert_eq!(localize_git_message("変更なし"), "変更なし");

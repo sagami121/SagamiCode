@@ -2,18 +2,22 @@
 
 //! SagamiCode — git連動のメモ帳／軽量コードエディタ。Rust + GPUI、自前UI。
 
+mod accent;
 mod anim;
 mod branch_ui;
 mod explorer;
 mod file_assoc;
 mod file_dialog;
 mod github_ui;
+mod image_tab;
 mod minimap;
 mod palette;
 mod preview;
 mod project;
 mod scrollbar;
 mod setup_ui;
+mod split;
+mod stash_ui;
 mod terminal_panel;
 mod titlebar;
 mod tooltip;
@@ -196,6 +200,11 @@ struct PanelDrag {
 struct TabDrag {
     /// ドラッグ中タブの安定ID（ドラッグ中にタブが閉じられた場合の照合用）
     id: u64,
+    /// ドラッグ中タブの所属ペイン（並び替えはペイン内だけ）
+    pane: usize,
+    /// そのペインのタブバーの左端X（ウィンドウ座標。マウス位置を
+    /// タブバー内の相対座標へ直すため）
+    bar_left: f32,
     /// ドラッグ中タブの現在のindex（並び替えのたびに更新される）
     index: usize,
     /// マウスダウン位置（px）
@@ -299,7 +308,32 @@ struct Palette {
 }
 
 impl Palette {
-    fn for_dark(dark: bool) -> Self {
+    /// アクセント色（プリセットID or `#rrggbb`）を反映したパレット。
+    /// accent / button / button_hover / selection がアクセント系で、
+    /// ボタン・選択・カーソル・バッジ・トグル・チップ等はすべて
+    /// この4色経由なので、ここを差し替えるだけで全体に反映される。
+    fn for_dark_accent(dark: bool, accent_color: &str) -> Self {
+        let mut palette = Self::base_for_dark(dark);
+        let colors = accent::colors_for(accent_color, dark);
+        palette.accent = colors.accent;
+        palette.button = colors.button;
+        palette.button_hover = colors.button_hover;
+        // 既定の青は従来の選択色をそのまま使う（見た目を変えない）。
+        // 他の色はエディタ背景にアクセントを混ぜて選択色を作る
+        if accent_color != "blue"
+            && (accent::preset(accent_color).is_some()
+                || config::parse_accent_hex(accent_color).is_some())
+        {
+            palette.selection = if dark {
+                anim::blend_rgb(palette.editor, colors.button, 0.62)
+            } else {
+                anim::blend_rgb(palette.editor, colors.accent, 0.20)
+            };
+        }
+        palette
+    }
+
+    fn base_for_dark(dark: bool) -> Self {
         if dark {
             Self {
                 bg: 0x202020,
@@ -416,6 +450,17 @@ struct Tab {
     disk_hash: Option<u64>,
     /// diffタブならその状態（読み取り専用、pathはNone）
     diff_tab: Option<DiffTabState>,
+    /// 画像プレビュータブならその状態（読み取り専用、bufferは空のまま）
+    image_tab: Option<image_tab::ImageTabState>,
+    /// 所属ペイン（0=左、1=右）。分割していないときは全タブ0。
+    pane: usize,
+    /// 同一文書の複製タブ同士を結ぶID（分割で複製したタブは元の値を共有し、
+    /// 編集・保存を同期する）。0は未採番で、normalize_panes が tab id を入れる。
+    sync_id: u64,
+    /// 同期済みのバッファ個体IDと版番号（他ペインの複製へ伝播済みの状態）。
+    /// 0は未初期化。
+    synced_buffer_id: u64,
+    synced_version: u64,
 }
 
 /// ファイルを開くときの復元オプション（セッション復元用）。
@@ -465,6 +510,11 @@ impl Tab {
             has_bom: false,
             disk_hash: None,
             diff_tab: None,
+            image_tab: None,
+            pane: 0,
+            sync_id: 0,
+            synced_buffer_id: 0,
+            synced_version: 0,
         }
     }
 
@@ -505,6 +555,15 @@ impl Tab {
         self.diff_tab.is_some()
     }
 
+    fn is_image(&self) -> bool {
+        self.image_tab.is_some()
+    }
+
+    /// 読み取り専用タブか（diff／画像プレビュー）。
+    fn is_readonly(&self) -> bool {
+        self.is_diff() || self.is_image()
+    }
+
     /// Markdownファイルか（拡張子判定）。
     fn is_markdown(&self) -> bool {
         self.path
@@ -533,6 +592,10 @@ enum FocusTarget {
     NewProject,
     /// ブランチダイアログの新規ブランチ名入力欄
     BranchName,
+    /// ソース管理パネルのスタッシュメッセージ欄
+    StashMessage,
+    /// 設定／セットアップのアクセント色カスタム入力欄（#RRGGBB）
+    AccentColor,
 }
 
 /// メニューバーのメニュー種別。
@@ -590,6 +653,12 @@ enum MenuAction {
     ToggleIndentGuides,
     ToggleTerminal,
     NewTerminal,
+    /// 現在のタブを反対側のペインへ複製（分割）
+    SplitEditor,
+    FocusLeftPane,
+    FocusRightPane,
+    MoveTabToOtherPane,
+    CloseSplit,
     CommandPalette,
     FilePalette,
     GithubGist,
@@ -606,6 +675,10 @@ struct ScmState {
     status: git::RepoStatus,
     log: Vec<git::LogEntry>,
     log_error: Option<String>,
+    /// スタッシュ一覧（新しい順）
+    stashes: Vec<git::StashEntry>,
+    /// スタッシュ一覧の取得失敗（パネル内表示用）
+    stash_list_error: Option<String>,
 }
 
 /// diffタブの状態（読み取り専用）。
@@ -928,7 +1001,20 @@ impl HighlightCache {
 struct NoteApp {
     config: Config,
     tabs: Vec<Tab>,
+    /// フォーカスペインのアクティブタブindex。
+    /// 既存の編集・検索・IME等はすべてこのタブに対して動く。
+    /// 分割描画時はペインごとに一時的に切り替えて要素を構築する。
     active: usize,
+    /// フォーカス中のペイン（0=左、1=右）
+    focused_pane: usize,
+    /// ペインごとのアクティブタブ（安定ID。右ペインが無ければ None）
+    pane_active: [Option<u64>; 2],
+    /// 分割時の左ペイン幅の割合（0.15〜0.85）
+    split_ratio: f32,
+    /// 分割境界のドラッグ状態
+    split_drag: Option<split::SplitDrag>,
+    /// タブ右クリックメニュー（表示位置、対象タブの安定ID）
+    tab_context: Option<(Point<Pixels>, u64)>,
     untitled_counter: usize,
     focus: FocusHandle,
     target: FocusTarget,
@@ -948,7 +1034,8 @@ struct NoteApp {
     /// エクスプローラーの状態（ルート・展開・キャッシュ等）
     explorer: explorer::ExplorerState,
     /// Markdownプレビューのスクロール位置
-    md_scroll: gpui::ScrollHandle,
+    /// Markdownプレビューのスクロール位置（ペインごと）
+    md_scroll: [gpui::ScrollHandle; 2],
     /// ソース管理パネルのスクロール位置（スクロールバー表示用）
     scm_scroll: gpui::ScrollHandle,
     /// 履歴パネルのスクロール位置（スクロールバー表示用）
@@ -959,13 +1046,13 @@ struct NoteApp {
     commit_preview_scroll: gpui::ScrollHandle,
     /// スクロールバーのつまみをドラッグ中か
     scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
-    /// Markdownパース結果キャッシュ（バッファID・版番号・パス・タイトルで判定）
+    /// Markdownパース結果キャッシュ（ペインごと。バッファID・版番号・パス・タイトルで判定）
     md_cache: std::cell::RefCell<
-        Option<(
+        [Option<(
             (u64, u64, String, String),
             std::rc::Rc<Vec<markdown::Block>>,
             Instant,
-        )>,
+        )>; 2],
     >,
     /// ソース管理パネルのスナップショット（None=リポジトリなし／未取得）
     scm: Option<ScmState>,
@@ -1027,8 +1114,8 @@ struct NoteApp {
     mouse_selecting: bool,
     /// パネル境界をドラッグ中か（幅変更中）
     panel_drag: Option<PanelDrag>,
-    /// エディタ領域のbounds（マウス→カーソル位置変換用、canvasで更新）
-    editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// エディタ領域のbounds（ペインごと。マウス→カーソル位置変換用、canvasで更新）
+    editor_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// 直近のウィンドウ高さ（表示行数の見積もり用）
     viewport_height: f32,
     /// コマンドパレット／ファイル検索（開いているときだけ Some）
@@ -1065,15 +1152,15 @@ struct NoteApp {
     /// アニメーション用ティッカーが動いているか
     anim_ticker_running: bool,
     /// ハイライトの行開始状態キャッシュ（チェックポイント＋表示ウィンドウ）
-    highlight_cache: std::cell::RefCell<Option<HighlightCache>>,
+    highlight_cache: std::cell::RefCell<[Option<HighlightCache>; 2]>,
     /// ミニマップの描画データ／マーカーのキャッシュ
-    minimap_cache: std::cell::RefCell<Option<MinimapCache>>,
+    minimap_cache: std::cell::RefCell<[Option<MinimapCache>; 2]>,
     /// 折り返しレイアウトのキャッシュ（キー, 累積視覚行数）
-    wrap_layout_cache: std::cell::RefCell<Option<((u64, u64, i32), Rc<Vec<usize>>)>>,
-    /// ミニマップ領域のbounds（クリック位置→行変換用、canvasで更新）
-    minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// ミニマップのシェイプ済み行（canvasのpaint側で更新する）
-    minimap_shaped: Rc<std::cell::RefCell<Option<MinimapShaped>>>,
+    wrap_layout_cache: std::cell::RefCell<[Option<((u64, u64, i32), Rc<Vec<usize>>)>; 2]>,
+    /// ミニマップ領域のbounds（ペインごと。クリック位置→行変換用、canvasで更新）
+    minimap_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
+    /// ミニマップのシェイプ済み行（ペインごと。canvasのpaint側で更新する）
+    minimap_shaped: [Rc<std::cell::RefCell<Option<MinimapShaped>>>; 2],
     /// ミニマップをドラッグ中か（枠先頭からの掴み位置オフセットpx）
     minimap_drag: Option<f32>,
     /// 直近のウィンドウ幅（タブ幅の計算用）
@@ -1122,8 +1209,22 @@ struct NoteApp {
     /// 認証コードをコピー済みか（ダイアログのボタン表示用）
     github_code_copied: bool,
     branch_dialog: Option<branch_ui::BranchDialog>,
+    /// スタッシュ退避フォームを開いているか（ソース管理パネル内）
+    stash_form_open: bool,
+    /// スタッシュメッセージ入力（IME対象）
+    stash_message: String,
+    /// 退避時に未追跡ファイルも含めるか
+    stash_include_untracked: bool,
+    /// スタッシュ操作の失敗理由（競合詳細含む。セクション内に表示）
+    stash_error: Option<String>,
+    /// 削除確認中のスタッシュ（参照, ハッシュ）
+    stash_drop_confirm: Option<(String, String)>,
     /// 初回起動セットアップ（ウェルカムウィザード。表示中だけ Some）
     setup: Option<setup_ui::SetupState>,
+    /// アクセント色カスタム入力欄の文字列（IME対象、未適用でも保持する）
+    accent_input: String,
+    /// カスタム入力が不正だった（エラー表示用。入力し直すと消える）
+    accent_input_error: bool,
     /// コミット作者アバターのキャッシュ（メール小文字→画像。
     /// Noneは取得中／失敗で頭文字丸表示）
     github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
@@ -1153,10 +1254,21 @@ impl NoteApp {
         let show_scm = config.show_source_control && !config.show_explorer;
         let show_explorer = config.show_explorer;
         let encoding = Encoding::from_name(&config.save_encoding).unwrap_or(Encoding::Utf8);
+        // カスタム色が設定済みなら入力欄にも表示しておく
+        let accent_input = if config.accent_color.starts_with('#') {
+            config.accent_color.clone()
+        } else {
+            String::new()
+        };
         let mut app = Self {
             config,
             tabs: vec![Tab::new_untitled(1, encoding)],
             active: 0,
+            focused_pane: 0,
+            pane_active: [None, None],
+            split_ratio: 0.5,
+            split_drag: None,
+            tab_context: None,
             untitled_counter: 1,
             focus: cx.focus_handle(),
             target: FocusTarget::Editor,
@@ -1169,13 +1281,13 @@ impl NoteApp {
             show_scm,
             show_explorer,
             explorer: explorer::ExplorerState::default(),
-            md_scroll: gpui::ScrollHandle::new(),
+            md_scroll: [gpui::ScrollHandle::new(), gpui::ScrollHandle::new()],
             scm_scroll: gpui::ScrollHandle::new(),
             history_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
             commit_preview_scroll: gpui::ScrollHandle::new(),
             scrollbar_drag: None,
-            md_cache: std::cell::RefCell::new(None),
+            md_cache: std::cell::RefCell::new([None, None]),
             scm: None,
             scm_loading: false,
             scm_stale: true,
@@ -1211,7 +1323,10 @@ impl NoteApp {
             caret_activity: Instant::now(),
             mouse_selecting: false,
             panel_drag: None,
-            editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            editor_bounds: [
+                Rc::new(Cell::new(Bounds::default())),
+                Rc::new(Cell::new(Bounds::default())),
+            ],
             viewport_height: 700.0,
             palette_state: None,
             palette_generation: 0,
@@ -1236,11 +1351,17 @@ impl NoteApp {
             hover_anims: HashMap::new(),
             toggle_anims: HashMap::new(),
             anim_ticker_running: false,
-            highlight_cache: std::cell::RefCell::new(None),
-            minimap_cache: std::cell::RefCell::new(None),
-            wrap_layout_cache: std::cell::RefCell::new(None),
-            minimap_bounds: Rc::new(Cell::new(Bounds::default())),
-            minimap_shaped: Rc::new(std::cell::RefCell::new(None)),
+            highlight_cache: std::cell::RefCell::new([None, None]),
+            minimap_cache: std::cell::RefCell::new([None, None]),
+            wrap_layout_cache: std::cell::RefCell::new([None, None]),
+            minimap_bounds: [
+                Rc::new(Cell::new(Bounds::default())),
+                Rc::new(Cell::new(Bounds::default())),
+            ],
+            minimap_shaped: [
+                Rc::new(std::cell::RefCell::new(None)),
+                Rc::new(std::cell::RefCell::new(None)),
+            ],
             minimap_drag: None,
             viewport_width: 1280.0,
             tab_drag: None,
@@ -1264,7 +1385,14 @@ impl NoteApp {
             github_login_error: None,
             github_code_copied: false,
             branch_dialog: None,
+            stash_form_open: false,
+            stash_message: String::new(),
+            stash_include_untracked: false,
+            stash_error: None,
+            stash_drop_confirm: None,
             setup: show_setup.then(setup_ui::SetupState::new),
+            accent_input,
+            accent_input_error: false,
             github_avatar_cache: std::collections::HashMap::new(),
             md_image_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         };
@@ -1327,7 +1455,47 @@ impl NoteApp {
     }
 
     fn palette(&self) -> Palette {
-        Palette::for_dark(self.config.dark)
+        Palette::for_dark_accent(self.config.dark, &self.config.accent_color)
+    }
+
+    /// アクセント色を選ぶ（プリセットID or `#rrggbb`）。即時反映＋保存。
+    fn set_accent_color(&mut self, value: &str) {
+        if let Some(normalized) = config::normalize_accent_color(value) {
+            self.config.accent_color = normalized;
+            self.accent_input_error = false;
+            // プリセット選択時は入力欄のフォーカスを外す
+            // （カスタム適用時は入力欄に留まってよいので呼び出し側で戻す）
+            if self.target == FocusTarget::AccentColor {
+                self.target = FocusTarget::Editor;
+            }
+            self.save_config();
+        }
+    }
+
+    /// カスタム入力欄の文字列をアクセント色として適用する。
+    /// 不正な形式ならエラー表示にして現在の色は変えない。
+    fn apply_accent_input(&mut self) {
+        match config::normalize_accent_color(&self.accent_input) {
+            // プリセット名を打った場合も受け付けるが、保存は正規化後の値
+            Some(normalized) if normalized.starts_with('#') => {
+                self.accent_input = normalized.clone();
+                self.set_accent_color(&normalized);
+                // 適用後も入力欄に留まる（続けて色を変えられるように）
+                self.target = FocusTarget::AccentColor;
+            }
+            Some(normalized) => {
+                self.set_accent_color(&normalized);
+            }
+            None => {
+                self.accent_input_error = true;
+            }
+        }
+    }
+
+    /// アクセント色入力欄が実際に表示されているか
+    /// （設定／セットアップが閉じたら背後のエディタ入力に戻す）。
+    fn accent_input_active(&self) -> bool {
+        self.target == FocusTarget::AccentColor && (self.show_settings || self.setup.is_some())
     }
 
     fn tab(&self) -> &Tab {
@@ -1412,7 +1580,7 @@ impl NoteApp {
 
     /// 折り返し表示が有効か（diffタブは従来の横スクロールのまま）。
     fn wrap_enabled(&self) -> bool {
-        self.config.word_wrap && !self.tab().is_diff()
+        self.config.word_wrap && !self.tab().is_readonly()
     }
 
     /// 折り返し表示を切り替える。スクロール位置を整合させて保存する。
@@ -1440,18 +1608,19 @@ impl NoteApp {
     /// スクロールバー分の余白を引く。bounds未確定の初回は
     /// ウィンドウ幅からの概算（次のフレームで正しくなる）。
     fn wrap_budget_px(&self) -> f32 {
-        let bounds_width = f32::from(self.editor_bounds.get().size.width);
+        let bounds_width = f32::from(self.editor_bounds[self.tab().pane].get().size.width);
         let editor_width = if bounds_width > 0.0 {
             bounds_width
         } else {
-            // パネル類を引いた概算
-            let panel = if self.show_scm || self.show_explorer {
+            // ペイン幅からミニマップ分を引いた概算
+            // （分割していないときはパネル分も引く）
+            let panel = if !self.is_split() && (self.show_scm || self.show_explorer) {
                 self.panel_width()
             } else {
                 0.0
             };
             let minimap = if self.config.show_minimap { 88.0 } else { 0.0 };
-            (self.viewport_width - panel - minimap).max(200.0)
+            (self.pane_width_px(self.tab().pane) - panel - minimap).max(200.0)
         };
         (editor_width - self.gutter_width() - 16.0).max(40.0)
     }
@@ -1545,7 +1714,7 @@ impl NoteApp {
         let tab = self.tab();
         let budget = self.wrap_budget_px();
         let key = (tab.buffer.id(), tab.buffer.version(), budget.round() as i32);
-        if let Some((cached_key, layout)) = &*self.wrap_layout_cache.borrow()
+        if let Some((cached_key, layout)) = &self.wrap_layout_cache.borrow()[tab.pane]
             && *cached_key == key
         {
             return layout.clone();
@@ -1573,7 +1742,7 @@ impl NoteApp {
             cumulative.push(total);
         }
         let layout = Rc::new(cumulative);
-        *self.wrap_layout_cache.borrow_mut() = Some((key, layout.clone()));
+        self.wrap_layout_cache.borrow_mut()[tab.pane] = Some((key, layout.clone()));
         layout
     }
 
@@ -1764,12 +1933,22 @@ impl NoteApp {
     /// 現在タブの文字コードを切り替える。変われば未保存扱いにし、
     /// 損失が出る場合はその場で警告する（保存時にもブロックする）。
     fn set_tab_encoding(&mut self, encoding: Encoding) {
-        if self.tab().is_diff() || self.tab().loading {
+        if self.tab().is_readonly() || self.tab().loading {
             return;
         }
         if self.tab().encoding != encoding {
             self.tab_mut().encoding = encoding;
             self.tab_mut().dirty = true;
+            // 同一文書の複製タブにも文字コードと未保存状態を揃える
+            let sync_id = self.tab().sync_id;
+            if sync_id != 0 {
+                for tab in &mut self.tabs {
+                    if tab.sync_id == sync_id && !tab.is_readonly() {
+                        tab.encoding = encoding;
+                        tab.dirty = true;
+                    }
+                }
+            }
             let text = self.tab().buffer.text();
             self.status = if encoding_would_lose(&text, encoding) {
                 tf(
@@ -1882,13 +2061,15 @@ impl NoteApp {
         }
     }
 
-    /// 現在のタブ幅一覧（タイトルから計算し、はみ出す場合は縮める）。
+    /// 指定ペインのタブ幅一覧（タイトルから計算し、はみ出す場合は縮める）。
+    /// 戻り値は `pane_indices(pane)` と同じ順序。
     /// 描画とドラッグ判定で同じジオメトリを使うため、ここで一元化する。
-    fn tab_widths(&self) -> Vec<f32> {
+    fn tab_widths(&self, pane: usize) -> Vec<f32> {
         let natural: Vec<f32> = self
-            .tabs
+            .pane_indices(pane)
             .iter()
-            .map(|tab| {
+            .map(|&index| {
+                let tab = &self.tabs[index];
                 let title = tab.display_title();
                 // 実測値があればそれを、なければ文字種ごとの概算を使う
                 match self.tab_title_px.get(&tab.id) {
@@ -1899,7 +2080,7 @@ impl NoteApp {
                 }
             })
             .collect();
-        fit_tab_widths(&natural, self.viewport_width)
+        fit_tab_widths(&natural, self.pane_width_px(pane))
     }
 
     /// タブタイトルの実描画幅をシェイプして計測し、描画用ラベルを決める
@@ -1947,8 +2128,15 @@ impl NoteApp {
             }
         }
         // 確定したタブ幅に対して、ラベルが収まるか判定して省略する
-        let widths = self.tab_widths();
-        for (tab, width) in self.tabs.iter().zip(&widths) {
+        // （タブ幅はペインごとに決まる）
+        let mut width_by_id: HashMap<u64, f32> = HashMap::new();
+        for pane in 0..2 {
+            for (index, width) in self.pane_indices(pane).iter().zip(self.tab_widths(pane)) {
+                width_by_id.insert(self.tabs[*index].id, width);
+            }
+        }
+        for tab in &self.tabs {
+            let width = &width_by_id.get(&tab.id).copied().unwrap_or(90.0);
             let title = tab.display_title();
             let title_px = match self.tab_title_px.get(&tab.id) {
                 Some((cached, px)) if *cached == title => *px,
@@ -1980,18 +2168,23 @@ impl NoteApp {
     }
 
     /// タブを `from` から `to` へ移動し、indexを保持する状態を追従させる。
+    /// 並び替えは同じペイン内だけ（ペイン間移動はメニュー／パレットで行う）。
     fn reorder_tab(&mut self, from: usize, to: usize) {
         if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
             return;
         }
+        let pane = self.tabs[from].pane;
+        if self.tabs[to].pane != pane {
+            return;
+        }
         // ずれるタブのスライドアニメーション用に、移動前の左位置を控える
-        let widths = self.tab_widths();
+        let widths = self.tab_widths(pane);
         let old_lefts = tab_lefts(&widths);
         let old_left_by_id: HashMap<u64, f32> = self
-            .tabs
+            .pane_indices(pane)
             .iter()
             .zip(&old_lefts)
-            .map(|(tab, left)| (tab.id, *left))
+            .map(|(&index, left)| (self.tabs[index].id, *left))
             .collect();
         let dragged_id = self.tabs[from].id;
         let tab = self.tabs.remove(from);
@@ -2004,9 +2197,10 @@ impl NoteApp {
             *anim_to = remap_tab_index(*anim_to, from, to);
         }
         if self.animations_enabled() {
-            let widths = self.tab_widths();
+            let widths = self.tab_widths(pane);
             let new_lefts = tab_lefts(&widths);
-            for (tab, new_left) in self.tabs.iter().zip(&new_lefts) {
+            for (&index, new_left) in self.pane_indices(pane).iter().zip(&new_lefts) {
+                let tab = &self.tabs[index];
                 if tab.id == dragged_id {
                     continue;
                 }
@@ -2048,6 +2242,8 @@ impl NoteApp {
             return;
         };
         let grab_offset = drag.grab_offset;
+        let bar_left = drag.bar_left;
+        let pane = drag.pane;
         let was_active = drag.active;
         if !was_active && (x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
             return;
@@ -2057,13 +2253,16 @@ impl NoteApp {
             drag.active = true;
             drag.index = index;
         }
-        let widths = self.tab_widths();
-        if index >= widths.len() {
+        // ジオメトリはペイン内の位置で判定する
+        let indices = self.pane_indices(pane);
+        let Some(position) = indices.iter().position(|&i| i == index) else {
             self.tab_drag = None;
             return;
-        }
-        let visual_left = tab_drag_visual_left(&widths, index, x, grab_offset);
-        let target = tab_drag_target(&widths, index, visual_left);
+        };
+        let widths = self.tab_widths(pane);
+        let visual_left = tab_drag_visual_left(&widths, position, x - bar_left, grab_offset);
+        let target_position = tab_drag_target(&widths, position, visual_left);
+        let target = indices[target_position];
         if target != index {
             self.reorder_tab(index, target);
             if let Some(drag) = &mut self.tab_drag {
@@ -2079,6 +2278,8 @@ impl NoteApp {
             return;
         }
         self.active = index;
+        self.focused_pane = self.tabs[index].pane;
+        self.pane_active[self.focused_pane] = Some(self.tabs[index].id);
         self.target = FocusTarget::Editor;
         self.close_history();
         self.open_menu = None;
@@ -2488,7 +2689,7 @@ impl NoteApp {
             // 閉じる（アニメーションが終わるまで表示を残す）
             self.config.show_source_control = false;
             self.save_config();
-            if self.target == FocusTarget::Commit {
+            if matches!(self.target, FocusTarget::Commit | FocusTarget::StashMessage) {
                 self.target = FocusTarget::Editor;
             }
             if self.animations_enabled() {
@@ -2550,7 +2751,7 @@ impl NoteApp {
         self.left_panel_closing = false;
         self.config.show_explorer = true;
         self.config.show_source_control = false;
-        if self.target == FocusTarget::Commit {
+        if matches!(self.target, FocusTarget::Commit | FocusTarget::StashMessage) {
             self.target = FocusTarget::Editor;
         }
         self.ensure_explorer_root(cx);
@@ -2621,7 +2822,7 @@ impl NoteApp {
 
     /// 行操作（複製・移動・コメント・削除・挿入）を実行する。
     fn line_op(&mut self, action: MenuAction) {
-        if self.tab().loading || self.tab().is_diff() {
+        if self.tab().loading || self.tab().is_readonly() {
             return;
         }
         self.target = FocusTarget::Editor;
@@ -2827,8 +3028,11 @@ impl NoteApp {
     fn new_tab(&mut self) {
         let number = self.next_untitled_number();
         let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
-        self.tabs.push(Tab::new_untitled(number, encoding));
+        let mut tab = Tab::new_untitled(number, encoding);
+        tab.pane = self.focused_pane;
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.pane_active[self.focused_pane] = Some(self.tabs[self.active].id);
         self.target = FocusTarget::Editor;
         self.scm_stale = true;
     }
@@ -2878,10 +3082,37 @@ impl NoteApp {
                 Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
             self.tabs.push(Tab::new_untitled(number, encoding));
             self.active = 0;
+            self.focused_pane = 0;
+            self.pane_active = [Some(self.tabs[0].id), None];
+        } else if was_active {
+            // 同じペインの隣のタブへ移る（ペインが空になれば反対側へ。
+            // 分割解除自体は normalize_panes が行う）
+            let same_pane: Vec<usize> = self.pane_indices(closed.pane);
+            self.active = if let Some(&next) = same_pane
+                .iter()
+                .find(|&&i| i >= index)
+                .or_else(|| same_pane.last())
+            {
+                next
+            } else {
+                self.pane_active_index(1 - closed.pane).unwrap_or(0)
+            };
+            self.focused_pane = self.tabs[self.active].pane;
+            self.pane_active[self.focused_pane] = Some(self.tabs[self.active].id);
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
+        }
+        // 閉じたタブがペインのアクティブだった場合は付け替える
+        for pane in 0..2 {
+            if self.pane_active[pane] == Some(closed.id) {
+                self.pane_active[pane] = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.pane == pane)
+                    .map(|tab| tab.id);
+            }
         }
         if was_active {
             self.close_history();
@@ -2949,6 +3180,11 @@ impl NoteApp {
             self.status = tf("msg.already_open", &[("path", &path.display().to_string())]);
             return true;
         }
+        // 画像拡張子は画像プレビュータブで開く（マジックバイト確認は
+        // 読み込み側で行い、不一致ならタブを閉じて拒否する）。
+        // セッションの未保存テキストが付いていても画像として開く
+        // （画像タブは未保存状態にならないため、通常は起こらない）。
+        let image_kind = image_tab::kind_for_path(&path);
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2971,7 +3207,7 @@ impl NoteApp {
             scroll_sub: 0,
             git: None,
             diff: HashMap::new(),
-            loading: opts.dirty_text.is_none(),
+            loading: opts.dirty_text.is_none() || image_kind.is_some(),
             git_seq: 0,
             md_mode: MdMode::Edit,
             disk_stamp: file_stamp(&path),
@@ -2982,16 +3218,27 @@ impl NoteApp {
             has_bom: false,
             disk_hash: None,
             diff_tab: None,
+            image_tab: image_kind.map(image_tab::ImageTabState::new),
+            pane: 0,
+            sync_id: 0,
+            synced_buffer_id: 0,
+            synced_version: 0,
         };
-        let has_dirty_text = opts.dirty_text.is_some();
-        if let Some(text) = opts.dirty_text.take() {
+        let has_dirty_text = opts.dirty_text.is_some() && image_kind.is_none();
+        if has_dirty_text && let Some(text) = opts.dirty_text.take() {
             // セッション復元の未保存内容（ファイルは読まない）
             tab.buffer = Buffer::from_string(text);
             tab.buffer.set_cursor(opts.cursor, false);
             tab.dirty = true;
         }
-        // 空の無題タブ1枚だけなら置き換える
-        let index = if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
+        // フォーカスペインで開く
+        tab.pane = self.focused_pane;
+        // 空の無題タブ1枚だけなら置き換える（diff／画像タブは置き換えない）
+        let index = if self.tabs.len() == 1
+            && self.tabs[0].path.is_none()
+            && !self.tabs[0].dirty
+            && !self.tabs[0].is_readonly()
+        {
             self.tabs[0] = tab;
             self.active = 0;
             0
@@ -3000,6 +3247,7 @@ impl NoteApp {
             self.active = self.tabs.len() - 1;
             self.tabs.len() - 1
         };
+        self.pane_active[self.focused_pane] = Some(self.tabs[index].id);
         self.config.push_recent(&path.to_string_lossy());
         self.save_config();
         self.target = FocusTarget::Editor;
@@ -3011,6 +3259,61 @@ impl NoteApp {
         }
         self.status = tf("msg.loading_path", &[("path", &path.display().to_string())]);
         let tab_id = self.tabs[index].id;
+        if let Some(kind) = image_kind {
+            // 画像の読み込み・デコード検証・縮小はバックグラウンドで行う
+            self.tabs[index].image_tab.as_mut().unwrap().seq += 1;
+            let seq = self.tabs[index].image_tab.as_ref().unwrap().seq;
+            let load_path = path.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { image_tab::read_image_file(&load_path, kind) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(index) = this.tab_index_by_id(tab_id) else {
+                        return;
+                    };
+                    if !this.tabs[index].loading
+                        || this.tabs[index]
+                            .image_tab
+                            .as_ref()
+                            .is_none_or(|state| state.seq != seq)
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(loaded) => {
+                            let tab = &mut this.tabs[index];
+                            tab.loading = false;
+                            tab.disk_stamp = loaded.stamp;
+                            tab.disk_hash = Some(loaded.hash);
+                            tab.deleted_notified = false;
+                            if let Some(state) = &mut tab.image_tab {
+                                state.image = Some(loaded.image);
+                                state.width = loaded.width;
+                                state.height = loaded.height;
+                                state.file_size = loaded.file_size;
+                                state.error = None;
+                            }
+                            this.status =
+                                tf("msg.opened", &[("path", &path.display().to_string())]);
+                            this.refresh_tab_git(index, cx);
+                            if this.show_scm {
+                                this.refresh_scm(cx);
+                            }
+                        }
+                        Err(message) => {
+                            // 開けなかったプレースホルダタブを取り除く
+                            this.do_close_tab(index);
+                            this.status = message;
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return true;
+        }
         let load_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -3076,6 +3379,7 @@ impl NoteApp {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        let tab_id = tab.id;
         let Some(path) = tab.path.clone() else {
             tab.git = None;
             tab.diff.clear();
@@ -3084,7 +3388,7 @@ impl NoteApp {
         tab.git_seq += 1;
         let seq = tab.git_seq;
         let line_count = tab.buffer.line_count();
-        let want_diff = line_count <= 50_000;
+        let want_diff = line_count <= 50_000 && !tab.is_image();
         let git_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -3095,7 +3399,7 @@ impl NoteApp {
                 if let Some(tab) = this
                     .tabs
                     .iter_mut()
-                    .find(|t| t.path.as_ref() == Some(&path) && t.git_seq == seq)
+                    .find(|t| t.id == tab_id && t.git_seq == seq)
                 {
                     match result {
                         Some((info, diff)) => {
@@ -3188,6 +3492,13 @@ impl NoteApp {
         let Some(tab) = self.tabs.get(index) else {
             return false;
         };
+        // 読み取り専用タブ（diff／画像）は絶対に書き込まない
+        if tab.is_readonly() {
+            if tab.is_image() {
+                self.status = t("msg.image_readonly").to_string();
+            }
+            return false;
+        }
         if tab.loading || tab.reloading {
             self.status = t("msg.loading_wait_save").to_string();
             return false;
@@ -3286,6 +3597,8 @@ impl NoteApp {
         if encoding != Encoding::Utf8 {
             self.tabs[index].has_bom = false;
         }
+        // 同一文書の複製タブの未保存表示・ディスク状態も揃える
+        self.sync_siblings_after_save(index);
         self.status = tf("msg.saved", &[("path", &path.display().to_string())]);
         self.scm_stale = true;
         if manual || path.file_name().is_some_and(|name| name == ".gitignore") {
@@ -3478,6 +3791,10 @@ impl NoteApp {
     /// 再読込本体。`force` は確認済み（外部変更ダイアログ／再読込確認）の場合。
     /// 読み込み中に編集されたら結果を捨てて編集を守る。
     fn reload_tab_inner(&mut self, index: usize, force: bool, cx: &mut Context<Self>) {
+        if self.tabs.get(index).is_some_and(|tab| tab.is_image()) {
+            self.reload_image_tab(index, force, cx);
+            return;
+        }
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -3564,6 +3881,80 @@ impl NoteApp {
         .detach();
     }
 
+    /// 画像タブの再読込（外部変更・明示再読込）。失敗しても旧画像を
+    /// 表示したまま理由を知らせ、同じ変更で再試行を繰り返さない。
+    fn reload_image_tab(&mut self, index: usize, force: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.loading || tab.reloading {
+            return;
+        }
+        let (Some(path), Some(kind)) = (tab.path.clone(), tab.image_tab.as_ref().map(|s| s.kind))
+        else {
+            return;
+        };
+        let tab_id = tab.id;
+        self.tabs[index].reload_seq += 1;
+        let seq = self.tabs[index].reload_seq;
+        self.tabs[index].reloading = true;
+        if force {
+            self.tabs[index].external_ack_stamp = None;
+        }
+        let load_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { image_tab::read_image_file(&load_path, kind) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(index) = this.tab_index_by_id(tab_id) else {
+                    return;
+                };
+                if this.tabs[index].reload_seq != seq {
+                    return;
+                }
+                this.tabs[index].reloading = false;
+                match result {
+                    Ok(loaded) => {
+                        let (view_w, view_h) = this.image_view_size();
+                        let tab = &mut this.tabs[index];
+                        tab.disk_stamp = loaded.stamp;
+                        tab.disk_hash = Some(loaded.hash);
+                        tab.external_ack_stamp = None;
+                        tab.deleted_notified = false;
+                        if let Some(state) = &mut tab.image_tab {
+                            state.image = Some(loaded.image);
+                            state.width = loaded.width;
+                            state.height = loaded.height;
+                            state.file_size = loaded.file_size;
+                            state.error = None;
+                            state.clamp_pan(view_w, view_h);
+                        }
+                        this.status = tf(
+                            "msg.external_reloaded",
+                            &[("path", &path.display().to_string())],
+                        );
+                        this.scm_stale = true;
+                        this.refresh_tab_git(index, cx);
+                        if this.show_scm {
+                            this.refresh_scm(cx);
+                        }
+                    }
+                    Err(message) => {
+                        this.tabs[index].external_ack_stamp = file_stamp(&path);
+                        if let Some(state) = &mut this.tabs[index].image_tab {
+                            state.error = Some(message.clone());
+                        }
+                        this.status = message;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 外部変更ダイアログの選択（true=再読込、false=自分の変更を保持）。
     fn resolve_external_confirm(&mut self, reload: bool, cx: &mut Context<Self>) {
         let Some(id) = self.external_confirm.take() else {
@@ -3577,12 +3968,19 @@ impl NoteApp {
         } else {
             if let Some(path) = self.tabs[index].path.clone() {
                 let stamp = file_stamp(&path);
-                self.tabs[index].external_ack_stamp = stamp;
-                self.tabs[index].disk_stamp = stamp;
                 // 内容ハッシュも今のディスクに合わせる
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if (bytes.len() as u64) <= MAX_OPEN_BYTES {
-                        self.tabs[index].disk_hash = Some(content_hash(&bytes));
+                let hash = std::fs::read(&path).ok().and_then(|bytes| {
+                    ((bytes.len() as u64) <= MAX_OPEN_BYTES).then(|| content_hash(&bytes))
+                });
+                // 同一文書の複製タブも同じ判断にする（確認を繰り返さない）
+                let sync_id = self.tabs[index].sync_id;
+                for tab in &mut self.tabs {
+                    if tab.id == id || (sync_id != 0 && tab.sync_id == sync_id) {
+                        tab.external_ack_stamp = stamp;
+                        tab.disk_stamp = stamp;
+                        if let Some(hash) = hash {
+                            tab.disk_hash = Some(hash);
+                        }
                     }
                 }
             }
@@ -3789,12 +4187,25 @@ impl NoteApp {
             CA::GithubGist => self.github_open_gist(),
             CA::GithubIssues => self.github_open_issues(cx),
             CA::BranchSwitch => self.open_branch_dialog(cx),
+            CA::StashCreate => self.open_stash_form(cx),
+            CA::SplitEditor => self.split_active_to_other_pane(cx),
+            CA::FocusLeftPane => self.focus_pane(0, cx),
+            CA::FocusRightPane => self.focus_pane(1, cx),
+            CA::MoveTabToOtherPane => {
+                let index = self.active;
+                self.move_tab_to_other_pane(index, cx);
+            }
+            CA::CloseSplit => self.close_split(cx),
             CA::OpenCommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             CA::OpenFilePalette => self.open_palette(palette::PaletteMode::File, cx),
         }
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.tab().is_image() {
+            self.status = t("msg.image_readonly").to_string();
+            return;
+        }
         if self.tab().is_diff() {
             return;
         }
@@ -3810,6 +4221,10 @@ impl NoteApp {
     }
 
     fn save_active_as(&mut self, cx: &mut Context<Self>) {
+        if self.tab().is_image() {
+            self.status = t("msg.image_readonly").to_string();
+            return;
+        }
         if self.tab().is_diff() {
             return;
         }
@@ -3874,8 +4289,13 @@ impl NoteApp {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
+        if self.tabs[index].is_readonly() {
+            return;
+        }
+        let sync_id = self.tabs[index].sync_id;
         if self.tabs.iter().any(|tab| {
             tab.id != tab_id
+                && (sync_id == 0 || tab.sync_id != sync_id)
                 && tab
                     .path
                     .as_ref()
@@ -3901,6 +4321,17 @@ impl NoteApp {
         self.tabs[index].path = Some(path.clone());
         // 保存先はダイアログで選んだものなので外部変更チェックは通す
         if self.save_tab_inner(index, true, true, cx) {
+            // 複製タブにも新しいパス・タイトルを反映する
+            if sync_id != 0 {
+                let new_title = self.tabs[index].title.clone();
+                for tab in &mut self.tabs {
+                    if tab.sync_id == sync_id && tab.id != tab_id && !tab.is_readonly() {
+                        tab.path = Some(path.clone());
+                        tab.title = new_title.clone();
+                        tab.untitled_number = None;
+                    }
+                }
+            }
             self.config.push_recent(&path.to_string_lossy());
             self.save_config();
         } else if let Some(index) = self.tab_index_by_id(tab_id) {
@@ -3925,6 +4356,10 @@ impl NoteApp {
     // ---------- 編集 ----------
 
     fn mark_dirty(&mut self) {
+        // 読み取り専用タブは未保存状態にしない（保存・終了確認へ進ませない）
+        if self.tab().is_readonly() {
+            return;
+        }
         self.tab_mut().dirty = true;
         self.ensure_cursor_visible();
     }
@@ -3977,7 +4412,7 @@ impl NoteApp {
     }
 
     fn cut_selection(&mut self, cx: &mut Context<Self>) {
-        if self.tab().loading || self.tab().is_diff() || self.modal_open() {
+        if self.tab().loading || self.tab().is_readonly() || self.modal_open() {
             return;
         }
         if let Some(text) = self.tab().buffer.selected_text() {
@@ -3988,7 +4423,7 @@ impl NoteApp {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.tab().loading || self.tab().is_diff() || self.modal_open() {
+        if self.tab().loading || self.tab().is_readonly() || self.modal_open() {
             return;
         }
         if let Some(item) = cx.read_from_clipboard() {
@@ -4040,7 +4475,7 @@ impl NoteApp {
     }
 
     fn replace_one(&mut self) {
-        if self.search_query.is_empty() {
+        if self.tab().is_readonly() || self.search_query.is_empty() {
             return;
         }
         // 現在の選択が検索語と一致していれば置換してから次へ
@@ -4063,7 +4498,7 @@ impl NoteApp {
     }
 
     fn replace_all(&mut self) {
-        if self.search_query.is_empty() {
+        if self.tab().is_readonly() || self.search_query.is_empty() {
             return;
         }
         let query = self.search_query.clone();
@@ -4082,6 +4517,10 @@ impl NoteApp {
     // ---------- git ----------
 
     fn open_history(&mut self, cx: &mut Context<Self>) {
+        if self.tab().is_image() {
+            self.status = t("msg.image_readonly").to_string();
+            return;
+        }
         let Some(path) = self.tab().path.clone() else {
             self.status = t("msg.open_file_for_history").to_string();
             return;
@@ -4176,6 +4615,9 @@ impl NoteApp {
 
     /// 現在のファイルを指定コミット時点の内容でプレビューする（復元付き、非同期）。
     fn preview_at(&mut self, hash: &str, title: String, cx: &mut Context<Self>) {
+        if self.tab().is_readonly() {
+            return;
+        }
         let Some(path) = self.tab().path.clone() else {
             self.status = t("msg.open_file_for_preview").to_string();
             return;
@@ -4230,7 +4672,7 @@ impl NoteApp {
             return;
         };
         if self.tabs[index].loading
-            || self.tabs[index].is_diff()
+            || self.tabs[index].is_readonly()
             || self.tabs[index]
                 .path
                 .as_ref()
@@ -4284,11 +4726,25 @@ impl NoteApp {
                 .background_executor()
                 .spawn(async move {
                     let status = git::repo_status(&path)?;
+                    // スタッシュの作成・削除はstatusに現れないことがある
+                    // （最新以外の削除等）ため、毎回取得して比較する
+                    let (stashes, stash_list_error) = match git::list_stashes(&path) {
+                        Ok(stashes) => (stashes, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    };
                     // statusが変わっていなければログはキャッシュを再利用
                     if let Some(cached) = cached
                         && cached.status == status
                     {
-                        return Some(cached);
+                        if cached.stashes == stashes && cached.stash_list_error == stash_list_error
+                        {
+                            return Some(cached);
+                        }
+                        return Some(ScmState {
+                            stashes,
+                            stash_list_error,
+                            ..cached
+                        });
                     }
                     let (log, log_error) = match git::repo_log(&path, 30) {
                         Ok(log) => (log, None),
@@ -4298,6 +4754,8 @@ impl NoteApp {
                         status,
                         log,
                         log_error,
+                        stashes,
+                        stash_list_error,
                     })
                 })
                 .await;
@@ -4312,6 +4770,9 @@ impl NoteApp {
                     };
                     if root_changed {
                         this.selected_commit = None;
+                        // 前のリポジトリのスタッシュエラー・削除確認を残さない
+                        this.stash_error = None;
+                        this.stash_drop_confirm = None;
                     }
                     // 選択中コミットが新しいログに無ければ選択を外す
                     if let (Some(selected), Some(state)) = (&this.selected_commit, &result)
@@ -4625,7 +5086,7 @@ impl NoteApp {
             return;
         }
         let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
-        let tab = Tab {
+        let mut tab = Tab {
             id: next_tab_id(),
             born: Instant::now(),
             buffer: Buffer::new(),
@@ -4667,7 +5128,13 @@ impl NoteApp {
                 loading: true,
                 seq: 0,
             }),
+            image_tab: None,
+            pane: 0,
+            sync_id: 0,
+            synced_buffer_id: 0,
+            synced_version: 0,
         };
+        tab.pane = self.focused_pane;
         // 空の無題タブ1枚だけなら置き換える
         let index = if self.tabs.len() == 1
             && self.tabs[0].path.is_none()
@@ -4682,6 +5149,7 @@ impl NoteApp {
             self.active = self.tabs.len() - 1;
             self.tabs.len() - 1
         };
+        self.pane_active[self.focused_pane] = Some(self.tabs[index].id);
         self.target = FocusTarget::Editor;
         self.status = t("msg.fetching_diff").to_string();
         self.fetch_diff_tab(index, true, cx);
@@ -4693,6 +5161,9 @@ impl NoteApp {
     /// 追跡状態が変わっている可能性があるため全体statusで確認する。
     /// ハイライト開始状態は行を表示した後に別途計算する（初回表示を急ぐ）。
     fn fetch_diff_tab(&mut self, index: usize, known: bool, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.tabs.get(index).map(|t| t.id) else {
+            return;
+        };
         let Some(diff) = self.tabs.get(index).and_then(|t| t.diff_tab.as_ref()) else {
             return;
         };
@@ -4750,14 +5221,11 @@ impl NoteApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|t| {
-                    t.diff_tab.as_ref().is_some_and(|d| {
-                        d.root == root
-                            && d.rel_path == rel_path
-                            && d.staged == staged
-                            && d.seq == seq
-                    })
-                }) else {
+                let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id && t.diff_tab.as_ref().is_some_and(|d| d.seq == seq))
+                else {
                     return;
                 };
                 let diff = tab.diff_tab.as_mut().unwrap();
@@ -4775,7 +5243,7 @@ impl NoteApp {
                         tab.scroll_line = tab.scroll_line.min(diff.lines.len().saturating_sub(1));
                         this.status = tf("msg.diff_title", &[("path", &rel_path)]);
                         // ハイライト開始状態は表示後にバックグラウンドで計算
-                        this.compute_diff_states(root, rel_path, staged, seq, lines, cx);
+                        this.compute_diff_states(tab_id, root, rel_path, staged, seq, lines, cx);
                     }
                     Err(e) => {
                         this.status =
@@ -4792,9 +5260,10 @@ impl NoteApp {
     /// 完了までは表示範囲内だけ状態を辿る近似描画になる。
     fn compute_diff_states(
         &mut self,
+        tab_id: u64,
         root: PathBuf,
         rel_path: String,
-        staged: bool,
+        _staged: bool,
         seq: u64,
         lines: Arc<Vec<git::DiffLine>>,
         cx: &mut Context<Self>,
@@ -4859,19 +5328,15 @@ impl NoteApp {
                     states
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| {
-                    t.diff_tab.as_ref().is_some_and(|d| {
-                        d.root == root
-                            && d.rel_path == rel_path
-                            && d.staged == staged
-                            && d.seq == seq
-                    })
-                }) {
-                    tab.diff_tab.as_mut().unwrap().states = states;
-                    cx.notify();
-                }
-            });
+            let _ =
+                this.update(cx, |this, cx| {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| {
+                        t.id == tab_id && t.diff_tab.as_ref().is_some_and(|d| d.seq == seq)
+                    }) {
+                        tab.diff_tab.as_mut().unwrap().states = states;
+                        cx.notify();
+                    }
+                });
         })
         .detach();
     }
@@ -5053,7 +5518,7 @@ impl NoteApp {
                 scroll_col: tab.scroll_col,
                 encoding: tab.encoding,
                 newline: tab.newline,
-                dirty_text: if tab.dirty && !discard_dirty {
+                dirty_text: if tab.dirty && !discard_dirty && !tab.is_image() {
                     Some(tab.buffer.text())
                 } else {
                     None
@@ -5125,6 +5590,11 @@ impl NoteApp {
                         has_bom: false,
                         disk_hash: None,
                         diff_tab: None,
+                        image_tab: None,
+                        pane: 0,
+                        sync_id: 0,
+                        synced_buffer_id: 0,
+                        synced_version: 0,
                     };
                     if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
                         self.tabs[0] = new_tab;
@@ -5163,7 +5633,7 @@ impl NoteApp {
         let sig: String = self
             .tabs
             .iter()
-            .filter(|t| t.dirty)
+            .filter(|t| t.dirty && !t.is_image())
             .map(|t| {
                 format!(
                     "{}:{};",
@@ -5189,7 +5659,7 @@ impl NoteApp {
             tabs: self
                 .tabs
                 .iter()
-                .filter(|t| t.dirty)
+                .filter(|t| t.dirty && !t.is_image())
                 .map(|tab| config::RecoveryTabData {
                     path: tab.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     encoding: tab.encoding.name().to_string(),
@@ -5271,6 +5741,11 @@ impl NoteApp {
                 has_bom: false,
                 disk_hash: None,
                 diff_tab: None,
+                image_tab: None,
+                pane: 0,
+                sync_id: 0,
+                synced_buffer_id: 0,
+                synced_version: 0,
             });
             restored += 1;
         }
@@ -5469,8 +5944,8 @@ impl NoteApp {
             cx.notify();
             return;
         }
-        // diffタブは読み取り専用（編集・検索・履歴系は受け付けない）
-        if self.tab().is_diff()
+        // diff／画像タブは読み取り専用（編集・検索・履歴系は受け付けない）
+        if self.tab().is_readonly()
             && matches!(
                 action,
                 MenuAction::Undo
@@ -5556,6 +6031,10 @@ impl NoteApp {
                 self.save_config();
             }
             MenuAction::ToggleWordWrap => self.toggle_word_wrap(),
+            // 画像タブでは表示メニューのズームも画像ズームとして働く
+            MenuAction::ZoomIn if self.tab().is_image() => self.image_zoom_by(1.25),
+            MenuAction::ZoomOut if self.tab().is_image() => self.image_zoom_by(1.0 / 1.25),
+            MenuAction::ZoomReset if self.tab().is_image() => self.image_zoom_fit(),
             MenuAction::ZoomIn => self.set_zoom(self.config.font_size + 1.0),
             MenuAction::ZoomOut => self.set_zoom(self.config.font_size - 1.0),
             MenuAction::ZoomReset => self.set_zoom(14.0),
@@ -5626,6 +6105,14 @@ impl NoteApp {
                 );
             }
             MenuAction::ToggleTerminal => self.toggle_terminal(cx),
+            MenuAction::SplitEditor => self.split_active_to_other_pane(cx),
+            MenuAction::FocusLeftPane => self.focus_pane(0, cx),
+            MenuAction::FocusRightPane => self.focus_pane(1, cx),
+            MenuAction::MoveTabToOtherPane => {
+                let index = self.active;
+                self.move_tab_to_other_pane(index, cx);
+            }
+            MenuAction::CloseSplit => self.close_split(cx),
             MenuAction::NewTerminal => self.new_terminal(cx),
             MenuAction::CommandPalette => self.open_palette(palette::PaletteMode::Command, cx),
             MenuAction::FilePalette => self.open_palette(palette::PaletteMode::File, cx),
@@ -5739,6 +6226,38 @@ impl NoteApp {
             return;
         }
 
+        // アクセント色カスタム入力欄（設定／セットアップ内。文字はIME経由）。
+        // Enterで適用、Escは入力欄から外れるだけ（もう一度Escで閉じる）
+        if self.accent_input_active() {
+            match key {
+                "escape" => {
+                    self.target = FocusTarget::Editor;
+                    self.accent_input_error = false;
+                }
+                "enter" => self.apply_accent_input(),
+                "backspace" => {
+                    self.accent_input.pop();
+                    self.accent_input_error = false;
+                }
+                "v" if ctrl => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        self.accent_input
+                            .push_str(&text.replace(['\n', '\r', ' '], ""));
+                        self.accent_input_error = false;
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        // 設定／セットアップを閉じたあとに残ったフォーカスはエディタに戻す
+        if self.target == FocusTarget::AccentColor {
+            self.target = FocusTarget::Editor;
+        }
+
         // 初回セットアップ表示中はEscで閉じる（完了扱い）、Enterで次へ
         if self.setup.is_some() {
             match key {
@@ -5774,9 +6293,12 @@ impl NoteApp {
             return;
         }
         // メニューが開いているときはEscで閉じる、Alt+文字で切替
-        if key == "escape" && (self.open_menu.is_some() || self.show_recent) {
+        if key == "escape"
+            && (self.open_menu.is_some() || self.show_recent || self.tab_context.is_some())
+        {
             self.open_menu = None;
             self.show_recent = false;
+            self.tab_context = None;
             cx.notify();
             return;
         }
@@ -5833,9 +6355,85 @@ impl NoteApp {
         // 読み込み中のタブへの文字入力・編集は受け付けない
         if self.target == FocusTarget::Editor
             && self.tab().loading
-            && !(ctrl && matches!(key, "n" | "o" | "t" | "w" | "tab" | "g" | "e" | "p"))
+            && !(ctrl
+                && matches!(
+                    key,
+                    "n" | "o" | "t" | "w" | "tab" | "g" | "e" | "p" | "\\" | "¥" | "1" | "2"
+                ))
         {
             return;
+        }
+        // 画像タブは読み取り専用。編集系ショートカットは受け付けず、
+        // ズーム（Ctrl＋/−/0、＋/−キー）とパン（矢印）だけ効かせる。
+        if self.target == FocusTarget::Editor && self.tab().is_image() {
+            if ctrl && shift && matches!(key, "s" | "d" | "k" | "v") {
+                return;
+            }
+            if ctrl {
+                match key {
+                    "s" | "a" | "c" | "x" | "v" | "z" | "y" | "f" | "h" | "/" | "enter" => {
+                        if key == "s" {
+                            self.status = t("msg.image_readonly").to_string();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "=" | "+" => {
+                        self.image_zoom_by(1.25);
+                        cx.notify();
+                        return;
+                    }
+                    "-" => {
+                        self.image_zoom_by(1.0 / 1.25);
+                        cx.notify();
+                        return;
+                    }
+                    "0" => {
+                        self.image_zoom_fit();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if !alt {
+                match key {
+                    "left" => self.image_pan_by(40.0, 0.0),
+                    "right" => self.image_pan_by(-40.0, 0.0),
+                    "up" => self.image_pan_by(0.0, 40.0),
+                    "down" => self.image_pan_by(0.0, -40.0),
+                    "pageup" => self.image_pan_by(0.0, 200.0),
+                    "pagedown" => self.image_pan_by(0.0, -200.0),
+                    "+" | "=" => self.image_zoom_by(1.25),
+                    "-" => self.image_zoom_by(1.0 / 1.25),
+                    "0" => self.image_zoom_fit(),
+                    "1" => self.image_zoom_actual(),
+                    // 編集キーはバッファへ流さない
+                    "backspace" | "delete" | "enter" | "tab" | "space" => {}
+                    _ => {}
+                }
+                if matches!(
+                    key,
+                    "left"
+                        | "right"
+                        | "up"
+                        | "down"
+                        | "pageup"
+                        | "pagedown"
+                        | "+"
+                        | "="
+                        | "-"
+                        | "0"
+                        | "1"
+                        | "backspace"
+                        | "delete"
+                        | "enter"
+                        | "tab"
+                        | "space"
+                ) {
+                    cx.notify();
+                    return;
+                }
+            }
         }
         // diffタブは読み取り専用。編集系ショートカットは受け付けず、
         // スクロールキーだけ効かせる（タブ切替・パネル等は通常通り）。
@@ -5943,6 +6541,7 @@ impl NoteApp {
                     }
                 }
                 "enter" if self.target == FocusTarget::Commit => self.git_commit(0, cx),
+                "enter" if self.target == FocusTarget::StashMessage => self.create_stash(cx),
                 "enter" if shift && self.target == FocusTarget::Editor => {
                     self.line_op(MenuAction::InsertLineAbove)
                 }
@@ -5951,6 +6550,11 @@ impl NoteApp {
                 }
                 "g" if shift => self.toggle_scm(cx),
                 "e" if shift => self.toggle_explorer(cx),
+                // 分割: Ctrl+\（日本語配列では¥キー）で反対側のペインへ複製、
+                // Ctrl+1 / Ctrl+2 で左／右ペインへフォーカス
+                "\\" | "¥" => self.split_active_to_other_pane(cx),
+                "1" => self.focus_pane(0, cx),
+                "2" => self.focus_pane(1, cx),
                 "=" | "+" => self.set_zoom(self.config.font_size + 1.0),
                 "-" => self.set_zoom(self.config.font_size - 1.0),
                 "0" => self.set_zoom(14.0),
@@ -5959,6 +6563,15 @@ impl NoteApp {
                         if let Some(text) = item.text() {
                             let text = text.replace(['\n', '\r'], " ");
                             self.commit_message.push_str(&text);
+                        }
+                    }
+                }
+                "v" if self.target == FocusTarget::StashMessage => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            let text = text.replace(['\n', '\r'], " ");
+                            self.stash_message.push_str(&text);
+                            self.stash_error = None;
                         }
                     }
                 }
@@ -6027,6 +6640,21 @@ impl NoteApp {
                     self.explorer.cancel_input();
                     self.target = FocusTarget::Editor;
                 }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // スタッシュメッセージ欄の編集（Enterで退避、文字はIME経由）
+        if self.target == FocusTarget::StashMessage {
+            match key {
+                "backspace" => {
+                    self.stash_message.pop();
+                    self.stash_error = None;
+                }
+                "enter" => self.create_stash(cx),
+                "escape" => self.close_stash_form(),
                 _ => {}
             }
             cx.notify();
@@ -6178,7 +6806,7 @@ impl NoteApp {
     /// エディタ上のクリック位置をPosに変換する。
     /// 横位置は行テキストを走査し、表示幅（半角=1、全角=2）から列を求める。
     fn pos_for_point(&self, point: Point<Pixels>) -> Pos {
-        let bounds = self.editor_bounds.get();
+        let bounds = self.editor_bounds[self.tab().pane].get();
         let gutter = if self.config.show_line_numbers {
             64.0
         } else {
@@ -6313,6 +6941,7 @@ impl NoteApp {
             FocusTarget::Search => self.search_query.clone(),
             FocusTarget::Replace => self.replace_query.clone(),
             FocusTarget::Commit => self.commit_message.clone(),
+            FocusTarget::StashMessage => self.stash_message.clone(),
             FocusTarget::ExplorerInput => self.explorer.input.clone(),
             FocusTarget::NewProject => self
                 .new_project
@@ -6329,6 +6958,9 @@ impl NoteApp {
                 .as_ref()
                 .map(|dialog| dialog.new_name.clone())
                 .unwrap_or_default(),
+            FocusTarget::AccentColor if self.accent_input_active() => self.accent_input.clone(),
+            // 設定／セットアップが閉じている間はエディタ扱い
+            FocusTarget::AccentColor => self.tab().buffer.text(),
             // ターミナルは変換中文字列だけがIME対象
             FocusTarget::Terminal => self.terminal.marked.clone().unwrap_or_default(),
         }
@@ -6344,6 +6976,7 @@ impl NoteApp {
             FocusTarget::Search => utf16_len(&self.search_query),
             FocusTarget::Replace => utf16_len(&self.replace_query),
             FocusTarget::Commit => utf16_len(&self.commit_message),
+            FocusTarget::StashMessage => utf16_len(&self.stash_message),
             FocusTarget::ExplorerInput => utf16_len(&self.explorer.input),
             FocusTarget::NewProject => self
                 .new_project
@@ -6360,6 +6993,11 @@ impl NoteApp {
                 .as_ref()
                 .map(|dialog| utf16_len(&dialog.new_name))
                 .unwrap_or(0),
+            FocusTarget::AccentColor if self.accent_input_active() => utf16_len(&self.accent_input),
+            FocusTarget::AccentColor => {
+                let tab = self.tab();
+                pos_to_utf16_offset(&tab.buffer, tab.buffer.cursor())
+            }
             FocusTarget::Terminal => self
                 .terminal
                 .marked
@@ -6371,10 +7009,17 @@ impl NoteApp {
 
     fn ime_replace(&mut self, range: Range<usize>, text: &str, record_undo: bool) {
         // モーダル表示中は背後を編集しない（パレット／新規プロジェクト自身は除く）
+        // 設定／セットアップを閉じたあとに残ったフォーカスはエディタに戻す
+        if self.target == FocusTarget::AccentColor && !self.accent_input_active() {
+            self.target = FocusTarget::Editor;
+        }
         if self.modal_open()
             && !matches!(
                 self.target,
-                FocusTarget::Palette | FocusTarget::NewProject | FocusTarget::BranchName
+                FocusTarget::Palette
+                    | FocusTarget::NewProject
+                    | FocusTarget::BranchName
+                    | FocusTarget::AccentColor
             )
         {
             return;
@@ -6387,7 +7032,7 @@ impl NoteApp {
                 }
             }
             FocusTarget::Editor => {
-                if self.tab().loading || self.tab().is_diff() {
+                if self.tab().loading || self.tab().is_readonly() {
                     return;
                 }
                 let start = utf16_offset_to_pos(&self.tab().buffer, range.start);
@@ -6400,9 +7045,11 @@ impl NoteApp {
             FocusTarget::Search
             | FocusTarget::Replace
             | FocusTarget::Commit
+            | FocusTarget::StashMessage
             | FocusTarget::ExplorerInput
             | FocusTarget::NewProject
             | FocusTarget::BranchName
+            | FocusTarget::AccentColor
             | FocusTarget::Palette => {
                 if self.target == FocusTarget::Palette && self.palette_state.is_none() {
                     return;
@@ -6417,8 +7064,10 @@ impl NoteApp {
                 let mut project_name = String::new();
                 let mut branch_name = String::new();
                 let field = match self.target {
+                    FocusTarget::AccentColor => &mut self.accent_input,
                     FocusTarget::Search => &mut self.search_query,
                     FocusTarget::Replace => &mut self.replace_query,
+                    FocusTarget::StashMessage => &mut self.stash_message,
                     FocusTarget::ExplorerInput => &mut self.explorer.input,
                     FocusTarget::NewProject => {
                         project_name = self
@@ -6450,6 +7099,9 @@ impl NoteApp {
                 let start = utf16_to_byte(field, range.start.min(len));
                 let end = utf16_to_byte(field, range.end.min(len)).max(start);
                 field.replace_range(start..end, text);
+                if self.target == FocusTarget::AccentColor {
+                    self.accent_input_error = false;
+                }
                 if self.target == FocusTarget::Palette {
                     if let Some(state) = &mut self.palette_state {
                         state.query = palette_query;
@@ -6489,7 +7141,7 @@ impl NoteApp {
     ) -> impl IntoElement + use<> {
         let focus = self.focus.clone();
         let entity = cx.entity();
-        let bounds_cell = self.editor_bounds.clone();
+        let bounds_cell = self.editor_bounds[self.tab().pane].clone();
         canvas(
             move |bounds, _, _| {
                 if track_bounds {
@@ -6691,7 +7343,7 @@ impl EntityInputHandler for NoteApp {
     ) -> Option<Bounds<Pixels>> {
         // 変換候補ウィンドウはカーソル付近に出す（概算）
         if self.target == FocusTarget::Editor {
-            let bounds = self.editor_bounds.get();
+            let bounds = self.editor_bounds[self.tab().pane].get();
             let tab = self.tab();
             let cursor = tab.buffer.cursor();
             let gutter = if self.config.show_line_numbers {
@@ -7434,15 +8086,18 @@ impl NoteApp {
         )
     }
 
-    /// 下段：タブバー。アクティブタブは編集領域と同色でつながって見せる。
+    /// タブバー（ペインごと）。アクティブタブは編集領域と同色でつながって見せる。
     /// ここはタイトルバーではないので、ドラッグでウィンドウは動かない。
+    /// 分割していないときは従来どおり全幅の下段タブバーとして使う。
     fn render_tab_bar(
         &self,
+        pane: usize,
         palette: Palette,
         light: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let widths = self.tab_widths();
+        let indices = self.pane_indices(pane);
+        let widths = self.tab_widths(pane);
         let lefts = tab_lefts(&widths);
         // ドラッグ確定中は、元の場所に挿入位置を示すプレースホルダを残し、
         // タブ自体は最前面のオーバーレイとしてポインタに追従させる
@@ -7451,16 +8106,24 @@ impl NoteApp {
             .as_ref()
             .filter(|drag| {
                 drag.active
+                    && drag.pane == pane
                     && self
                         .tabs
                         .get(drag.index)
                         .is_some_and(|tab| tab.id == drag.id)
             })
-            .map(|drag| {
-                (
+            .and_then(|drag| {
+                let position = indices.iter().position(|&i| i == drag.index)?;
+                Some((
                     drag.index,
-                    tab_drag_visual_left(&widths, drag.index, drag.current_x, drag.grab_offset),
-                )
+                    position,
+                    tab_drag_visual_left(
+                        &widths,
+                        position,
+                        drag.current_x - drag.bar_left,
+                        drag.grab_offset,
+                    ),
+                ))
             });
         let mut tabs = div()
             .flex()
@@ -7471,11 +8134,11 @@ impl NoteApp {
             .pt(px(4.0))
             .min_w_0()
             .overflow_hidden();
-        for index in 0..self.tabs.len() {
-            if dragging.is_some_and(|(drag_index, _)| drag_index == index) {
+        for (position, &index) in indices.iter().enumerate() {
+            if dragging.is_some_and(|(drag_index, _, _)| drag_index == index) {
                 tabs = tabs.child(
                     div()
-                        .w(px(widths[index]))
+                        .w(px(widths[position]))
                         .h(px(32.0))
                         .flex_shrink_0()
                         .rounded_t_lg()
@@ -7483,32 +8146,39 @@ impl NoteApp {
                 );
                 continue;
             }
-            tabs =
-                tabs.child(self.render_tab(index, widths[index], lefts[index], palette, light, cx));
+            tabs = tabs.child(self.render_tab(
+                index,
+                widths[position],
+                lefts[position],
+                palette,
+                light,
+                cx,
+            ));
         }
+        let new_hover_id = format!("tab-new-{pane}");
         tabs = tabs.child(
             div()
-                .id("tab-new")
+                .id(gpui::SharedString::from(new_hover_id.clone()))
                 .tooltip(tooltip::text_tooltip(t("titlebar.new_tab"), palette))
                 .mb(px(4.0))
                 .p_1()
                 .flex_shrink_0()
                 .rounded_md()
                 .cursor_pointer()
-                .bg(self.hover_bg("tab-new", None, palette.hover))
+                .bg(self.hover_bg(&new_hover_id, None, palette.hover))
                 .active(|s| s.opacity(0.8))
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_hover("tab-new", *hovered);
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_hover(&new_hover_id, *hovered);
                     cx.notify();
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if this.tab_drag.as_ref().is_some_and(|drag| drag.active) {
                             return;
                         }
-                        this.new_tab();
+                        this.new_tab_in_pane(pane);
                         cx.notify();
                     }),
                 )
@@ -7524,11 +8194,10 @@ impl NoteApp {
             .bg(rgb(palette.tab_bar))
             .child(tabs)
             .child(div().flex_1().min_w_0());
-        if let Some((index, visual_left)) = dragging {
-            bar =
-                bar.child(div().absolute().left(px(visual_left)).top(px(4.0)).child(
-                    self.render_tab(index, widths[index], lefts[index], palette, light, cx),
-                ));
+        if let Some((index, position, visual_left)) = dragging {
+            bar = bar.child(div().absolute().left(px(visual_left)).top(px(4.0)).child(
+                self.render_tab(index, widths[position], lefts[position], palette, light, cx),
+            ));
         }
         bar
     }
@@ -7635,14 +8304,28 @@ impl NoteApp {
                     // ドラッグ並び替えの候補として記録する（しきい値を
                     // 超えるまではただのクリックとして扱う）
                     let x = f32::from(event.position.x);
+                    let pane = this.tabs[index].pane;
+                    let bar_left = this.pane_bar_left_px(pane);
                     this.tab_drag = Some(TabDrag {
                         id: this.tabs[index].id,
+                        pane,
+                        bar_left,
                         index,
                         start_x: x,
                         current_x: x,
-                        grab_offset: x - left,
+                        grab_offset: x - bar_left - left,
                         active: false,
                     });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    this.explorer.context = None;
+                    this.tab_context = Some((event.position, this.tabs[index].id));
                     cx.notify();
                 }),
             )
@@ -7835,6 +8518,32 @@ impl NoteApp {
                     self.terminal.open && !self.terminal.closing,
                     MenuAction::ToggleTerminal,
                 )),
+                None,
+                Some((
+                    t("cmd.split_editor_right"),
+                    "Ctrl+\\",
+                    self.is_split(),
+                    MenuAction::SplitEditor,
+                )),
+                Some((
+                    t("cmd.focus_left_pane"),
+                    "Ctrl+1",
+                    self.is_split() && self.focused_pane == 0,
+                    MenuAction::FocusLeftPane,
+                )),
+                Some((
+                    t("cmd.focus_right_pane"),
+                    "Ctrl+2",
+                    self.is_split() && self.focused_pane == 1,
+                    MenuAction::FocusRightPane,
+                )),
+                Some((
+                    t("cmd.move_tab_to_other_pane"),
+                    "",
+                    false,
+                    MenuAction::MoveTabToOtherPane,
+                )),
+                Some((t("cmd.close_split"), "", false, MenuAction::CloseSplit)),
                 None,
                 Some((
                     t("common.command_palette"),
@@ -8313,7 +9022,7 @@ impl NoteApp {
         gutter_width: f32,
         minimap_shown: bool,
     ) -> (Option<scrollbar::BarGeom>, Option<scrollbar::BarGeom>) {
-        let bounds = self.editor_bounds.get();
+        let bounds = self.editor_bounds[self.tab().pane].get();
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         if width <= 0.0 || height <= 0.0 {
@@ -8409,7 +9118,7 @@ impl NoteApp {
         let version = tab.buffer.version();
         let states = {
             let mut cache = self.highlight_cache.borrow_mut();
-            let entry = cache.get_or_insert_with(|| HighlightCache::new(key, version));
+            let entry = cache[tab.pane].get_or_insert_with(|| HighlightCache::new(key, version));
             if entry.key != key {
                 *entry = HighlightCache::new(key, version);
             }
@@ -8478,8 +9187,8 @@ impl NoteApp {
         let end_line = (start_line + visible).min(tab.buffer.line_count());
         let cursor = tab.buffer.cursor();
         let selection = tab.buffer.selection_range();
-        // IME変換中範囲（Pos）
-        let marked_pos = if self.target == FocusTarget::Editor {
+        // IME変換中範囲（Pos）。変換はフォーカスペインでのみ起こる
+        let marked_pos = if self.target == FocusTarget::Editor && tab.pane == self.focused_pane {
             self.marked_utf16.as_ref().map(|range| {
                 (
                     utf16_offset_to_pos(&tab.buffer, range.start),
@@ -8498,7 +9207,7 @@ impl NoteApp {
         // 表示窓: 横方向も表示範囲だけ切り出す。長大行（改行なしJSON等）
         // を行全体描画するとセグメント要素が数万個作られ、メモリが
         // 数百MBに膨れるため、描画・ハイライトとも窓内に限定する。
-        let bounds_width = f32::from(self.editor_bounds.get().size.width);
+        let bounds_width = f32::from(self.editor_bounds[self.tab().pane].get().size.width);
         let width_budget = if bounds_width > 0.0 {
             ((bounds_width - gutter_width - 12.0) / self.editor_char_widths().0 + 8.0)
                 .clamp(40.0, 800.0)
@@ -8782,7 +9491,9 @@ impl NoteApp {
                         .w(px(2.0))
                         .h(px(line_height))
                         .when(
-                            self.target == FocusTarget::Editor && self.caret_visible(),
+                            self.target == FocusTarget::Editor
+                                && tab.pane == self.focused_pane
+                                && self.caret_visible(),
                             |el| el.bg(rgb(palette.accent)),
                         ),
                 );
@@ -8832,8 +9543,10 @@ impl NoteApp {
         let minimap_shown = self.config.show_minimap && !tab.loading;
         let (v_bar, h_bar) = self.editor_scrollbar_geoms(gutter_width, minimap_shown);
 
+        let pane = tab.pane;
+        let tab_id = tab.id;
         let editor = div()
-            .id("editor")
+            .id(gpui::SharedString::from(format!("editor-{pane}")))
             .relative()
             .flex_1()
             .min_h_0()
@@ -8844,9 +9557,12 @@ impl NoteApp {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.open_menu = None;
                     this.show_recent = false;
+                    this.tab_context = None;
+                    // クリックしたペインを編集対象にする
+                    this.focus_tab_id(tab_id, cx);
                     this.on_editor_mouse_down(event, cx);
                 }),
             )
@@ -8860,8 +9576,9 @@ impl NoteApp {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                this.on_editor_scroll(event, cx);
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                // ホイールはフォーカスを移さず、そのペインだけスクロールする
+                this.with_pane_active(pane, |this| this.on_editor_scroll(event, cx));
             }))
             .when(tab.loading, |el| {
                 el.child(
@@ -8877,7 +9594,16 @@ impl NoteApp {
             // bounds記録は常に行い、IME登録だけ入力対象のときに限る
             // （検索・置換・コミット欄が入力対象のときはそちらへ譲る。
             // 最後に登録されたハンドラだけが有効になるため）
-            .child(self.ime_canvas(cx, true, self.target == FocusTarget::Editor))
+            // アクセント入力欄のフォーカスが残ったまま設定／セットアップを
+            // 閉じた場合も、エディタで文字入力を受けられるようにする
+            .child(self.ime_canvas(
+                cx,
+                true,
+                pane == self.focused_pane
+                    && (self.target == FocusTarget::Editor
+                        || (self.target == FocusTarget::AccentColor
+                            && !self.accent_input_active())),
+            ))
             // 横スクロールバー（オーバーレイ。IME canvasより上に置く）
             .child(scrollbar::render_bar(
                 self,
@@ -8909,7 +9635,7 @@ impl NoteApp {
 
     /// エディタ領域の高さから求めた可視行数（スクロールバー・ミニマップ用）。
     fn editor_visible_rows(&self) -> usize {
-        let height = f32::from(self.editor_bounds.get().size.height);
+        let height = f32::from(self.editor_bounds[self.tab().pane].get().size.height);
         if height <= 0.0 {
             return self.visible_lines();
         }
@@ -8963,7 +9689,7 @@ impl NoteApp {
         let diff_key = (tab.buffer.id(), tab.diff.len(), fingerprint);
 
         let mut cache = self.minimap_cache.borrow_mut();
-        let entry = cache.get_or_insert_with(|| MinimapCache {
+        let entry = cache[tab.pane].get_or_insert_with(|| MinimapCache {
             data_key,
             data: Rc::new(minimap::build(
                 &tab.buffer,
@@ -9027,12 +9753,13 @@ impl NoteApp {
             (self.tab().scroll_line, data.total_lines)
         };
         let visible_rows = self.editor_visible_rows();
-        let bounds_cell = self.minimap_bounds.clone();
-        let shaped_cell = self.minimap_shaped.clone();
+        let pane = self.tab().pane;
+        let bounds_cell = self.minimap_bounds[pane].clone();
+        let shaped_cell = self.minimap_shaped[pane].clone();
         let text_color = palette.text;
 
         div()
-            .id("minimap")
+            .id(gpui::SharedString::from(format!("minimap-{pane}")))
             .relative()
             .w(px(MINIMAP_WIDTH))
             .flex_shrink_0()
@@ -9044,15 +9771,16 @@ impl NoteApp {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.open_menu = None;
                     this.show_recent = false;
+                    this.focus_pane(pane, cx);
                     this.begin_minimap_drag(event, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                this.on_editor_scroll(event, cx);
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                this.with_pane_active(pane, |this| this.on_editor_scroll(event, cx));
             }))
             .child(
                 canvas(
@@ -9225,7 +9953,7 @@ impl NoteApp {
         if self.modal_open() {
             return;
         }
-        let bounds = self.minimap_bounds.get();
+        let bounds = self.minimap_bounds[self.focused_pane].get();
         let height = f32::from(bounds.size.height);
         if height <= 0.0 {
             return;
@@ -9272,7 +10000,7 @@ impl NoteApp {
         let Some(grab_offset) = self.minimap_drag else {
             return;
         };
-        let bounds = self.minimap_bounds.get();
+        let bounds = self.minimap_bounds[self.focused_pane].get();
         let height = f32::from(bounds.size.height);
         if height <= 0.0 {
             return;
@@ -9397,6 +10125,20 @@ impl NoteApp {
                 3.0,
                 0.0,
             ))
+            .when(tab.is_image(), |el| {
+                let state = tab.image_tab.as_ref().unwrap();
+                let (view_w, view_h) = self.image_view_size();
+                let percent = (state.effective_scale(view_w, view_h) * 100.0).round() as i64;
+                el.child(div().flex_shrink_0().child(format!(
+                    "{} × {} · {} · {}",
+                    state.width.round() as i64,
+                    state.height.round() as i64,
+                    image_tab::format_file_size(state.file_size),
+                    state.kind.label()
+                )))
+                .child(div().flex_shrink_0().child(format!("{percent}%")))
+                .child(div().flex_shrink_0().child(t("image.readonly")))
+            })
             .when(tab.is_diff(), |el| {
                 let diff = tab.diff_tab.as_ref().unwrap();
                 el.child(
@@ -9406,7 +10148,7 @@ impl NoteApp {
                 )
                 .child(div().flex_shrink_0().child(t("diff.readonly")))
             })
-            .when(!tab.is_diff(), |el| {
+            .when(!tab.is_readonly(), |el| {
                 el.child(div().flex_shrink_0().child(tf(
                     "status.line_col",
                     &[
@@ -9418,19 +10160,21 @@ impl NoteApp {
             .when(tab.buffer.max_line_chars() > LONG_LINE_CHARS, |el| {
                 el.child(div().flex_shrink_0().child(t("status.long_line_limited")))
             })
-            .when(!tab.is_diff(), |el| {
+            .when(!tab.is_readonly(), |el| {
                 el.child(div().flex_shrink_0().child(tf(
                     "status.char_count",
                     &[("count", &tab.buffer.char_count().to_string())],
                 )))
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .child(format!("{}%", self.zoom_percent())),
-            )
-            .child(div().flex_shrink_0().child(tab.newline.name()))
-            .child(div().flex_shrink_0().child(tab.encoding.name()))
+            .when(!tab.is_image(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("{}%", self.zoom_percent())),
+                )
+                .child(div().flex_shrink_0().child(tab.newline.name()))
+                .child(div().flex_shrink_0().child(tab.encoding.name()))
+            })
     }
 }
 
@@ -9738,7 +10482,7 @@ fn token_color(kind: sagamicode_syntax::TokenKind, dark: bool, palette: Palette)
             K::Operator => 0xd4d4d4,
             K::Heading => 0x569cd6,
             K::Emphasis => 0xd7ba7d,
-            K::Link => 0x4cc2ff,
+            K::Link => palette.accent,
         }
     } else {
         match kind {
@@ -9754,7 +10498,7 @@ fn token_color(kind: sagamicode_syntax::TokenKind, dark: bool, palette: Palette)
             K::Operator => 0x383838,
             K::Heading => 0x0451a5,
             K::Emphasis => 0x9c6a00,
-            K::Link => 0x0067c0,
+            K::Link => palette.accent,
         }
     }
 }
@@ -9980,6 +10724,10 @@ impl Render for NoteApp {
         }
         self.viewport_height = f32::from(window.viewport_size().height);
         self.viewport_width = f32::from(window.viewport_size().width);
+        // ペイン状態を整え、複製タブ同士の編集を同期してから描く
+        self.normalize_panes();
+        self.sync_sibling_tabs();
+        self.normalize_panes();
         self.measure_editor_font(window);
         self.measure_tab_titles(window);
         // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
@@ -9990,6 +10738,38 @@ impl Render for NoteApp {
         self.maybe_refresh_explorer_ignored(cx);
         let palette = self.palette();
         let light = !self.config.dark;
+        // 分割時はペインごとにタブバー＋内容を構築する
+        // （構築中に active を切り替えるため、ルート構築前に済ませる）。
+        // 分割していないときは従来どおり全幅タブバー＋単一内容。
+        let split = self.is_split();
+        let tab_bar = if split {
+            None
+        } else {
+            Some(
+                self.render_tab_bar(0, palette, light, cx)
+                    .into_any_element(),
+            )
+        };
+        let pane_left = if split {
+            Some(self.render_pane_column(0, palette, light, cx))
+        } else {
+            None
+        };
+        let split_divider = if split {
+            Some(self.render_split_divider(palette, cx).into_any_element())
+        } else {
+            None
+        };
+        let pane_right = if split {
+            Some(self.render_pane_column(1, palette, light, cx))
+        } else {
+            None
+        };
+        let single_content = if split {
+            None
+        } else {
+            Some(self.render_tab_content(palette, light, cx))
+        };
 
         div()
             .id("root")
@@ -10013,6 +10793,7 @@ impl Render for NoteApp {
             // （ポインタが境界やトラックを離れても追従する）
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.on_panel_drag_move(event, cx);
+                this.on_split_drag_move(event, cx);
                 this.on_scrollbar_drag_move(event, cx);
                 this.on_minimap_drag_move(event, cx);
                 this.on_tab_drag_move(event, cx);
@@ -10023,6 +10804,7 @@ impl Render for NoteApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.on_panel_drag_end(cx);
+                    this.on_split_drag_end(cx);
                     this.end_scrollbar_drag(cx);
                     this.minimap_drag = None;
                     this.on_tab_drag_end(cx);
@@ -10032,8 +10814,8 @@ impl Render for NoteApp {
             )
             // 上段：アプリマーク＋メニューバー＋タイトルバー一体
             .child(self.render_title_menu_bar(window, palette, light, cx))
-            // 下段：タブバー
-            .child(self.render_tab_bar(palette, light, cx))
+            // 下段：タブバー（分割時はペイン内タブバーに切り替わる）
+            .when_some(tab_bar, |el, bar| el.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -10092,51 +10874,20 @@ impl Render for NoteApp {
                             .flex()
                             .flex_col()
                             .bg(rgb(palette.editor))
-                            .when(self.find_open, |el| {
+                            .when(self.find_open && !self.tab().is_image(), |el| {
                                 el.child(self.render_find_bar(palette, light, cx))
                             })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
-                                    .when(self.tab().is_diff(), |el| {
-                                        el.child(ui::render_diff_tab(self, palette, light, cx))
-                                    })
-                                    .when(
-                                        !self.tab().is_diff()
-                                            && !(self.tab().is_markdown()
-                                                && self.tab().md_mode == MdMode::Preview),
-                                        |el| el.child(self.render_editor(palette, cx)),
-                                    )
-                                    .when(
-                                        !self.tab().is_diff()
-                                            && self.tab().is_markdown()
-                                            && self.tab().md_mode != MdMode::Edit,
-                                        |el| {
-                                            el.child(anim::fade_in(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .child(preview::render_preview(
-                                                        self, palette, light, cx,
-                                                    )),
-                                                gpui::SharedString::from(format!(
-                                                    "md-preview-anim-{}",
-                                                    match self.tab().md_mode {
-                                                        MdMode::Edit => "edit",
-                                                        MdMode::Split => "split",
-                                                        MdMode::Preview => "preview",
-                                                    }
-                                                )),
-                                                self.animations_enabled(),
-                                            ))
-                                        },
-                                    )
+                                    .when_some(pane_left, |el, pane| el.child(pane))
+                                    .when_some(split_divider, |el, divider| el.child(divider))
+                                    .when_some(pane_right, |el, pane| el.child(pane))
+                                    .when_some(single_content, |el, content| el.child(content))
                                     .when(
                                         self.history.is_some() || self.history_closing.is_some(),
                                         |el| {
@@ -10207,6 +10958,9 @@ impl Render for NoteApp {
             })
             .when(self.explorer.context.is_some(), |el| {
                 el.child(explorer::render_context_menu(self, palette, cx))
+            })
+            .when(self.tab_context.is_some(), |el| {
+                el.child(self.render_tab_context_menu(palette, cx))
             })
             .when(self.explorer.delete_confirm.is_some(), |el| {
                 el.child(explorer::render_delete_confirm(self, palette, cx))

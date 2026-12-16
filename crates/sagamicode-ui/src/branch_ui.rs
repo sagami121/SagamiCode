@@ -63,8 +63,8 @@ impl NoteApp {
         }
     }
 
-    /// リポジトリ内に未保存タブがあるか。
-    fn has_dirty_tab_in_repo(&self) -> bool {
+    /// リポジトリ内に未保存タブがあるか（スタッシュ操作でも使う）。
+    pub(crate) fn has_dirty_tab_in_repo(&self) -> bool {
         let Some(path) = self.active_repo_path() else {
             return false;
         };

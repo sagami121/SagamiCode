@@ -419,7 +419,7 @@ impl NoteApp {
             self.status = t("github.need_login").to_string();
             return;
         }
-        if self.tab().is_diff() {
+        if self.tab().is_readonly() {
             self.status = t("github.gist_no_tab").to_string();
             return;
         }

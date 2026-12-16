@@ -365,13 +365,6 @@ fn is_binary_name(name: &str) -> bool {
             | "lib"
             | "class"
             | "jar"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "bmp"
-            | "ico"
-            | "webp"
             | "mp3"
             | "mp4"
             | "wav"
@@ -562,6 +555,15 @@ impl NoteApp {
                                         .unwrap_or_else(|| name.clone());
                                     tab.path = Some(updated);
                                     tab.disk_stamp = crate::file_stamp(tab.path.as_ref().unwrap());
+                                    // 画像タブは拡張子変更に形式を追従させる
+                                    // （中身との一致は再読込時に確認される）
+                                    if let Some(state) = &mut tab.image_tab
+                                        && let Some(kind) = crate::image_tab::kind_for_path(
+                                            tab.path.as_ref().unwrap(),
+                                        )
+                                    {
+                                        state.kind = kind;
+                                    }
                                 }
                             }
                             if let Some(diff) = &mut tab.diff_tab {
@@ -935,6 +937,7 @@ pub fn render_panel(
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.tab_context = None;
                         this.explorer.context = Some((event.position, path_right.clone(), is_dir));
                         cx.notify();
                     }),
@@ -1458,7 +1461,9 @@ mod tests {
     #[test]
     fn binary_name_detection() {
         assert!(is_binary_name("app.exe"));
-        assert!(is_binary_name("photo.PNG"));
+        // 画像はプレビュータブで開けるので薄表示しない
+        assert!(!is_binary_name("photo.PNG"));
+        assert!(!is_binary_name("icon.ico"));
         assert!(is_binary_name("archive.zip"));
         assert!(!is_binary_name("main.rs"));
         assert!(!is_binary_name("README.md"));
