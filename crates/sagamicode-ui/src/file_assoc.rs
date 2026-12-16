@@ -504,23 +504,25 @@ mod windows_impl {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         // Windows 11 では registeredAppUser で SagamiCode の項目へ直接開ける。
         // 対応していない環境では既定のアプリ画面のトップが開く。
-        let uri = wide("ms-settings:defaultapps?registeredAppUser=SagamiCode");
-        // SAFETY: uri は呼び出し中だけ生きるローカルバッファ。
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                uri.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if result as isize > 32 {
-            Ok(())
-        } else {
-            Err(format!("設定画面を開けませんでした ({})", result as isize))
-        }
+        // ShellExecuteW は内部でメッセージをポンプすることがあり、
+        // GPUI のイベント処理中（RefCell 借用中）に呼ぶと再入で
+        // パニック／クラッシュする。別スレッドで実行する。
+        std::thread::spawn(|| {
+            let uri = wide("ms-settings:defaultapps?registeredAppUser=SagamiCode");
+            let verb = wide("open");
+            // SAFETY: uri / verb は呼び出し中だけ生きるローカルバッファ。
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    uri.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
+        Ok(())
     }
 }
 
