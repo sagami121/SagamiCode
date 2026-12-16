@@ -118,18 +118,19 @@ pub(crate) enum Mode {
     /// ブロックコメントの途中。`depth` は Rust のネスト用。
     BlockComment {
         terminator: CommentTerminator,
-        depth: u16,
+        depth: u32,
     },
     /// 複数行に続く通常文字列（テンプレート文字列・シェル文字列等）。
     MultilineString { quote: u8, escape: bool },
     /// 三重クォート文字列（Python / TOML）。
     TripleQuotedString { quote: u8, escape: bool },
     /// Rust の生文字列 `r#"..."#`。
-    RustRawString { hashes: u8 },
+    /// `#` の個数（256 個以上でも切り捨てないよう u32）。
+    RustRawString { hashes: u32 },
     /// C++ の生文字列 `R"delim(...)delim"`。
     CppRawString { delimiter: String },
     /// Lua の長括弧文字列 / コメント `[[...]]`, `--[==[...]==]`。
-    LuaLongBracket { level: u8, comment: bool },
+    LuaLongBracket { level: u32, comment: bool },
     /// HTML タグの途中（属性が次行に続く）。
     HtmlTag {
         quote: Option<u8>,
@@ -144,7 +145,7 @@ pub(crate) enum Mode {
     /// Markdown のフェンスコードブロックの途中。
     MarkdownFence {
         marker: u8,
-        len: u8,
+        len: u32,
         language: Option<Language>,
         inner: Box<State>,
     },
@@ -155,7 +156,7 @@ pub(crate) enum Mode {
     /// YAML のブロックスカラー（`|` / `>`）の途中。
     YamlBlockScalar { parent_indent: usize },
     /// 属性 `#[...]` / `[[...]]` の途中（括弧の深さ）。
-    BracketedAttribute { depth: u16 },
+    BracketedAttribute { depth: u32 },
 }
 
 /// ブロックコメントの終端記号。

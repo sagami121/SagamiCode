@@ -86,6 +86,8 @@ pub fn render_preview(
 }
 
 /// パース結果を版番号＋パスでキャッシュする。
+/// 打鍵ごとに全文再パースしないよう、同一バッファの連続編集では
+/// 150msデバウンスする（古い表示を返し、次の再描画で追いつく）。
 fn cached_blocks(app: &NoteApp) -> Rc<Vec<Block>> {
     let tab = app.tab();
     let key = (
@@ -97,14 +99,62 @@ fn cached_blocks(app: &NoteApp) -> Rc<Vec<Block>> {
             .unwrap_or_default(),
         tab.title.clone(),
     );
-    if let Some((cached_key, blocks)) = &*app.md_cache.borrow() {
+    if let Some((cached_key, blocks, parsed_at)) = &*app.md_cache.borrow() {
         if *cached_key == key {
             return blocks.clone();
         }
+        if cached_key.0 == key.0 && parsed_at.elapsed() < std::time::Duration::from_millis(150) {
+            return blocks.clone();
+        }
     }
-    let blocks = Rc::new(sagamicode_md::parse(&tab.buffer.text()));
-    *app.md_cache.borrow_mut() = Some((key, blocks.clone()));
+    // 巨大文書は先頭だけパースする（全文コピー＋要素爆発の防止）
+    const MAX_PREVIEW_CHARS: usize = 1_000_000;
+    let text = tab.buffer.text();
+    let text = if text.chars().count() > MAX_PREVIEW_CHARS {
+        text.chars().take(MAX_PREVIEW_CHARS).collect::<String>()
+    } else {
+        text
+    };
+    let blocks = Rc::new(sagamicode_md::parse(&text));
+    *app.md_cache.borrow_mut() = Some((key, blocks.clone(), std::time::Instant::now()));
     blocks
+}
+
+/// %XX をデコードする（不正な列はそのまま残す）。
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&text[index + 1..index + 3], 16)
+        {
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 見出しテキストからGitHub風スラッグを作る。
+fn heading_slug(text: &str) -> String {
+    let mut slug = String::new();
+    for ch in text.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch);
+        } else if ch.is_whitespace() {
+            slug.push('-');
+        }
+    }
+    slug
+}
+
+fn span_plain_text(spans: &[Span]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
 }
 
 fn render_block(
@@ -467,16 +517,36 @@ fn render_image(
     palette: Palette,
     base_dir: Option<&Path>,
 ) -> gpui::AnyElement {
-    let resolved: Option<PathBuf> = if src.starts_with("http://") || src.starts_with("https://") {
+    let decoded_src = percent_decode(src);
+    let resolved: Option<PathBuf> = if decoded_src.starts_with("http://")
+        || decoded_src.starts_with("https://")
+        || decoded_src.starts_with("\\\\")
+        || decoded_src.starts_with("//")
+        || decoded_src.starts_with("data:")
+    {
+        // リモート／UNC／data URIは自動読み込みしない
         None
     } else {
-        let path = PathBuf::from(src);
+        let path_part = decoded_src.split(['#', '?']).next().unwrap_or(&decoded_src);
+        let path = PathBuf::from(path_part);
         let path = if path.is_absolute() {
             path
         } else {
             base_dir.map(|dir| dir.join(&path)).unwrap_or(path)
         };
-        path.is_file().then_some(path)
+        let allowed_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico"
+                )
+            });
+        let size_ok = std::fs::metadata(&path)
+            .map(|meta| meta.is_file() && meta.len() <= 20 * 1024 * 1024)
+            .unwrap_or(false);
+        (allowed_ext && size_ok).then_some(path)
     };
     match resolved {
         Some(path) => div()
@@ -636,16 +706,49 @@ fn render_spans(
                     return;
                 };
                 entity.update(cx, |this, cx| {
-                    if url.starts_with("http://") || url.starts_with("https://") {
+                    if url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("mailto:")
+                        || url.starts_with("tel:")
+                    {
                         cx.open_url(&url);
+                    } else if let Some(anchor) = url.strip_prefix('#') {
+                        // 文書内見出しへ移動（概算スクロール）
+                        let wanted = heading_slug(&percent_decode(anchor));
+                        let blocks = cached_blocks(this);
+                        let found = blocks.iter().position(|block| {
+                            matches!(block, Block::Heading { spans, .. }
+                                if heading_slug(&span_plain_text(spans)) == wanted)
+                        });
+                        match found {
+                            Some(index) => {
+                                this.md_scroll
+                                    .set_offset(gpui::point(px(0.0), px(-(index as f32) * 48.0)));
+                            }
+                            None => {
+                                this.status = tf("preview.anchor_not_found", &[("url", &url)]);
+                            }
+                        }
+                    } else if url.contains("://")
+                        || url.starts_with("\\\\")
+                        || url.starts_with("//")
+                    {
+                        // 未知スキーム／UNCは開かない
+                        this.status = tf("preview.link_not_found", &[("url", &url)]);
                     } else {
-                        // 相対リンクはファイルとして開く（.md同士の移動用）
+                        // 相対リンクはファイルとして開く（%20・#見出し・?query対応）
+                        let decoded = percent_decode(&url);
+                        let path_part = decoded
+                            .split(['#', '?'])
+                            .next()
+                            .unwrap_or(&decoded)
+                            .to_string();
                         let base = this
                             .tab()
                             .path
                             .as_ref()
                             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-                        let path = PathBuf::from(&url);
+                        let path = PathBuf::from(&path_part);
                         let path = if path.is_absolute() {
                             path
                         } else {
@@ -695,6 +798,15 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(&text[ranges[0].clone()], "実装状況");
         assert_eq!(urls, vec!["#実装状況".to_string()]);
+    }
+
+    #[test]
+    fn percent_decode_and_slug() {
+        assert_eq!(percent_decode("my%20file.md"), "my file.md");
+        assert_eq!(percent_decode("%E8%A6%8B%E5%87%BA%E3%81%97"), "見出し");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(heading_slug("Hello World!"), "hello-world");
+        assert_eq!(heading_slug("実装 状況"), "実装-状況");
     }
 
     #[test]

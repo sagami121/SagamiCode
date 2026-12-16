@@ -12,7 +12,47 @@ use crate::{lang_code, lang_data, lang_text};
 /// 戻り値は（トークン列, この行の終了状態）。
 /// トークンの範囲は `line` に対するバイト範囲で、行全体を隙間なく覆う。
 /// `line` 末尾の改行（`\n` / `\r\n`）が含まれていてもよい（Plain になる）。
+/// 再帰ハイライト（シェルの `$(...)` ネスト等）の深さ上限。
+/// これを超えたら素のテキストとして返し、スタックオーバーフローと
+/// 二乗時間を避ける。
+const MAX_HIGHLIGHT_DEPTH: usize = 32;
+
+thread_local! {
+    static HIGHLIGHT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 深さカウンタを戻し忘れないためのガード。
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter() -> Option<Self> {
+        HIGHLIGHT_DEPTH.with(|depth| {
+            if depth.get() >= MAX_HIGHLIGHT_DEPTH {
+                None
+            } else {
+                depth.set(depth.get() + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        HIGHLIGHT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 pub fn highlight_line(lang: Language, line: &str, state: &State) -> (Vec<Token>, State) {
+    let Some(_guard) = DepthGuard::enter() else {
+        // ネストが深すぎる場合は全体を素のテキストとして返す。
+        let tokens = if line.is_empty() {
+            Vec::new()
+        } else {
+            vec![Token::new(TokenKind::Plain, 0..line.len())]
+        };
+        return (tokens, State::normal());
+    };
     match lang {
         Language::PlainText => {
             let mut s = Scanner::new(line);
@@ -209,7 +249,7 @@ pub(crate) fn continuation(s: &mut Scanner, lang: Language, state: &State) -> Op
 
 /// 属性 `#[...]` 本体の続きを括弧の深さを見ながら読み進める。
 /// 文字列リテラル内の括弧は数えない。
-pub(crate) fn scan_bracketed_body(s: &mut Scanner, mut depth: u16) -> (bool, u16) {
+pub(crate) fn scan_bracketed_body(s: &mut Scanner, mut depth: u32) -> (bool, u32) {
     while s.pos < s.bytes.len() {
         match s.bytes[s.pos] {
             b'"' => {
@@ -237,7 +277,7 @@ pub(crate) fn scan_bracketed_body(s: &mut Scanner, mut depth: u16) -> (bool, u16
 
 /// 現在位置の属性（`#[` / `#![` / `[[` から）を読み、属性として積む。
 /// `opener_len` は開始記号の長さ、`depth` は開始記号に含まれる開き括弧の数。
-pub(crate) fn bracketed_attribute(s: &mut Scanner, opener_len: usize, depth: u16) -> Option<State> {
+pub(crate) fn bracketed_attribute(s: &mut Scanner, opener_len: usize, depth: u32) -> Option<State> {
     let start = s.pos;
     s.pos += opener_len;
     let (closed, depth) = scan_bracketed_body(s, depth);
@@ -255,8 +295,8 @@ pub(crate) fn scan_block_comment_body(
     s: &mut Scanner,
     lang: Language,
     terminator: &CommentTerminator,
-    mut depth: u16,
-) -> (bool, u16) {
+    mut depth: u32,
+) -> (bool, u32) {
     let term = terminator.as_str();
     loop {
         if lang == Language::Rust && terminator == &CommentTerminator::StarSlash {

@@ -148,7 +148,7 @@ fn rust_prefixed_string(s: &mut Scanner) -> Option<Option<State>> {
                     None
                 } else {
                     Some(State::from_mode(Mode::RustRawString {
-                        hashes: hashes as u8,
+                        hashes: hashes as u32,
                     }))
                 });
             }
@@ -452,7 +452,10 @@ fn scan_regex(s: &mut Scanner) -> bool {
     let bytes = s.bytes;
     let mut i = s.pos + 1;
     let mut in_class = false;
-    while i < bytes.len() {
+    // 閉じない正規表現らしい並びが繰り返されても二乗にならないよう、
+    // 探索長に上限を設ける（これより長い正規表現は除算として扱う）。
+    let limit = (s.pos + 4096).min(bytes.len());
+    while i < limit {
         match bytes[i] {
             b'\\' => i += 1,
             b'[' => in_class = true,
@@ -604,8 +607,10 @@ fn c_string(s: &mut Scanner, cpp: bool) -> Option<Option<State>> {
             return None;
         }
         // R"delim( ... )delim"
+        // 区切りは最大 16 文字なので、'(' の探索は先頭付近だけに限る
+        // （R"R"R"... のような入力で末尾まで探し直さないため）。
         let after_quote = &rest[i + 1..];
-        let Some(open) = after_quote.find('(') else {
+        let Some(open) = after_quote.bytes().take(17).position(|c| c == b'(') else {
             return None;
         };
         let delimiter = &after_quote[..open];
@@ -705,7 +710,7 @@ pub(crate) fn lua(line: &str, state: &State) -> (Vec<Token>, State) {
 }
 
 /// `[` + `=`*level + `[` の形なら level を返す。
-fn long_bracket_level(text: &str) -> Option<u8> {
+fn long_bracket_level(text: &str) -> Option<u32> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&b'[') {
         return None;
@@ -715,7 +720,7 @@ fn long_bracket_level(text: &str) -> Option<u8> {
         level += 1;
     }
     if bytes.get(1 + level) == Some(&b'[') {
-        Some(level.min(255) as u8)
+        Some(level as u32)
     } else {
         None
     }
@@ -723,7 +728,12 @@ fn long_bracket_level(text: &str) -> Option<u8> {
 
 /// Lua 長括弧（文字列 / コメント）を読み進める。
 /// `prefix_len` は `--` など長括弧の前の部分の長さ。
-fn lua_long_bracket(s: &mut Scanner, prefix_len: usize, level: u8, comment: bool) -> Option<State> {
+fn lua_long_bracket(
+    s: &mut Scanner,
+    prefix_len: usize,
+    level: u32,
+    comment: bool,
+) -> Option<State> {
     let start = s.pos;
     s.pos += prefix_len + 1 + level as usize + 1;
     let term = format!("]{}]", "=".repeat(level as usize));

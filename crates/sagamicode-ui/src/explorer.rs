@@ -62,6 +62,10 @@ pub struct ExplorerState {
     selection_cleared: bool,
     children: HashMap<PathBuf, Vec<ExplorerEntry>>,
     truncated: HashSet<PathBuf>,
+    /// 読み込み済みフォルダの更新時刻（外部変更の反映用）
+    dir_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// 行数上限で切り捨てたか（表示で知らせる）
+    pub rows_truncated: std::cell::Cell<bool>,
     /// 右クリックメニュー（表示位置、対象パス、フォルダか）
     pub context: Option<(Point<Pixels>, PathBuf, bool)>,
     /// 名前入力欄の文字列（IME対象）
@@ -89,6 +93,8 @@ impl Default for ExplorerState {
             selection_cleared: false,
             children: HashMap::new(),
             truncated: HashSet::new(),
+            dir_stamps: HashMap::new(),
+            rows_truncated: std::cell::Cell::new(false),
             context: None,
             input: String::new(),
             input_kind: None,
@@ -110,6 +116,7 @@ impl ExplorerState {
         self.selection_cleared = false;
         self.children.clear();
         self.truncated.clear();
+        self.dir_stamps.clear();
         self.context = None;
         self.ignored.clear();
         self.load(&root);
@@ -149,7 +156,13 @@ impl ExplorerState {
         });
         if truncated {
             self.truncated.insert(dir.to_path_buf());
+        } else {
+            self.truncated.remove(dir);
         }
+        self.dir_stamps.insert(
+            dir.to_path_buf(),
+            std::fs::metadata(dir).and_then(|meta| meta.modified()).ok(),
+        );
         self.children.insert(dir.to_path_buf(), entries);
         // 新しく表示されるエントリのignore判定が必要。
         self.ignore_dirty = true;
@@ -175,6 +188,29 @@ impl ExplorerState {
         self.children.remove(dir);
         self.truncated.remove(dir);
         self.load(dir);
+    }
+
+    /// 外部で変わった読み込み済みフォルダを読み直す。変化があれば true。
+    pub fn refresh_changed_dirs(&mut self) -> bool {
+        let dirs: Vec<PathBuf> = self.children.keys().cloned().collect();
+        let mut changed = false;
+        for dir in dirs {
+            let stamp = std::fs::metadata(&dir)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if self.dir_stamps.get(&dir).copied() != Some(stamp) {
+                // 消えたフォルダはキャッシュから外す（ルートは残して通知側に任せる）
+                if stamp.is_none() && Some(&dir) != self.root.as_ref() {
+                    self.children.remove(&dir);
+                    self.dir_stamps.remove(&dir);
+                    self.expanded.remove(&dir);
+                } else {
+                    self.refresh_dir(&dir);
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn toggle(&mut self, dir: &Path) {
@@ -204,6 +240,41 @@ impl ExplorerState {
         !self.selection_cleared && current.map(|c| c.as_path()) == Some(path)
     }
 
+    /// 改名に合わせてルート・展開・キャッシュのパスを付け替える。
+    pub fn remap_path(&mut self, old: &Path, new: &Path) {
+        let remap = |path: &PathBuf| -> PathBuf {
+            match path.strip_prefix(old) {
+                Ok(rest) => new.join(rest),
+                Err(_) => path.clone(),
+            }
+        };
+        if let Some(root) = &self.root {
+            self.root = Some(remap(root));
+        }
+        self.expanded = self.expanded.iter().map(remap).collect();
+        if let Some(selected) = &self.selected {
+            self.selected = Some(remap(selected));
+        }
+        self.children = self
+            .children
+            .drain()
+            .map(|(dir, mut entries)| {
+                for entry in &mut entries {
+                    entry.path = remap(&entry.path);
+                }
+                (remap(&dir), entries)
+            })
+            .collect();
+        self.truncated = self.truncated.iter().map(remap).collect();
+        self.dir_stamps = self
+            .dir_stamps
+            .drain()
+            .map(|(dir, stamp)| (remap(&dir), stamp))
+            .collect();
+        self.ignored = self.ignored.iter().map(remap).collect();
+        self.ignore_dirty = true;
+    }
+
     pub fn cancel_input(&mut self) {
         self.input_kind = None;
         self.input.clear();
@@ -215,6 +286,7 @@ impl ExplorerState {
         if let Some(root) = &self.root {
             self.collect_rows(root, 0, &mut rows);
         }
+        self.rows_truncated.set(rows.len() >= MAX_ROWS);
         rows
     }
 
@@ -232,6 +304,47 @@ impl ExplorerState {
             }
         }
     }
+}
+
+/// ファイル／フォルダ名として安全か。
+/// Windows予約名・ADS（コロン）・末尾ドット/空白・.git・禁止文字・長さを弾く。
+pub fn validate_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.trim() != name
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(".git")
+        || name.ends_with('.')
+        || name.len() > 255
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
+    }) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    if (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem[3..]
+            .chars()
+            .all(|c| matches!(c, '1'..='9' | '¹' | '²' | '³'))
+    {
+        return false;
+    }
+    true
 }
 
 /// バイナリらしい拡張子か（薄表示用）。
@@ -287,14 +400,18 @@ impl NoteApp {
             cx.spawn(async move |this, cx| {
                 let picked = cx
                     .background_executor()
-                    .spawn(async move { file_dialog::pick_folder_blocking().flatten() })
+                    .spawn(async move { file_dialog::pick_folder_blocking() })
                     .await;
-                if let Some(path) = picked {
-                    let _ = this.update(cx, |this, cx| {
-                        this.explorer_set_root(path, cx);
-                        cx.notify();
-                    });
-                }
+                let _ = this.update(cx, |this, cx| {
+                    match picked {
+                        Ok(Some(path)) => this.explorer_set_root(path, cx),
+                        Ok(None) => {}
+                        Err(_) => {
+                            this.status = t("msg.dialog_failed").to_string();
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -384,10 +501,12 @@ impl NoteApp {
         let Some(kind) = self.explorer.input_kind.take() else {
             return;
         };
-        let name = self.explorer.input.trim().to_string();
+        let raw_name = self.explorer.input.clone();
+        let name = raw_name.trim().to_string();
         self.explorer.input.clear();
         self.target = FocusTarget::Editor;
-        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        // 前後の空白・末尾ドット等は勝手に変形せず不正として知らせる
+        if raw_name != name || !validate_entry_name(&name) {
             self.status = t("explorer.invalid_name").to_string();
             return;
         }
@@ -424,11 +543,17 @@ impl NoteApp {
                 if new_path == path {
                     return;
                 }
+                // 既存パスへの改名は上書きになるため拒否する
+                // （大文字小文字だけの変更は同一ファイルとして許す）
+                if new_path.exists() && !crate::paths_equal(&new_path, &path) {
+                    self.status = t("explorer.invalid_name").to_string();
+                    return;
+                }
                 match std::fs::rename(&path, &new_path) {
                     Ok(()) => {
                         // 開いているタブのパスも追従させる
                         for tab in &mut self.tabs {
-                            if let Some(tab_path) = &tab.path {
+                            if let Some(tab_path) = &tab.path.clone() {
                                 if let Ok(rest) = tab_path.strip_prefix(&path) {
                                     let updated = new_path.join(rest);
                                     tab.title = updated
@@ -436,10 +561,23 @@ impl NoteApp {
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| name.clone());
                                     tab.path = Some(updated);
+                                    tab.disk_stamp = crate::file_stamp(tab.path.as_ref().unwrap());
+                                }
+                            }
+                            if let Some(diff) = &mut tab.diff_tab {
+                                if let Ok(rest) = diff.root.strip_prefix(&path) {
+                                    diff.root = new_path.join(rest);
                                 }
                             }
                         }
+                        // エクスプローラールート／展開状態も追従させる
+                        self.explorer.remap_path(&path, &new_path);
+                        if let Some(root) = &self.explorer.root.clone() {
+                            self.config.explorer_root = root.to_string_lossy().into_owned();
+                            self.save_config();
+                        }
                         self.explorer.refresh_dir(&parent);
+                        self.scm_stale = true;
                         self.status = tf("explorer.renamed", &[("name", &name)]);
                     }
                     Err(e) => {
@@ -459,7 +597,15 @@ impl NoteApp {
         };
         match result {
             Ok(()) => {
-                // 削除したファイル（配下含む）を開いているタブを閉じる
+                // 削除したファイル（配下含む）を開いている未編集タブを閉じる。
+                // 未保存タブは内容を保持し、その旨を知らせる。
+                let dirty_kept = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.dirty && tab.path.as_ref().is_some_and(|p| p.starts_with(&path))
+                    })
+                    .count();
                 let mut index = 0;
                 while index < self.tabs.len() {
                     let under = self.tabs[index]
@@ -472,11 +618,30 @@ impl NoteApp {
                         index += 1;
                     }
                 }
-                if let Some(parent) = path.parent() {
+                if self
+                    .explorer
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| root.starts_with(&path))
+                {
+                    self.explorer.root = None;
+                    self.explorer.children.clear();
+                    self.explorer.expanded.clear();
+                    self.config.explorer_root = String::new();
+                    self.save_config();
+                } else if let Some(parent) = path.parent() {
                     let parent = parent.to_path_buf();
                     self.explorer.refresh_dir(&parent);
                 }
-                self.status = tf("explorer.deleted", &[("name", &path.display().to_string())]);
+                self.scm_stale = true;
+                self.status = if dirty_kept > 0 {
+                    tf(
+                        "explorer.deleted_dirty_tabs",
+                        &[("count", &dirty_kept.to_string())],
+                    )
+                } else {
+                    tf("explorer.deleted", &[("name", &path.display().to_string())])
+                };
             }
             Err(e) => self.status = tf("explorer.delete_failed", &[("error", &e.to_string())]),
         }
@@ -792,6 +957,17 @@ pub fn render_panel(
                 .child(div().flex_1().min_w_0().truncate().child(entry.name)),
         );
     }
+    if app.explorer.rows_truncated.get() {
+        list = list.child(
+            div()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(t("explorer.truncated_rows")),
+        );
+    }
     if app.explorer.truncated.contains(&root) {
         list = list.child(
             div()
@@ -993,10 +1169,18 @@ pub fn render_context_menu(
         this.explorer.delete_confirm = Some(path);
     }));
 
+    // 右端・下端ではみ出さないよう位置を寄せる
+    let menu_x = f32::from(position.x)
+        .min((app.viewport_width - 248.0).max(0.0))
+        .max(0.0);
+    let menu_height = 32.0 + items.len() as f32 * 30.0;
+    let menu_y = f32::from(position.y)
+        .min((app.viewport_height - menu_height - 8.0).max(0.0))
+        .max(0.0);
     let mut menu = div()
         .absolute()
-        .left(position.x)
-        .top(position.y)
+        .left(px(menu_x))
+        .top(px(menu_y))
         .w(px(240.0))
         .p_1()
         .rounded_lg()
@@ -1131,12 +1315,23 @@ pub fn render_delete_confirm(
                                 t("explorer.delete_file_q")
                             }),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child(tf("explorer.delete_confirm", &[("name", &name)])),
-                    )
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child({
+                        let dirty_count = app
+                            .tabs
+                            .iter()
+                            .filter(|tab| {
+                                tab.dirty && tab.path.as_ref().is_some_and(|p| p.starts_with(&path))
+                            })
+                            .count();
+                        if dirty_count > 0 {
+                            tf(
+                                "explorer.delete_confirm_dirty",
+                                &[("name", &name), ("count", &dirty_count.to_string())],
+                            )
+                        } else {
+                            tf("explorer.delete_confirm", &[("name", &name)])
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1236,6 +1431,20 @@ mod tests {
         let current = sub.join("a.txt");
         assert!(!state.is_highlighted(&current, Some(&current)));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn entry_name_validation() {
+        assert!(validate_entry_name("main.rs"));
+        assert!(validate_entry_name(".gitignore"));
+        assert!(!validate_entry_name("CON"));
+        assert!(!validate_entry_name("con.txt"));
+        assert!(!validate_entry_name("COM1"));
+        assert!(!validate_entry_name("file.txt:ads"));
+        assert!(!validate_entry_name("name."));
+        assert!(!validate_entry_name(" name"));
+        assert!(!validate_entry_name(".git"));
+        assert!(!validate_entry_name("a/b"));
     }
 
     #[test]

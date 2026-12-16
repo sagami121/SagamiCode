@@ -34,14 +34,19 @@ pub fn char_display_width(ch: char, width_so_far: f32) -> f32 {
         return TAB_WIDTH - (width_so_far % TAB_WIDTH);
     }
     let cp = ch as u32;
-    // 制御文字・結合文字・異体字セレクタ・ZWJ等は幅を持たない
+    // 制御文字・結合文字・異体字セレクタ・ZWJ・肌色修飾子等は幅を持たない
     if cp < 0x20
         || (0x7f..0xa0).contains(&cp)
         || (0x0300..=0x036f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
         || (0x20d0..=0x20f0).contains(&cp)
         || (0xfe00..=0xfe0f).contains(&cp)
+        || (0xfe20..=0xfe2f).contains(&cp)
         || (0xe0100..=0xe01ef).contains(&cp)
-        || cp == 0x200d
+        || (0xe0020..=0xe007f).contains(&cp) // タグ文字（国旗の細分旗等）
+        || (0x1f3fb..=0x1f3ff).contains(&cp) // 絵文字の肌色修飾子
+        || matches!(cp, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0xfeff)
     {
         return 0.0;
     }
@@ -63,21 +68,60 @@ pub fn char_display_width(ch: char, width_so_far: f32) -> f32 {
         | 0x17000..=0x187f7 // 西夏文字
         | 0x18800..=0x18cd5
         | 0x1b000..=0x1b152 // 仮名拡張
-        | 0x1f200..=0x1f2ff // 囲み漢字
-        | 0x1f300..=0x1f64f // 絵文字
-        | 0x1f900..=0x1f9ff // 絵文字（補助）
+        | 0x1f000..=0x1faff // 絵文字全般（麻雀・囲み・国旗の地域指示子・交通・補助等）
         | 0x20000..=0x2fffd // CJK統合漢字拡張B以降
         | 0x30000..=0x3fffd
     );
     if wide { FULL_CHAR_UNITS } else { 1.0 }
 }
 
+/// ZWJ 結合・国旗（地域指示子ペア）のような複数文字で 1 グリフに
+/// なる列を考慮した幅計算の状態。
+#[derive(Clone, Copy, Default)]
+struct WidthState {
+    /// 直前が ZWJ（次の文字は結合されて幅を持たない）。
+    after_zwj: bool,
+    /// 地域指示子が 1 つだけ来ている（次の地域指示子とペアで国旗になる）。
+    regional_indicator_pending: bool,
+}
+
+impl WidthState {
+    /// `ch` の表示幅を返し、状態を進める。`width_so_far` はタブ計算用。
+    fn next_width(&mut self, ch: char, width_so_far: f32) -> f32 {
+        let cp = ch as u32;
+        if cp == 0x200d {
+            self.after_zwj = true;
+            return 0.0;
+        }
+        if self.after_zwj {
+            // ZWJ の次の文字は前のグリフに結合する（家族絵文字等）。
+            self.after_zwj = false;
+            self.regional_indicator_pending = false;
+            return 0.0;
+        }
+        if (0x1f1e6..=0x1f1ff).contains(&cp) {
+            if self.regional_indicator_pending {
+                self.regional_indicator_pending = false;
+                return 0.0;
+            }
+            self.regional_indicator_pending = true;
+            return FULL_CHAR_UNITS;
+        }
+        // 異体字セレクタや修飾子では国旗ペアの待ち状態を壊さない。
+        if char_display_width(ch, width_so_far) != 0.0 {
+            self.regional_indicator_pending = false;
+        }
+        char_display_width(ch, width_so_far)
+    }
+}
+
 /// 行頭から `col` 文字目（その文字を含まない）までの表示幅。
 /// `col` が行の文字数を超えたら行全体の幅を返す。
 pub fn display_width_up_to(text: &str, col: usize) -> f32 {
     let mut width = 0.0;
+    let mut state = WidthState::default();
     for ch in text.chars().take(col) {
-        width += char_display_width(ch, width);
+        width += state.next_width(ch, width);
     }
     width
 }
@@ -94,8 +138,9 @@ pub fn col_for_display_width(text: &str, target: f32) -> usize {
         return 0;
     }
     let mut width = 0.0f32;
+    let mut state = WidthState::default();
     for (col, ch) in text.chars().enumerate() {
-        let w = char_display_width(ch, width);
+        let w = state.next_width(ch, width);
         if w == 0.0 {
             // 結合文字等は単独では止まらず、直前の文字と一緒に扱う
             continue;
@@ -114,6 +159,17 @@ pub fn col_for_display_width(text: &str, target: f32) -> usize {
 /// フォントの実際の送り幅が想定比率（半角0.55em・全角1.0em）と
 /// ずれる環境でも、描画・クリック・カーソル位置を一致させるために使う。
 pub fn char_width_px_measured(ch: char, width_so_far_px: f32, half_px: f32, full_px: f32) -> f32 {
+    units_to_px(
+        char_display_width(ch, 0.0),
+        ch,
+        width_so_far_px,
+        half_px,
+        full_px,
+    )
+}
+
+/// 表示幅単位を実測 px に換算する（タブだけは位置依存）。
+fn units_to_px(units: f32, ch: char, width_so_far_px: f32, half_px: f32, full_px: f32) -> f32 {
     if ch == '\t' {
         let tab_px = TAB_WIDTH * half_px;
         if tab_px <= 0.0 {
@@ -121,7 +177,6 @@ pub fn char_width_px_measured(ch: char, width_so_far_px: f32, half_px: f32, full
         }
         return tab_px - (width_so_far_px % tab_px);
     }
-    let units = char_display_width(ch, 0.0);
     if units == 0.0 {
         0.0
     } else if units == FULL_CHAR_UNITS {
@@ -134,8 +189,10 @@ pub fn char_width_px_measured(ch: char, width_so_far_px: f32, half_px: f32, full
 /// 行頭から `col` 文字目（その文字を含まない）までの幅px（実測送り幅）。
 pub fn text_width_px_up_to(text: &str, col: usize, half_px: f32, full_px: f32) -> f32 {
     let mut width = 0.0;
+    let mut state = WidthState::default();
     for ch in text.chars().take(col) {
-        width += char_width_px_measured(ch, width, half_px, full_px);
+        let units = state.next_width(ch, 0.0);
+        width += units_to_px(units, ch, width, half_px, full_px);
     }
     width
 }
@@ -147,8 +204,10 @@ pub fn col_for_text_width_px(text: &str, target_px: f32, half_px: f32, full_px: 
         return 0;
     }
     let mut width = 0.0f32;
+    let mut state = WidthState::default();
     for (col, ch) in text.chars().enumerate() {
-        let w = char_width_px_measured(ch, width, half_px, full_px);
+        let units = state.next_width(ch, 0.0);
+        let w = units_to_px(units, ch, width, half_px, full_px);
         if w == 0.0 {
             continue;
         }
@@ -175,6 +234,7 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
     const KEEP_COLS: usize = 4096;
     let keep_from = scroll_col.max(cursor_col.saturating_sub(KEEP_COLS));
     let mut width = 0.0f32;
+    let mut state = WidthState::default();
     let mut widths = Vec::with_capacity(cursor_col - keep_from + 1);
     for (col, ch) in text.chars().enumerate() {
         if (keep_from..=cursor_col).contains(&col) {
@@ -183,7 +243,7 @@ pub fn adjusted_scroll_col(text: &str, scroll_col: usize, cursor_col: usize) -> 
         if col == cursor_col {
             break;
         }
-        width += char_display_width(ch, width);
+        width += state.next_width(ch, width);
     }
     if widths.len() < cursor_col - keep_from + 1 {
         // 行がカーソル列より短い場合は行末の幅で締める
@@ -327,5 +387,27 @@ mod tests {
         // 半角33文字分送れば残り（幅約79.7）が収まる
         let mixed = format!("{}{}", "a".repeat(40), "あ".repeat(40));
         assert_eq!(adjusted_scroll_col(&mixed, 0, 80), 33);
+    }
+    #[test]
+    fn emoji_zwj_skin_tone_and_flag_widths() {
+        let f = FULL_CHAR_UNITS;
+        // 交通系絵文字（従来は半角扱いだった範囲）も全角
+        assert_width(display_width("🚀"), f);
+        assert_width(display_width("🪐"), f);
+        // 肌色修飾子は幅を持たない
+        assert_width(display_width("👍🏽"), f);
+        // ZWJ 結合（家族絵文字）は 1 グリフ分
+        assert_width(display_width("👨\u{200d}👩\u{200d}👧"), f);
+        assert_width(display_width("a👨\u{200d}👩b"), 2.0 + f);
+        // 国旗（地域指示子ペア）は 1 グリフ分、2 つ並べば 2 グリフ分
+        assert_width(display_width("🇯🇵"), f);
+        assert_width(display_width("🇯🇵🇺🇸"), 2.0 * f);
+        // 異体字セレクタ付き
+        assert_width(display_width("❤️"), 1.0); // U+2764 は半角扱いのまま + VS16 は幅0
+        // クリック列変換でも結合列の途中に止まらない
+        let text = "a👨\u{200d}👩b";
+        assert_eq!(col_for_display_width(text, 1.0 + f * 0.6), 4);
+        assert_eq!(text_width_px_up_to("👨\u{200d}👩", 3, 7.0, 14.0), 14.0);
+        assert_eq!(col_for_text_width_px("🇯🇵x", 14.0 * 0.6, 7.0, 14.0), 2);
     }
 }

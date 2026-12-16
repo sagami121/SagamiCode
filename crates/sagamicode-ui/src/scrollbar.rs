@@ -92,7 +92,16 @@ impl BarGeom {
         position: f32,
         max_scroll: f32,
     ) -> Option<Self> {
-        if track_len <= 0.0 || content <= visible || max_scroll <= 0.0 {
+        if !track_len.is_finite()
+            || !content.is_finite()
+            || !visible.is_finite()
+            || !position.is_finite()
+            || !max_scroll.is_finite()
+            || track_len <= 0.0
+            || content <= visible
+            || visible <= 0.0
+            || max_scroll <= 0.0
+        {
             return None;
         }
         let thumb_len =
@@ -160,6 +169,11 @@ pub fn render_bar(
     let Some(geom) = geom else {
         return div().into_any_element();
     };
+    // 代替画面ではターミナルのスクロールバーを出さない
+    // （呼び出し側が geom を渡してもここで遮断する）
+    if target == ScrollTarget::Terminal && app.terminal.active_is_alt_screen() {
+        return div().into_any_element();
+    }
     let horizontal = target.horizontal();
     let dragging = app
         .scrollbar_drag
@@ -272,6 +286,11 @@ impl NoteApp {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        // 代替画面ではドラッグ自体を開始しない（主画面の
+        // スクロールバックを代替画面表示中に動かさない）
+        if target == ScrollTarget::Terminal && self.terminal.active_is_alt_screen() {
+            return;
+        }
         let pointer = if target.horizontal() {
             f32::from(event.position.x)
         } else {
@@ -296,6 +315,16 @@ impl NoteApp {
     /// トラックやパネルの外へ出ても追従する）。
     pub fn on_scrollbar_drag_move(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
         if self.scrollbar_drag.is_none() {
+            return;
+        }
+        // ドラッグ中に代替画面へ入ったらドラッグを打ち切る
+        if self
+            .scrollbar_drag
+            .as_ref()
+            .is_some_and(|drag| drag.target == ScrollTarget::Terminal)
+            && self.terminal.active_is_alt_screen()
+        {
+            self.end_scrollbar_drag(cx);
             return;
         }
         // ウィンドウ外でボタンを離した場合も、次にポインタが戻った時点で確定する
@@ -324,6 +353,9 @@ impl NoteApp {
         } else {
             f32::from(position.y)
         };
+        if !pointer.is_finite() || !grab_offset.is_finite() {
+            return;
+        }
         let travel = (geom.track_len - geom.thumb_len).max(1.0);
         let fraction = ((pointer - grab_offset - geom.track_start) / travel).clamp(0.0, 1.0);
         let value = fraction * geom.max_scroll;
@@ -335,6 +367,9 @@ impl NoteApp {
                 self.tab_mut().scroll_col = value.round() as usize;
             }
             ScrollTarget::Terminal => {
+                if self.terminal.active_is_alt_screen() {
+                    return;
+                }
                 // valueは表示開始行（0=最古）。遡り量へ変換する
                 let index = self.terminal.active;
                 if let Some(session) = self.terminal.sessions.get_mut(index) {

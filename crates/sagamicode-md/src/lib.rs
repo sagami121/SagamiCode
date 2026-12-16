@@ -115,14 +115,53 @@ pub enum Block {
 /// Markdown テキストをブロック列にパースする。
 pub fn parse(text: &str) -> Vec<Block> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized: std::borrow::Cow<'_, str> = if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let lines: Vec<&str> = normalized.split('\n').collect();
     parse_blocks(&lines, 0)
 }
 
 /// インライン記法だけをパースする（見出しや表セルなどの部品用）。
 pub fn parse_inline(text: &str) -> Vec<Span> {
-    parse_inline_with(text, &Style::default(), 0)
+    let mut budget = InlineBudget::for_text(text);
+    parse_inline_with(text, &Style::default(), 0, &mut budget)
+}
+
+/// インライン解析の探索作業量の上限。
+///
+/// `[[[[...` や `*a *a *a ...` のような入力では、閉じ記号の探索が
+/// 開始位置ごとに末尾まで走って二乗時間になる。探索で走査した
+/// 文字数を数え、入力長に比例する上限を超えたら残りを素のテキスト
+/// として扱うことで、全体を線形時間に抑える（通常の文書では
+/// 上限に達しない）。
+struct InlineBudget {
+    remaining: usize,
+}
+
+impl InlineBudget {
+    fn for_text(text: &str) -> Self {
+        Self {
+            remaining: text.len().saturating_mul(32).saturating_add(8192),
+        }
+    }
+
+    /// `n` 文字分の探索を消費する。予算切れなら false。
+    fn charge(&mut self, n: usize) -> bool {
+        if self.remaining < n {
+            self.remaining = 0;
+            false
+        } else {
+            self.remaining -= n;
+            true
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -244,21 +283,27 @@ fn parse_paragraph(lines: &[&str], i: &mut usize) -> Block {
 fn join_lines(lines: &[&str]) -> String {
     let mut out = String::new();
     let mut prev_hard_break = false;
+    // 蓄積した出力の末尾文字を保持する（行ごとに out.chars().last() で
+    // 先頭から数え直すと段落全体で二乗になるため）。
+    let mut prev_char: Option<char> = None;
     for (idx, line) in lines.iter().enumerate() {
         let content = line.trim();
         if idx > 0 {
             if prev_hard_break {
                 out.push('\n');
             } else {
-                let prev = out.chars().last();
                 let next = content.chars().next();
-                let both_cjk = matches!((prev, next), (Some(a), Some(b)) if is_cjk(a) && is_cjk(b));
+                let both_cjk =
+                    matches!((prev_char, next), (Some(a), Some(b)) if is_cjk(a) && is_cjk(b));
                 if !both_cjk {
                     out.push(' ');
                 }
             }
         }
         out.push_str(content);
+        if let Some(last) = content.chars().next_back() {
+            prev_char = Some(last);
+        }
         let trailing_spaces = line.len() - line.trim_end_matches(' ').len();
         let trailing_backslashes = line
             .trim_end()
@@ -412,7 +457,7 @@ fn parse_indented_code(lines: &[&str], i: &mut usize) -> Block {
         if leading_indent_cols(line) < 4 {
             break;
         }
-        body.push(strip_columns(line, 4).unwrap_or_default());
+        body.push(strip_columns(line, 4).unwrap_or_default().into_owned());
         *i += 1;
     }
     Block::Code {
@@ -748,7 +793,11 @@ fn parse_list(lines: &[&str], i: &mut usize, depth: usize) -> Block {
                 break;
             }
             if leading_indent_cols(line) >= content_col {
-                item_lines.push(strip_columns(line, content_col).unwrap_or_default());
+                item_lines.push(
+                    strip_columns(line, content_col)
+                        .unwrap_or_default()
+                        .into_owned(),
+                );
                 *i += 1;
                 continue;
             }
@@ -818,9 +867,10 @@ fn leading_indent_cols(line: &str) -> usize {
 /// 行頭から `cols` 列分のインデントを取り除く。
 /// タブが途中で切れる場合は残りをスペースで補う。
 /// インデントが足りなければ `None`。
-fn strip_columns(line: &str, cols: usize) -> Option<String> {
+/// 判定だけの呼び出しで長大行をコピーしないよう、可能な場合は借用を返す。
+fn strip_columns<'a>(line: &'a str, cols: usize) -> Option<std::borrow::Cow<'a, str>> {
     if cols == 0 {
-        return Some(line.to_string());
+        return Some(std::borrow::Cow::Borrowed(line));
     }
     let mut col = 0usize;
     for (byte, c) in line.char_indices() {
@@ -828,7 +878,7 @@ fn strip_columns(line: &str, cols: usize) -> Option<String> {
             ' ' => {
                 col += 1;
                 if col >= cols {
-                    return Some(line[byte + 1..].to_string());
+                    return Some(std::borrow::Cow::Borrowed(&line[byte + 1..]));
                 }
             }
             '\t' => {
@@ -836,7 +886,10 @@ fn strip_columns(line: &str, cols: usize) -> Option<String> {
                 if col + width >= cols {
                     let rest = &line[byte + 1..];
                     let leftover = col + width - cols;
-                    return Some(format!("{}{rest}", " ".repeat(leftover)));
+                    return Some(std::borrow::Cow::Owned(format!(
+                        "{}{rest}",
+                        " ".repeat(leftover)
+                    )));
                 }
                 col += width;
             }
@@ -845,7 +898,7 @@ fn strip_columns(line: &str, cols: usize) -> Option<String> {
     }
     // 空白だけの行でちょうど／余分に消費した場合。
     if col >= cols {
-        Some(String::new())
+        Some(std::borrow::Cow::Borrowed(""))
     } else {
         None
     }
@@ -905,7 +958,12 @@ fn flush_plain(spans: &mut Vec<Span>, plain: &mut String, style: &Style) {
     }
 }
 
-fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
+fn parse_inline_with(
+    text: &str,
+    style: &Style,
+    depth: usize,
+    budget: &mut InlineBudget,
+) -> Vec<Span> {
     if depth > MAX_DEPTH {
         return vec![span_from(style, text.to_string(), None)];
     }
@@ -919,6 +977,11 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
     let mut link_dead = false;
 
     while i < text.len() {
+        if budget.exhausted() {
+            // 探索予算切れ: 残りは素のテキストとして扱い、二乗時間を避ける。
+            plain.push_str(&text[i..]);
+            break;
+        }
         let rest = &text[i..];
         let ch = rest.chars().next().expect("i は文字境界");
         if ch == '\\' {
@@ -951,7 +1014,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
             }
         } else if ch == '`' {
             let run = count_run(rest, '`');
-            if let Some((content_start, content_end, end)) = find_code_span(text, i, run) {
+            if let Some((content_start, content_end, end)) = find_code_span(text, i, run, budget) {
                 flush_plain(&mut spans, &mut plain, style);
                 let mut code_style = style.clone();
                 code_style.code = true;
@@ -979,7 +1042,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                 cached_link_paren.is_some()
             };
             let parsed = if possible {
-                parse_link_like(text, i)
+                parse_link_like(text, i, budget)
             } else {
                 None
             };
@@ -987,10 +1050,11 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                 Some((label, dest, true, end)) => {
                     flush_plain(&mut spans, &mut plain, style);
                     // alt は装飾を取り除いた素のテキストにする。
-                    let alt: String = parse_inline_with(&label, &Style::default(), depth + 1)
-                        .iter()
-                        .map(|s| s.text.as_str())
-                        .collect();
+                    let alt: String =
+                        parse_inline_with(&label, &Style::default(), depth + 1, budget)
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect();
                     push_span(&mut spans, span_from(style, alt, Some(dest)));
                     i = end;
                     prev_char = Some(')');
@@ -1002,7 +1066,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                     if label.is_empty() {
                         push_span(&mut spans, span_from(&link_style, dest, None));
                     } else {
-                        for span in parse_inline_with(&label, &link_style, depth + 1) {
+                        for span in parse_inline_with(&label, &link_style, depth + 1, budget) {
                             push_span(&mut spans, span);
                         }
                     }
@@ -1016,14 +1080,14 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                 }
             }
         } else if ch == '<' {
-            if let Some((label, dest, end)) = parse_autolink(text, i) {
+            if let Some((label, dest, end)) = parse_autolink(text, i, budget) {
                 flush_plain(&mut spans, &mut plain, style);
                 let mut link_style = style.clone();
                 link_style.link = Some(dest);
                 push_span(&mut spans, span_from(&link_style, label, None));
                 i = end;
                 prev_char = Some('>');
-            } else if let Some((name, end)) = parse_html_tag(text, i) {
+            } else if let Some((name, end)) = parse_html_tag(text, i, budget) {
                 if name == "br" {
                     plain.push('\n');
                     prev_char = Some('\n');
@@ -1043,7 +1107,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                 .next()
                 .is_some_and(|c| !c.is_whitespace());
             let closing = if opens {
-                find_closing_strike(text, content_start)
+                find_closing_strike(text, content_start, budget)
             } else {
                 None
             };
@@ -1056,6 +1120,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                         &text[content_start..close_start],
                         &strike_style,
                         depth + 1,
+                        budget,
                     ) {
                         push_span(&mut spans, span);
                     }
@@ -1084,7 +1149,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                 };
                 for &len in candidates {
                     let Some((close_start, close_run)) =
-                        find_closing_emphasis(text, content_start, ch, len, 0)
+                        find_closing_emphasis(text, content_start, ch, len, 0, budget)
                     else {
                         continue;
                     };
@@ -1109,7 +1174,7 @@ fn parse_inline_with(text: &str, style: &Style, depth: usize) -> Vec<Span> {
                             emph_style.italic = true;
                         }
                     }
-                    for span in parse_inline_with(content, &emph_style, depth + 1) {
+                    for span in parse_inline_with(content, &emph_style, depth + 1, budget) {
                         push_span(&mut spans, span);
                     }
                     i = close_start + close_run;
@@ -1140,10 +1205,18 @@ fn count_run(s: &str, ch: char) -> usize {
 }
 
 /// コードスパンの閉じを探す。戻り値は (中身の開始, 中身の終了, 全体の終了)。
-fn find_code_span(text: &str, start: usize, run: usize) -> Option<(usize, usize, usize)> {
+fn find_code_span(
+    text: &str,
+    start: usize,
+    run: usize,
+    budget: &mut InlineBudget,
+) -> Option<(usize, usize, usize)> {
     let content_start = start + run;
     let mut i = content_start;
     while i < text.len() {
+        if !budget.charge(1) {
+            return None;
+        }
         if text[i..].starts_with('`') {
             let closing_run = count_run(&text[i..], '`');
             if closing_run == run {
@@ -1174,10 +1247,14 @@ fn find_closing_emphasis(
     ch: char,
     len: usize,
     depth: usize,
+    budget: &mut InlineBudget,
 ) -> Option<(usize, usize)> {
     let mut i = from;
     let mut prev: Option<char> = None;
     while i < text.len() {
+        if !budget.charge(1) {
+            return None;
+        }
         let rest = &text[i..];
         let c = rest.chars().next().expect("i は文字境界");
         if c == '\\' {
@@ -1190,7 +1267,7 @@ fn find_closing_emphasis(
         }
         if c == '`' {
             let run = count_run(rest, '`');
-            match find_code_span(text, i, run) {
+            match find_code_span(text, i, run, budget) {
                 Some((_, _, end)) => i = end,
                 None => i += run,
             }
@@ -1205,7 +1282,7 @@ fn find_closing_emphasis(
                 let after = text[i + run..].chars().next();
                 if after.is_some_and(|n| !n.is_whitespace()) {
                     if let Some((close_start, _)) =
-                        find_closing_emphasis(text, i + run, ch, nested_len, depth + 1)
+                        find_closing_emphasis(text, i + run, ch, nested_len, depth + 1, budget)
                     {
                         // 閉じ列のうち nested_len 分だけ消費し、余りは外側に残す。
                         i = close_start + nested_len;
@@ -1236,10 +1313,13 @@ fn find_closing_emphasis(
     None
 }
 
-fn find_closing_strike(text: &str, from: usize) -> Option<usize> {
+fn find_closing_strike(text: &str, from: usize, budget: &mut InlineBudget) -> Option<usize> {
     let mut i = from;
     let mut prev: Option<char> = None;
     while i < text.len() {
+        if !budget.charge(1) {
+            return None;
+        }
         let rest = &text[i..];
         let c = rest.chars().next().expect("i は文字境界");
         if c == '\\' {
@@ -1252,7 +1332,7 @@ fn find_closing_strike(text: &str, from: usize) -> Option<usize> {
         }
         if c == '`' {
             let run = count_run(rest, '`');
-            match find_code_span(text, i, run) {
+            match find_code_span(text, i, run, budget) {
                 Some((_, _, end)) => i = end,
                 None => i += run,
             }
@@ -1270,13 +1350,20 @@ fn find_closing_strike(text: &str, from: usize) -> Option<usize> {
 
 /// `[label](dest)` / `![label](dest)` をパースする。
 /// 戻り値は (ラベル, 宛先, 画像かどうか, 全体の終了位置)。
-fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, usize)> {
+fn parse_link_like(
+    text: &str,
+    start: usize,
+    budget: &mut InlineBudget,
+) -> Option<(String, String, bool, usize)> {
     let image = text[start..].starts_with("![");
     let label_start = start + if image { 2 } else { 1 };
     // 対応する `]` を探す（角括弧のネスト・コード・エスケープを考慮）。
     let mut depth = 1usize;
     let mut i = label_start;
     while i < text.len() {
+        if !budget.charge(1) {
+            return None;
+        }
         let rest = &text[i..];
         let c = rest.chars().next().expect("i は文字境界");
         match c {
@@ -1288,7 +1375,7 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
             }
             '`' => {
                 let run = count_run(rest, '`');
-                match find_code_span(text, i, run) {
+                match find_code_span(text, i, run, budget) {
                     Some((_, _, end)) => i = end,
                     None => i += run,
                 }
@@ -1315,9 +1402,20 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
     if !text[pos..].starts_with('(') {
         return None;
     }
-    pos = skip_whitespace(text, pos + 1);
+    pos = skip_whitespace(text, pos + 1, budget);
     let dest = if text[pos..].starts_with('<') {
-        let close = text[pos..].find('>')?;
+        let close = match text[pos..].find('>') {
+            Some(close) => {
+                if !budget.charge(close) {
+                    return None;
+                }
+                close
+            }
+            None => {
+                budget.charge(text.len() - pos);
+                return None;
+            }
+        };
         let dest = &text[pos + 1..pos + close];
         if dest.contains('\n') {
             return None;
@@ -1329,6 +1427,9 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
         let mut dest = String::new();
         let mut paren_depth = 0usize;
         while pos < text.len() {
+            if !budget.charge(1) {
+                return None;
+            }
             let c = text[pos..].chars().next().expect("pos は文字境界");
             if c.is_whitespace() {
                 break;
@@ -1356,7 +1457,7 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
         dest
     };
     let after_dest = pos;
-    pos = skip_whitespace(text, pos);
+    pos = skip_whitespace(text, pos, budget);
     // タイトル（`"..."` / `'...'`）があれば読み飛ばす。
     if pos > after_dest {
         if let Some(quote) = text[pos..]
@@ -1365,8 +1466,19 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
             .filter(|c| *c == '"' || *c == '\'')
         {
             let title_start = pos + 1;
-            let close = text[title_start..].find(quote)?;
-            pos = skip_whitespace(text, title_start + close + 1);
+            let close = match text[title_start..].find(quote) {
+                Some(close) => {
+                    if !budget.charge(close) {
+                        return None;
+                    }
+                    close
+                }
+                None => {
+                    budget.charge(text.len() - title_start);
+                    return None;
+                }
+            };
+            pos = skip_whitespace(text, title_start + close + 1, budget);
         }
     }
     if !text[pos..].starts_with(')') {
@@ -1375,10 +1487,13 @@ fn parse_link_like(text: &str, start: usize) -> Option<(String, String, bool, us
     Some((label, decode_entities(&dest), image, pos + 1))
 }
 
-fn skip_whitespace(text: &str, mut pos: usize) -> usize {
+fn skip_whitespace(text: &str, mut pos: usize, budget: &mut InlineBudget) -> usize {
     while pos < text.len() {
         let c = text[pos..].chars().next().expect("pos は文字境界");
         if !c.is_whitespace() {
+            break;
+        }
+        if !budget.charge(1) {
             break;
         }
         pos += c.len_utf8();
@@ -1387,8 +1502,23 @@ fn skip_whitespace(text: &str, mut pos: usize) -> usize {
 }
 
 /// `<https://...>` 形式の自動リンク。戻り値は (表示テキスト, 宛先, 終了位置)。
-fn parse_autolink(text: &str, start: usize) -> Option<(String, String, usize)> {
-    let close = text[start..].find('>')?;
+fn parse_autolink(
+    text: &str,
+    start: usize,
+    budget: &mut InlineBudget,
+) -> Option<(String, String, usize)> {
+    let close = match text[start..].find('>') {
+        Some(close) => {
+            if !budget.charge(close) {
+                return None;
+            }
+            close
+        }
+        None => {
+            budget.charge(text.len() - start);
+            return None;
+        }
+    };
     let inner = &text[start + 1..start + close];
     if inner.is_empty() || inner.chars().any(|c| c.is_whitespace() || c == '<') {
         return None;
@@ -1421,10 +1551,21 @@ fn parse_autolink(text: &str, start: usize) -> Option<(String, String, usize)> {
 }
 
 /// HTML タグを取り除くための検出。戻り値は (小文字のタグ名, 終了位置)。
-fn parse_html_tag(text: &str, start: usize) -> Option<(String, usize)> {
+fn parse_html_tag(text: &str, start: usize, budget: &mut InlineBudget) -> Option<(String, usize)> {
     let rest = &text[start..];
     if let Some(comment) = rest.strip_prefix("<!--") {
-        let end = comment.find("-->")?;
+        let end = match comment.find("-->") {
+            Some(end) => {
+                if !budget.charge(end) {
+                    return None;
+                }
+                end
+            }
+            None => {
+                budget.charge(comment.len());
+                return None;
+            }
+        };
         return Some(("!--".to_string(), start + 4 + end + 3));
     }
     let mut chars = rest[1..].char_indices();
@@ -1451,7 +1592,18 @@ fn parse_html_tag(text: &str, start: usize) -> Option<(String, usize)> {
     if !tail.starts_with([' ', '\t', '\n', '/', '>']) {
         return None;
     }
-    let close = tail.find('>')?;
+    let close = match tail.find('>') {
+        Some(close) => {
+            if !budget.charge(close) {
+                return None;
+            }
+            close
+        }
+        None => {
+            budget.charge(tail.len());
+            return None;
+        }
+    };
     if tail[..close].contains('<') {
         return None;
     }
@@ -2059,5 +2211,54 @@ mod tests {
         assert!(matches!(blocks[0], Block::Quote(_)));
         let blocks = parse("> ただの引用\n");
         assert!(matches!(blocks[0], Block::Quote(_)));
+    }
+    #[test]
+    fn adversarial_inline_input_is_linear_enough() {
+        // 閉じ記号のない開始記号が大量にある入力でも二乗時間にならない
+        let cases = [
+            "[".repeat(16_384),
+            "![".repeat(8_192),
+            "*a ".repeat(8_192),
+            "<".repeat(16_384),
+            "~~a ".repeat(8_192),
+            "`a ``b ```c ".repeat(2_048),
+            "[a](".repeat(8_192),
+        ];
+        for case in cases {
+            let start = std::time::Instant::now();
+            let spans = parse_inline(&case);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "遅すぎる: {:?}",
+                &case[..16]
+            );
+            assert!(!spans.is_empty());
+        }
+        // [[[[ はリンクにならず素のテキストとして残る
+        let brackets = "[".repeat(16_384);
+        assert_eq!(texts(&parse_inline(&brackets)), brackets);
+    }
+
+    #[test]
+    fn long_emphasis_still_parses_within_budget() {
+        let inner = "あ".repeat(5_000);
+        let spans = parse_inline(&format!("**{inner}**"));
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].bold);
+        assert_eq!(spans[0].text, inner);
+    }
+
+    #[test]
+    fn many_line_paragraph_joining() {
+        // 行結合が段落全体で二乗にならない（内容の正しさで確認）
+        let text = (0..2_000)
+            .map(|i| format!("行{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks = parse(&text);
+        assert_eq!(blocks.len(), 1);
+        let joined = texts(paragraph_spans(&blocks[0]));
+        assert!(joined.starts_with("行0 行1 行2"));
+        assert!(joined.ends_with("行1999"));
     }
 }

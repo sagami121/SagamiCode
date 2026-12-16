@@ -29,7 +29,7 @@ sagamicode-terminal = { path = "../sagamicode-terminal" }
 # ファイル関連付け（レジストリ登録・Shell通知・既定アプリ設定画面）用に
 # Win32_System_Registry / Win32_UI_Shell も含む。
 # RegCreateKeyExW は SECURITY_ATTRIBUTES 参照のため Win32_Security も必要
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_Security", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_Security", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 # 独自タイトルバーのドラッグ（HWND取得）用
 raw-window-handle = "0.6"
 # 開く／保存ダイアログの拡張子フィルタ用（GPUIのPathPromptOptionsにフィルタがないため）

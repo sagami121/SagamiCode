@@ -111,26 +111,201 @@ fn dialog_overlay(
     )
 }
 
-/// 未保存変更の確認ダイアログ。
+/// 未保存変更・再読込・全変更コミットの確認ダイアログ。
+/// 保存に失敗した場合はタブを閉じず／終了しない。
 pub fn render_confirm(
     app: &NoteApp,
     palette: Palette,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let message = match app.confirm {
-        Some(Confirm::CloseTab(index)) => tf(
-            "dialog.unsaved_close",
-            &[(
-                "title",
-                &app.tabs
-                    .get(index)
-                    .map(|tab| tab.display_title())
-                    .unwrap_or_default(),
-            )],
+    let (title, message, primary_label, secondary_label) = match app.confirm {
+        Some(Confirm::CloseTab(id)) => (
+            t("dialog.unsaved_title"),
+            tf(
+                "dialog.unsaved_close",
+                &[(
+                    "title",
+                    &app.tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| tab.display_title())
+                        .unwrap_or_default(),
+                )],
+            ),
+            t("dialog.save"),
+            Some(t("dialog.dont_save")),
         ),
-        Some(Confirm::Quit) => t("dialog.unsaved_quit").to_string(),
-        None => String::new(),
+        Some(Confirm::Quit) => {
+            // 未保存と実行中ターミナルの有無で文面・ボタンを出し分ける。
+            // どちらか一方だけなら確認は1回で済ませる。
+            let dirty = app.tabs.iter().any(|tab| tab.dirty);
+            let terminal_running = app.any_terminal_unfinished();
+            if dirty {
+                let mut message = t("dialog.unsaved_quit").to_string();
+                if terminal_running {
+                    message.push(' ');
+                    message.push_str(t("dialog.quit_terminal_note"));
+                }
+                (
+                    t("dialog.unsaved_title"),
+                    message,
+                    t("dialog.save"),
+                    Some(t("dialog.dont_save")),
+                )
+            } else {
+                (
+                    t("dialog.quit_terminal_title"),
+                    t("dialog.quit_terminal_body").to_string(),
+                    t("common.quit"),
+                    None,
+                )
+            }
+        }
+        Some(Confirm::ReloadTab(id)) => (
+            t("dialog.unsaved_title"),
+            tf(
+                "dialog.reload_unsaved_body",
+                &[(
+                    "title",
+                    &app.tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| tab.display_title())
+                        .unwrap_or_default(),
+                )],
+            ),
+            t("dialog.reload"),
+            None,
+        ),
+        Some(Confirm::CommitAll(_)) => {
+            let count = app
+                .scm
+                .as_ref()
+                .map(|scm| scm.status.changes.len())
+                .unwrap_or(0);
+            (
+                t("dialog.commit_all_title"),
+                tf("dialog.commit_all_body", &[("count", &count.to_string())]),
+                t("dialog.commit_all"),
+                None,
+            )
+        }
+        None => (
+            t("dialog.unsaved_title"),
+            String::new(),
+            t("dialog.save"),
+            None,
+        ),
     };
+    let mut buttons = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap_2()
+        .child(dialog_button(
+            app,
+            primary_label,
+            true,
+            palette,
+            |this, window, cx| match this.confirm.take() {
+                Some(Confirm::CloseTab(id)) => {
+                    let Some(index) = this.tab_index_by_id(id) else {
+                        return;
+                    };
+                    if this.tabs[index].path.is_some() {
+                        // 保存失敗時は閉じない
+                        if this.save_tab(index, true, cx) {
+                            if let Some(index) = this.tab_index_by_id(id) {
+                                this.do_close_tab(index);
+                            }
+                        } else {
+                            this.active = index;
+                        }
+                    } else {
+                        this.active = index;
+                        this.status = t("dialog.choose_save_location_close").to_string();
+                        this.save_active_as(cx);
+                    }
+                }
+                Some(Confirm::Quit) => {
+                    let ids: Vec<u64> = this.tabs.iter().map(|tab| tab.id).collect();
+                    let mut all_saved = true;
+                    let mut first_problem: Option<usize> = None;
+                    for id in ids {
+                        let Some(index) = this.tab_index_by_id(id) else {
+                            continue;
+                        };
+                        if !this.tabs[index].dirty {
+                            continue;
+                        }
+                        if this.tabs[index].path.is_some() {
+                            if !this.save_tab(index, true, cx) {
+                                all_saved = false;
+                                if first_problem.is_none() {
+                                    first_problem = Some(index);
+                                }
+                            }
+                        } else {
+                            all_saved = false;
+                            if first_problem.is_none() {
+                                first_problem = Some(index);
+                            }
+                        }
+                    }
+                    if all_saved {
+                        this.finish_quit(false);
+                        window.remove_window();
+                    } else {
+                        if let Some(index) = first_problem {
+                            this.active = index;
+                        }
+                        if this.external_confirm.is_none() {
+                            this.status = t("dialog.untitled_choose_location").to_string();
+                        }
+                    }
+                }
+                Some(Confirm::ReloadTab(id)) => {
+                    if let Some(index) = this.tab_index_by_id(id) {
+                        this.reload_tab_inner(index, true, cx);
+                    }
+                }
+                Some(Confirm::CommitAll(mode)) => {
+                    this.git_commit_inner(mode, true, cx);
+                }
+                None => {}
+            },
+            cx,
+        ));
+    if let Some(secondary_label) = secondary_label {
+        buttons = buttons.child(dialog_button(
+            app,
+            secondary_label,
+            false,
+            palette,
+            |this, window, _cx| match this.confirm.take() {
+                Some(Confirm::CloseTab(id)) => {
+                    if let Some(index) = this.tab_index_by_id(id) {
+                        this.do_close_tab(index);
+                    }
+                }
+                Some(Confirm::Quit) => {
+                    this.finish_quit(true);
+                    window.remove_window();
+                }
+                _ => {}
+            },
+            cx,
+        ));
+    }
+    buttons = buttons.child(dialog_button(
+        app,
+        t("common.cancel"),
+        false,
+        palette,
+        |this, _, _| this.confirm = None,
+        cx,
+    ));
     dialog_overlay(
         "confirm",
         app.animations_enabled(),
@@ -148,91 +323,14 @@ pub fn render_confirm(
             .flex_col()
             .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_color(rgb(palette.text))
-                    .child(t("dialog.unsaved_title")),
-            )
+            .child(div().text_color(rgb(palette.text)).child(title))
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(palette.muted))
                     .child(message),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(dialog_button(
-                        app,
-                        t("dialog.save"),
-                        true,
-                        palette,
-                        |this, window, cx| match this.confirm.take() {
-                            Some(Confirm::CloseTab(index)) => {
-                                if this.tabs[index].path.is_some() {
-                                    this.save_tab(index, true, cx);
-                                    this.do_close_tab(index);
-                                } else {
-                                    // 名前未設定は保存先を選んでもらう（タブは閉じない）
-                                    this.active = index;
-                                    this.status =
-                                        t("dialog.choose_save_location_close").to_string();
-                                }
-                            }
-                            Some(Confirm::Quit) => {
-                                let mut all_saved = true;
-                                for index in 0..this.tabs.len() {
-                                    if this.tabs[index].dirty {
-                                        if this.tabs[index].path.is_some() {
-                                            this.save_tab(index, true, cx);
-                                        } else {
-                                            all_saved = false;
-                                        }
-                                    }
-                                }
-                                if all_saved {
-                                    this.write_session_sync(false);
-                                    this.cleanup_recovery();
-                                    this.kill_all_terminals();
-                                    window.remove_window();
-                                } else {
-                                    this.status = t("dialog.untitled_choose_location").to_string();
-                                }
-                            }
-                            None => {}
-                        },
-                        cx,
-                    ))
-                    .child(dialog_button(
-                        app,
-                        t("dialog.dont_save"),
-                        false,
-                        palette,
-                        |this, window, _cx| match this.confirm.take() {
-                            Some(Confirm::CloseTab(index)) => this.do_close_tab(index),
-                            Some(Confirm::Quit) => {
-                                // 保存しない場合は未保存内容をセッションに残さない
-                                this.write_session_sync(true);
-                                this.cleanup_recovery();
-                                this.kill_all_terminals();
-                                window.remove_window();
-                            }
-                            None => {}
-                        },
-                        cx,
-                    ))
-                    .child(dialog_button(
-                        app,
-                        t("common.cancel"),
-                        false,
-                        palette,
-                        |this, _, _| this.confirm = None,
-                        cx,
-                    )),
-            ),
+            .child(buttons),
     )
 }
 
@@ -1137,7 +1235,7 @@ pub fn render_settings(
                         app.config.save_encoding == "utf-8",
                         |this| {
                             this.config.save_encoding = "utf-8".to_string();
-                            this.tab_mut().encoding = Encoding::Utf8;
+                            this.set_tab_encoding(Encoding::Utf8);
                         },
                         cx,
                     ),
@@ -1146,7 +1244,7 @@ pub fn render_settings(
                         app.config.save_encoding == "shift_jis",
                         |this| {
                             this.config.save_encoding = "shift_jis".to_string();
-                            this.tab_mut().encoding = Encoding::ShiftJis;
+                            this.set_tab_encoding(Encoding::ShiftJis);
                         },
                         cx,
                     ),
@@ -1239,7 +1337,7 @@ pub fn render_settings(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(200.0))
+                    .w(px((app.viewport_width * 0.3).clamp(120.0, 200.0)))
                     .p_3()
                     .flex()
                     .flex_col()
@@ -1433,7 +1531,7 @@ fn status_badge(status: char) -> (String, u32) {
         'U' | '?' => ("U".to_string(), 0x73c991),
         'D' => ("D".to_string(), 0xf14c4c),
         'R' => ("R".to_string(), 0x73c991),
-        'C' => ("C".to_string(), 0x73c991),
+        'C' => ("!".to_string(), 0xf14c4c),
         other => (other.to_string(), 0x9d9d9d),
     }
 }
@@ -1566,7 +1664,9 @@ fn change_row(
                     light,
                     palette,
                     busy,
-                    move |this, _| this.discard_confirm = Some(discard_rel.clone()),
+                    move |this, _| {
+                        this.discard_confirm = Some((discard_rel.clone(), status, staged))
+                    },
                     cx,
                 ))
                 .child(scm_icon_button(
@@ -1856,6 +1956,12 @@ pub fn render_scm_panel(
             el.child(app.ime_canvas(cx, false, true))
         });
 
+    let has_staged = scm.status.changes.iter().any(|change| change.staged);
+    let commit_tip = if has_staged || scm.status.changes.is_empty() {
+        t("scm.commit_staged_tip")
+    } else {
+        t("scm.commit_all_tip")
+    };
     // コミットボタン（Fluent風ピル型、∨でコミットしてプッシュ／同期）
     let commit_button = div()
         .flex()
@@ -1864,7 +1970,7 @@ pub fn render_scm_panel(
         .child(
             div()
                 .id("commit-button")
-                .tooltip(text_tooltip(t("scm.commit_staged_tip"), palette))
+                .tooltip(text_tooltip(commit_tip, palette))
                 .flex_1()
                 .h(px(30.0))
                 .flex()
@@ -2168,7 +2274,7 @@ pub fn render_scm_panel(
         );
     }
     for (index, entry) in scm.log.iter().enumerate() {
-        let selected = app.selected_commit == Some(index);
+        let selected = app.selected_commit.as_deref() == Some(entry.hash.as_str());
         let hash = entry.hash.clone();
         let subject = entry.subject.clone();
         // バッジが多いときは最大4件＋「+n」に省略し、行は折り返して
@@ -2219,6 +2325,7 @@ pub fn render_scm_panel(
                 .text_color(rgb(palette.text))
                 .child(entry.subject.clone()),
         );
+        let graph_hash = hash.clone();
         scroll = scroll.child(
             div()
                 .id(gpui::SharedString::from(format!("graph-{index}")))
@@ -2234,11 +2341,12 @@ pub fn render_scm_panel(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.selected_commit = if this.selected_commit == Some(index) {
-                            None
-                        } else {
-                            Some(index)
-                        };
+                        this.selected_commit =
+                            if this.selected_commit.as_deref() == Some(graph_hash.as_str()) {
+                                None
+                            } else {
+                                Some(graph_hash.clone())
+                            };
                         cx.notify();
                     }),
                 )
@@ -2368,12 +2476,23 @@ pub fn render_discard_confirm(
     palette: Palette,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let rel_path = app.discard_confirm.clone().unwrap_or_default();
+    let (rel_path, discard_status, discard_staged) =
+        app.discard_confirm.clone().unwrap_or_default();
     let discard_rel = rel_path.clone();
+    // git_discard の範囲決定と文面を一致させる
+    let discard_message = if discard_status == 'U' {
+        tf("dialog.discard_untracked", &[("path", &rel_path)])
+    } else if discard_status == 'A' && discard_staged {
+        tf("dialog.discard_staged_new", &[("path", &rel_path)])
+    } else if discard_staged {
+        tf("dialog.discard_tracked", &[("path", &rel_path)])
+    } else {
+        tf("dialog.discard_worktree", &[("path", &rel_path)])
+    };
     let button = |label: &'static str,
                   primary: bool,
-                  action: fn(&mut NoteApp, &mut Context<NoteApp>, String),
-                  rel: String,
+                  action: fn(&mut NoteApp, &mut Context<NoteApp>, (String, char, bool)),
+                  rel: (String, char, bool),
                   cx: &mut Context<NoteApp>| {
         div()
             .id(label)
@@ -2432,7 +2551,7 @@ pub fn render_discard_confirm(
                 div()
                     .text_sm()
                     .text_color(rgb(palette.muted))
-                    .child(tf("dialog.discard_confirm", &[("path", &rel_path)])),
+                    .child(discard_message),
             )
             .child(
                 div()
@@ -2443,15 +2562,15 @@ pub fn render_discard_confirm(
                     .child(button(
                         t("dialog.discard"),
                         true,
-                        |this, cx, rel| this.git_discard(rel, cx),
-                        discard_rel,
+                        |this, cx, (rel, status, staged)| this.git_discard(rel, status, staged, cx),
+                        (discard_rel, discard_status, discard_staged),
                         cx,
                     ))
                     .child(button(
                         t("common.cancel"),
                         false,
                         |this, _, _| this.discard_confirm = None,
-                        rel_path,
+                        (rel_path, discard_status, discard_staged),
                         cx,
                     )),
             ),
@@ -2783,7 +2902,7 @@ pub fn render_external_confirm(
 ) -> impl IntoElement {
     let title = app
         .external_confirm
-        .and_then(|index| app.tabs.get(index))
+        .and_then(|id| app.tabs.iter().find(|tab| tab.id == id))
         .map(|tab| tab.display_title())
         .unwrap_or_default();
     dialog_overlay(

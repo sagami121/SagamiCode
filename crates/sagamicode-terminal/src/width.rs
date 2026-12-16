@@ -25,7 +25,13 @@ pub fn char_cell_width(ch: char) -> usize {
         || (0xfe00..=0xfe0f).contains(&cp) // 異体字セレクタ
         || (0xfe20..=0xfe2f).contains(&cp)
         || (0xe0100..=0xe01ef).contains(&cp)
+        || (0xe0020..=0xe007f).contains(&cp) // タグ文字
+        || (0x1160..=0x11ff).contains(&cp) // ハングル中声・終声（結合）
+        || (0x302e..=0x302f).contains(&cp)
+        || (0x3099..=0x309a).contains(&cp) // 結合濁点・半濁点
+        || (0x1f3fb..=0x1f3ff).contains(&cp) // 絵文字スキントーン修飾子
         || cp == 0x200b // ZWSP
+        || cp == 0x200c // ZWNJ
         || cp == 0x200d // ZWJ
         || cp == 0xfeff
     // BOM / ZWNBSP

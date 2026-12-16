@@ -231,7 +231,7 @@ fn push_run(out: &mut String, runs: &mut Vec<Run>, piece: &str, color: u32) {
 
 /// 1行あたりの高さ（px）。全体が収まるよう圧縮し、上限で頭打ちにする。
 pub fn line_px(total_lines: usize, height: f32) -> f32 {
-    if total_lines == 0 || height <= 0.0 {
+    if total_lines == 0 || !height.is_finite() || height <= 0.0 {
         return 0.0;
     }
     (height / total_lines as f32).min(MAX_LINE_PX)
@@ -255,6 +255,9 @@ pub fn line_to_y(line: usize, total_lines: usize, height: f32) -> f32 {
 /// 隣の空白行を埋めることはない。
 /// 小さいファイルでは最大3.0px（VSCodeのミニマップ相当）。
 pub fn font_px(row_spacing: f32) -> f32 {
+    if !row_spacing.is_finite() || row_spacing <= 0.0 {
+        return 1.8;
+    }
     (row_spacing * 1.8).clamp(1.8, 3.0)
 }
 
@@ -314,7 +317,7 @@ pub fn scroll_for_y(
     height: f32,
 ) -> usize {
     let px = line_px(total_lines, height);
-    if px <= 0.0 {
+    if px <= 0.0 || !y.is_finite() || !grab_offset.is_finite() {
         return 0;
     }
     let max_scroll = max_scroll_line(visible_lines, total_lines);
@@ -340,9 +343,23 @@ pub fn search_marker_lines(buffer: &Buffer, query: &str, case_sensitive: bool) -
     if query.is_empty() || query.contains(['\n', '\r']) {
         return Vec::new();
     }
-    let query_lower = query.to_ascii_lowercase();
+    let query_lower = if case_sensitive {
+        String::new()
+    } else {
+        query.to_lowercase()
+    };
     let mut lines = Vec::new();
     buffer.for_each_line(0, buffer.line_count(), &mut |line, text| {
+        // 長大行は先頭だけ走査する（打鍵ごとの全行全文字走査を避ける）
+        let text = if text.len() > 8192 {
+            let mut end = 8192;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
         if line_matches(text, query, &query_lower, case_sensitive) {
             lines.push(line);
         }
@@ -385,7 +402,7 @@ fn line_matches(line: &str, query: &str, query_lower: &str, case_sensitive: bool
                     .is_some_and(|window| window.eq_ignore_ascii_case(needle))
             });
     }
-    line.to_lowercase().contains(&query.to_lowercase())
+    line.to_lowercase().contains(query_lower)
 }
 
 #[cfg(test)]

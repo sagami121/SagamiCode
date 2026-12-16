@@ -3,11 +3,19 @@
 
 use crate::token::{Token, TokenKind};
 
+/// 「この行の残りに目的の文字が無い」ことを覚えておくためのビット。
+/// `[[[[...` や `${${${...` のような入力で、開始位置ごとに末尾まで
+/// 探し直して二乗時間になるのを防ぐ。
+pub(crate) const DEAD_CLOSE_BRACE: u32 = 1 << 0;
+pub(crate) const DEAD_CLOSE_BRACKET: u32 = 1 << 1;
+
 pub(crate) struct Scanner<'a> {
     pub line: &'a str,
     pub bytes: &'a [u8],
     pub pos: usize,
     pub tokens: Vec<Token>,
+    /// 探索失敗の記憶（DEAD_* ビット）。行ごとにリセットされる。
+    pub dead_searches: u32,
 }
 
 impl<'a> Scanner<'a> {
@@ -17,6 +25,7 @@ impl<'a> Scanner<'a> {
             bytes: line.as_bytes(),
             pos: 0,
             tokens: Vec::new(),
+            dead_searches: 0,
         }
     }
 
@@ -215,6 +224,22 @@ impl<'a> Scanner<'a> {
         } else {
             self.pos = self.bytes.len();
             false
+        }
+    }
+
+    /// 現在位置以降で `byte` を探し、相対位置を返す。
+    /// 一度見つからなかった文字は、この行では二度と探さない
+    /// （残りは短くなる一方なので、後ろでも見つからない）。
+    pub fn find_byte_dead(&mut self, byte: u8, dead_bit: u32) -> Option<usize> {
+        if self.dead_searches & dead_bit != 0 {
+            return None;
+        }
+        match self.bytes[self.pos..].iter().position(|&b| b == byte) {
+            Some(index) => Some(index),
+            None => {
+                self.dead_searches |= dead_bit;
+                None
+            }
         }
     }
 

@@ -1070,3 +1070,91 @@ fn convenience_apis() {
     hl.reset();
     assert!(hl.state().is_normal());
 }
+
+#[test]
+fn shell_deep_command_substitution_does_not_overflow() {
+    // $(...) を 4000 重にネストしてもスタックオーバーフローしない（高23）
+    let mut line = "echo ".to_string();
+    for _ in 0..4000 {
+        line.push_str("$(");
+    }
+    line.push_str("true");
+    for _ in 0..4000 {
+        line.push(')');
+    }
+    let (tokens, _) = highlight_line(Language::Shell, &line, &State::normal());
+    assert_cover(&line, &tokens);
+
+    // 通常のネストは今までどおり色分けされる
+    has(
+        Language::Shell,
+        "echo $(echo $(date))",
+        TokenKind::Function,
+        "echo",
+    );
+}
+
+#[test]
+fn adversarial_lines_are_linear_enough() {
+    // 閉じ記号のない開始記号が大量にある 16KB 行でも二乗時間にならない（高24）
+    let cases: Vec<(Language, String)> = vec![
+        (Language::Markdown, "[".repeat(16_384)),
+        (Language::Markdown, "![".repeat(8_192)),
+        (Language::Markdown, "<".repeat(16_384)),
+        (Language::Markdown, "*a ".repeat(5_461)),
+        (Language::Css, "!".repeat(16_384)),
+        (Language::PowerShell, "[".repeat(16_384)),
+        (Language::PowerShell, "${".repeat(8_192)),
+        (Language::Shell, "${".repeat(8_192)),
+        (Language::Batch, "!".repeat(16_384)),
+        (Language::Cpp, "R\"x ".repeat(4_096)),
+        (Language::JavaScript, "= /[a ".repeat(2_730)),
+    ];
+    for (lang, line) in cases {
+        let start = std::time::Instant::now();
+        let (tokens, _) = highlight_line(lang, &line, &State::normal());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{lang:?} が遅すぎる"
+        );
+        assert_cover(&line, &tokens);
+    }
+    // 通常のリンク・強調は今までどおり
+    has(
+        Language::Markdown,
+        "[text](https://example.com)",
+        TokenKind::Link,
+        "text",
+    );
+    has(
+        Language::Markdown,
+        "**bold**",
+        TokenKind::Emphasis,
+        "**bold**",
+    );
+    has(
+        Language::Css,
+        "color: red !important;",
+        TokenKind::Keyword,
+        "!important",
+    );
+}
+
+#[test]
+fn rust_raw_string_many_hashes() {
+    // # が 256 個以上でも終端判定がずれない
+    let hashes = "#".repeat(300);
+    let line1 = format!("let s = r{hashes}\"raw");
+    let line2 = "still string";
+    let line3 = format!("end\"{hashes};");
+    let (lines, state) = kinds_lines(Language::Rust, &[&line1, line2, &line3]);
+    assert!(lines[1].contains(&(TokenKind::String, "still string")));
+    assert!(state.is_normal());
+
+    // Lua の長括弧レベルが大きくても同様
+    let equals = "=".repeat(300);
+    let line1 = format!("local s = [{equals}[text");
+    let line2 = format!("end]{equals}]");
+    let (_lines, state) = kinds_lines(Language::Lua, &[&line1, &line2]);
+    assert!(state.is_normal());
+}

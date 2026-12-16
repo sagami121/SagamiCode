@@ -124,6 +124,35 @@ const JA: Table = &[
         "terminal.spawn_failed",
         "シェルを起動できませんでした: {error}",
     ),
+    ("terminal.session_limit", "ターミナルは最大{max}個までです"),
+    (
+        "terminal.paste_confirm",
+        "{lines}行のテキストを貼り付けますか？改行はEnterとして実行されます。",
+    ),
+    (
+        "terminal.paste_too_large",
+        "貼り付けが大きすぎます（上限{max_kb}KB）",
+    ),
+    (
+        "terminal.input_queue_full",
+        "入力キューがいっぱいのため、一部の入力を送れませんでした",
+    ),
+    (
+        "terminal.output_dropped",
+        "出力が多すぎるため、一部を破棄しました",
+    ),
+    (
+        "terminal.close_running_confirm",
+        "実行中のターミナルを閉じますか？プロセスも終了します。",
+    ),
+    (
+        "terminal.restart_running_confirm",
+        "実行中のターミナルを再起動しますか？プロセスも終了します。",
+    ),
+    (
+        "terminal.clipboard_set",
+        "ターミナルがクリップボードを設定しました",
+    ),
     ("settings.terminal_shell", "ターミナルのシェル"),
     (
         "settings.terminal_shell_desc",
@@ -288,6 +317,15 @@ const JA: Table = &[
     (
         "dialog.unsaved_quit",
         "未保存の変更があります。すべて保存して終了しますか？",
+    ),
+    ("dialog.quit_terminal_title", "実行中のターミナル"),
+    (
+        "dialog.quit_terminal_body",
+        "実行中のターミナルがあります。終了するとプロセスも終了します。終了しますか？",
+    ),
+    (
+        "dialog.quit_terminal_note",
+        "実行中のターミナルも終了します。",
     ),
     ("dialog.save", "保存する"),
     (
@@ -601,6 +639,124 @@ const JA: Table = &[
         "バイナリファイルのため差分を表示できません",
     ),
     ("gitmsg.specify_file", "ファイルを指定してください"),
+    (
+        "gitmsg.command_failed",
+        "git {command} が失敗しました: {detail}",
+    ),
+    (
+        "gitmsg.command_failed_code",
+        "git {command} が失敗しました: {detail}（終了コード {code}）",
+    ),
+    (
+        "gitmsg.command_timeout",
+        "git {command} がタイムアウトしました（{seconds}秒）",
+    ),
+    ("gitmsg.exit_code", "終了コード {code}"),
+    (
+        "gitmsg.discarded_worktree",
+        "作業ツリーの変更を破棄しました（ステージ済み変更は残ります）: {path}",
+    ),
+    (
+        "gitmsg.discarded_staged",
+        "ステージ済み変更を破棄しました（作業ツリーは残ります）: {path}",
+    ),
+    (
+        "gitmsg.deleted_recreated",
+        "再作成されたファイルを削除しました（ステージ済み変更は残ります）: {path}",
+    ),
+    (
+        "gitmsg.no_worktree_changes",
+        "破棄できる作業ツリーの変更がありません: {path}",
+    ),
+    (
+        "gitmsg.no_staged_changes",
+        "ステージ済み変更がありません: {path}",
+    ),
+    (
+        "dialog.reload_unsaved_body",
+        "「{title}」には未保存の変更があります。再読込すると失われます。再読込しますか？",
+    ),
+    ("dialog.commit_all_title", "すべての変更をコミット"),
+    (
+        "dialog.commit_all_body",
+        "ステージ済みの変更がありません。未追跡ファイルと削除を含むすべての変更（{count}件）をステージしてコミットしますか？",
+    ),
+    ("dialog.commit_all", "すべてコミット"),
+    (
+        "scm.commit_all_tip",
+        "ステージ済みがないため、未追跡・削除を含む全変更をコミットします（確認あり）",
+    ),
+    (
+        "dialog.discard_untracked",
+        "「{path}」は未追跡ファイルです。破棄するとファイル自体が削除され、元に戻せません。削除しますか？",
+    ),
+    (
+        "dialog.discard_staged_new",
+        "「{path}」はステージ済みの新規ファイルです。破棄するとインデックスから外れ、ファイル自体も削除されます。元に戻せません。",
+    ),
+    (
+        "dialog.discard_tracked",
+        "「{path}」のステージ済み・未ステージ両方の変更をHEADの状態に戻します。元に戻せません。",
+    ),
+    (
+        "dialog.discard_worktree",
+        "「{path}」の未ステージ変更だけを破棄します（ステージ済み変更は残ります）。元に戻せません。",
+    ),
+    (
+        "msg.external_changed_save_blocked",
+        "ファイルが外部で変更されているため保存を中止しました: {path}",
+    ),
+    (
+        "msg.encoding_lossy_blocked",
+        "{encoding}で表せない文字があるため保存を中止しました。文字コードをUTF-8に変えてください",
+    ),
+    (
+        "msg.binary_refused",
+        "バイナリまたはUTF-16のファイルは開けません（内容を壊さないため）: {path}",
+    ),
+    (
+        "msg.file_too_large",
+        "ファイルが大きすぎるため開けません（上限{limit}MB）: {path}",
+    ),
+    ("msg.dialog_failed", "ファイルダイアログを開けませんでした"),
+    ("msg.already_open", "既に開いています: {path}"),
+    (
+        "msg.another_instance",
+        "別のSagamiCodeが起動中の可能性があります。セッションの上書きに注意してください",
+    ),
+    (
+        "msg.reload_blocked_dirty",
+        "未保存の変更があるため再読込を中止しました",
+    ),
+    (
+        "msg.save_as_other_tab",
+        "保存先は別のタブで開いているため中止しました: {path}",
+    ),
+    (
+        "explorer.deleted_dirty_tabs",
+        "削除しました。未保存タブ{count}件は内容を保持しています（保存すると再作成されます）",
+    ),
+    (
+        "explorer.delete_confirm_dirty",
+        "「{name}」を完全に削除します。未保存のタブ{count}件の内容は保持されますが、ファイルは元に戻せません。",
+    ),
+    (
+        "explorer.truncated_rows",
+        "表示行数の上限のため一部のみ表示しています",
+    ),
+    ("preview.anchor_not_found", "見出しが見つかりません: {url}"),
+    (
+        "project.error_path_too_long",
+        "プロジェクト名または作成先パスが長すぎます",
+    ),
+    (
+        "msg.encoding_changed_dirty",
+        "文字コードを変更しました（未保存）",
+    ),
+    (
+        "msg.session_write_failed",
+        "セッションを保存できませんでした: {error}",
+    ),
 ];
 
 const EN: Table = &[
@@ -715,6 +871,35 @@ const EN: Table = &[
         "terminal.spawn_failed",
         "Could not start the shell: {error}",
     ),
+    (
+        "terminal.session_limit",
+        "You can open up to {max} terminals",
+    ),
+    (
+        "terminal.paste_confirm",
+        "Paste {lines} lines? Newlines will run as Enter.",
+    ),
+    (
+        "terminal.paste_too_large",
+        "Paste is too large (limit {max_kb} KB)",
+    ),
+    (
+        "terminal.input_queue_full",
+        "The input queue is full; some input could not be sent",
+    ),
+    (
+        "terminal.output_dropped",
+        "Too much output; some of it was dropped",
+    ),
+    (
+        "terminal.close_running_confirm",
+        "Close this running terminal? Its process will be terminated.",
+    ),
+    (
+        "terminal.restart_running_confirm",
+        "Restart this running terminal? Its process will be terminated.",
+    ),
+    ("terminal.clipboard_set", "The terminal set the clipboard"),
     ("settings.terminal_shell", "Terminal shell"),
     (
         "settings.terminal_shell_desc",
@@ -867,6 +1052,15 @@ const EN: Table = &[
     (
         "dialog.unsaved_quit",
         "There are unsaved changes. Save all and exit?",
+    ),
+    ("dialog.quit_terminal_title", "Terminal Still Running"),
+    (
+        "dialog.quit_terminal_body",
+        "A terminal is still running. Exiting will terminate its process. Exit anyway?",
+    ),
+    (
+        "dialog.quit_terminal_note",
+        "The running terminal will also be terminated.",
     ),
     ("dialog.save", "Save"),
     (
@@ -1171,6 +1365,115 @@ const EN: Table = &[
     ("gitmsg.read_failed", "Could not read the file: {error}"),
     ("gitmsg.binary_diff", "Cannot show diff for a binary file"),
     ("gitmsg.specify_file", "Please specify a file"),
+    ("gitmsg.command_failed", "git {command} failed: {detail}"),
+    (
+        "gitmsg.command_failed_code",
+        "git {command} failed: {detail} (exit code {code})",
+    ),
+    (
+        "gitmsg.command_timeout",
+        "git {command} timed out ({seconds}s)",
+    ),
+    ("gitmsg.exit_code", "exit code {code}"),
+    (
+        "gitmsg.discarded_worktree",
+        "Discarded worktree changes (staged changes kept): {path}",
+    ),
+    (
+        "gitmsg.discarded_staged",
+        "Discarded staged changes (worktree kept): {path}",
+    ),
+    (
+        "gitmsg.deleted_recreated",
+        "Deleted the recreated file (staged changes kept): {path}",
+    ),
+    (
+        "gitmsg.no_worktree_changes",
+        "No worktree changes to discard: {path}",
+    ),
+    ("gitmsg.no_staged_changes", "No staged changes: {path}"),
+    (
+        "dialog.reload_unsaved_body",
+        "“{title}” has unsaved changes. Reloading will discard them. Reload anyway?",
+    ),
+    ("dialog.commit_all_title", "Commit all changes"),
+    (
+        "dialog.commit_all_body",
+        "Nothing is staged. Stage and commit all changes ({count}), including untracked files and deletions?",
+    ),
+    ("dialog.commit_all", "Commit all"),
+    (
+        "scm.commit_all_tip",
+        "Nothing is staged, so this commits all changes including untracked files and deletions (asks first)",
+    ),
+    (
+        "dialog.discard_untracked",
+        "“{path}” is untracked. Discarding deletes the file itself and cannot be undone. Delete it?",
+    ),
+    (
+        "dialog.discard_staged_new",
+        "“{path}” is a newly staged file. Discarding removes it from the index and deletes the file itself. This cannot be undone.",
+    ),
+    (
+        "dialog.discard_tracked",
+        "Restore both staged and unstaged changes to “{path}” to HEAD. This cannot be undone.",
+    ),
+    (
+        "dialog.discard_worktree",
+        "Discard only the unstaged changes to “{path}” (staged changes are kept). This cannot be undone.",
+    ),
+    (
+        "msg.external_changed_save_blocked",
+        "Save cancelled because the file changed externally: {path}",
+    ),
+    (
+        "msg.encoding_lossy_blocked",
+        "Save cancelled because some characters cannot be represented in {encoding}. Change the encoding to UTF-8.",
+    ),
+    (
+        "msg.binary_refused",
+        "Binary or UTF-16 files cannot be opened (to avoid corrupting them): {path}",
+    ),
+    (
+        "msg.file_too_large",
+        "File is too large to open (limit {limit} MB): {path}",
+    ),
+    ("msg.dialog_failed", "Could not open the file dialog"),
+    ("msg.already_open", "Already open: {path}"),
+    (
+        "msg.another_instance",
+        "Another SagamiCode instance may be running. Take care not to overwrite its session.",
+    ),
+    (
+        "msg.reload_blocked_dirty",
+        "Reload cancelled because there are unsaved changes",
+    ),
+    (
+        "msg.save_as_other_tab",
+        "Save cancelled because the destination is open in another tab: {path}",
+    ),
+    (
+        "explorer.deleted_dirty_tabs",
+        "Deleted. {count} unsaved tab(s) keep their contents (saving recreates the file)",
+    ),
+    (
+        "explorer.delete_confirm_dirty",
+        "Permanently delete “{name}”. {count} unsaved tab(s) keep their contents, but the file cannot be recovered.",
+    ),
+    (
+        "explorer.truncated_rows",
+        "Only part of the tree is shown due to the row limit",
+    ),
+    ("preview.anchor_not_found", "Heading not found: {url}"),
+    (
+        "project.error_path_too_long",
+        "The project name or destination path is too long",
+    ),
+    ("msg.encoding_changed_dirty", "Encoding changed (unsaved)"),
+    (
+        "msg.session_write_failed",
+        "Could not save the session: {error}",
+    ),
 ];
 
 const ZH_CN: Table = &[
@@ -1279,6 +1582,29 @@ const ZH_CN: Table = &[
         "按 Enter 键或重新启动按钮可重新启动",
     ),
     ("terminal.spawn_failed", "无法启动 shell: {error}"),
+    ("terminal.session_limit", "最多可打开 {max} 个终端"),
+    (
+        "terminal.paste_confirm",
+        "要粘贴 {lines} 行文本吗？换行将作为 Enter 执行。",
+    ),
+    (
+        "terminal.paste_too_large",
+        "粘贴内容过大（上限 {max_kb} KB）",
+    ),
+    (
+        "terminal.input_queue_full",
+        "输入队列已满，部分输入未能发送",
+    ),
+    ("terminal.output_dropped", "输出过多，已丢弃一部分"),
+    (
+        "terminal.close_running_confirm",
+        "要关闭正在运行的终端吗？其进程也会被终止。",
+    ),
+    (
+        "terminal.restart_running_confirm",
+        "要重新启动正在运行的终端吗？其进程也会被终止。",
+    ),
+    ("terminal.clipboard_set", "终端已设置剪贴板"),
     ("settings.terminal_shell", "终端 shell"),
     (
         "settings.terminal_shell_desc",
@@ -1396,6 +1722,12 @@ const ZH_CN: Table = &[
         "dialog.unsaved_quit",
         "有未保存的更改。要全部保存并退出吗？",
     ),
+    ("dialog.quit_terminal_title", "终端仍在运行"),
+    (
+        "dialog.quit_terminal_body",
+        "有终端仍在运行。退出将终止其进程。要退出吗？",
+    ),
+    ("dialog.quit_terminal_note", "正在运行的终端也会被终止。"),
     ("dialog.save", "保存"),
     (
         "dialog.choose_save_location_close",
@@ -1642,6 +1974,103 @@ const ZH_CN: Table = &[
     ("gitmsg.read_failed", "无法读取文件：{error}"),
     ("gitmsg.binary_diff", "无法显示二进制文件的差异"),
     ("gitmsg.specify_file", "请指定文件"),
+    ("gitmsg.command_failed", "git {command} 失败：{detail}"),
+    (
+        "gitmsg.command_failed_code",
+        "git {command} 失败：{detail}（退出代码 {code}）",
+    ),
+    (
+        "gitmsg.command_timeout",
+        "git {command} 超时（{seconds} 秒）",
+    ),
+    ("gitmsg.exit_code", "退出代码 {code}"),
+    (
+        "gitmsg.discarded_worktree",
+        "已放弃工作区更改（已暂存的更改会保留）：{path}",
+    ),
+    (
+        "gitmsg.discarded_staged",
+        "已放弃已暂存的更改（工作区会保留）：{path}",
+    ),
+    (
+        "gitmsg.deleted_recreated",
+        "已删除重新创建的文件（已暂存的更改会保留）：{path}",
+    ),
+    (
+        "gitmsg.no_worktree_changes",
+        "没有可放弃的工作区更改：{path}",
+    ),
+    ("gitmsg.no_staged_changes", "没有已暂存的更改：{path}"),
+    (
+        "dialog.reload_unsaved_body",
+        "“{title}”有未保存的更改。重新加载将丢失这些更改。仍要重新加载吗？",
+    ),
+    ("dialog.commit_all_title", "提交所有更改"),
+    (
+        "dialog.commit_all_body",
+        "没有已暂存的更改。要暂存并提交全部更改（{count} 项），包括未跟踪文件和删除吗？",
+    ),
+    ("dialog.commit_all", "提交全部"),
+    (
+        "scm.commit_all_tip",
+        "没有已暂存的更改，因此将提交全部更改，包括未跟踪文件和删除（会先确认）",
+    ),
+    (
+        "dialog.discard_untracked",
+        "“{path}”是未跟踪文件。放弃将删除文件本身且无法撤销。要删除吗？",
+    ),
+    (
+        "dialog.discard_staged_new",
+        "“{path}”是新暂存的文件。放弃将把它从索引中移除并删除文件本身，无法撤销。",
+    ),
+    (
+        "dialog.discard_tracked",
+        "将“{path}”已暂存和未暂存的更改都恢复到 HEAD，无法撤销。",
+    ),
+    (
+        "dialog.discard_worktree",
+        "仅放弃“{path}”未暂存的更改（已暂存的更改会保留），无法撤销。",
+    ),
+    (
+        "msg.external_changed_save_blocked",
+        "文件已被外部更改，已取消保存：{path}",
+    ),
+    (
+        "msg.encoding_lossy_blocked",
+        "有些字符无法用 {encoding} 表示，已取消保存。请将编码改为 UTF-8。",
+    ),
+    (
+        "msg.binary_refused",
+        "无法打开二进制或 UTF-16 文件（以免损坏内容）：{path}",
+    ),
+    (
+        "msg.file_too_large",
+        "文件过大，无法打开（上限 {limit} MB）：{path}",
+    ),
+    ("msg.dialog_failed", "无法打开文件对话框"),
+    ("msg.already_open", "已打开：{path}"),
+    (
+        "msg.another_instance",
+        "可能有另一个 SagamiCode 正在运行。请注意不要覆盖其会话。",
+    ),
+    ("msg.reload_blocked_dirty", "有未保存的更改，已取消重新加载"),
+    (
+        "msg.save_as_other_tab",
+        "目标已在另一个标签页中打开，已取消保存：{path}",
+    ),
+    (
+        "explorer.deleted_dirty_tabs",
+        "已删除。{count} 个未保存标签页保留其内容（保存时会重新创建文件）",
+    ),
+    (
+        "explorer.delete_confirm_dirty",
+        "将永久删除“{name}”。{count} 个未保存标签页保留其内容，但文件无法恢复。",
+    ),
+    ("explorer.truncated_rows", "由于行数上限，仅显示部分内容"),
+    ("preview.anchor_not_found", "找不到标题：{url}"),
+    ("project.error_path_too_long", "项目名或目标路径过长"),
+    ("msg.encoding_changed_dirty", "已更改编码（未保存）"),
+    ("msg.session_write_failed", "无法保存会话：{error}"),
 ];
 
 const KO: Table = &[
@@ -1753,6 +2182,35 @@ const KO: Table = &[
         "Enter 키 또는 다시 시작 버튼으로 다시 시작할 수 있습니다",
     ),
     ("terminal.spawn_failed", "셸을 시작할 수 없습니다: {error}"),
+    (
+        "terminal.session_limit",
+        "터미널은 최대 {max}개까지 열 수 있습니다",
+    ),
+    (
+        "terminal.paste_confirm",
+        "{lines}줄의 텍스트를 붙여넣을까요? 줄바꿈은 Enter로 실행됩니다.",
+    ),
+    (
+        "terminal.paste_too_large",
+        "붙여넣기가 너무 큽니다(상한 {max_kb}KB)",
+    ),
+    (
+        "terminal.input_queue_full",
+        "입력 큐가 가득 차 일부 입력을 보내지 못했습니다",
+    ),
+    (
+        "terminal.output_dropped",
+        "출력이 너무 많아 일부를 버렸습니다",
+    ),
+    (
+        "terminal.close_running_confirm",
+        "실행 중인 터미널을 닫을까요? 프로세스도 종료됩니다.",
+    ),
+    (
+        "terminal.restart_running_confirm",
+        "실행 중인 터미널을 다시 시작할까요? 프로세스도 종료됩니다.",
+    ),
+    ("terminal.clipboard_set", "터미널이 클립보드를 설정했습니다"),
     ("settings.terminal_shell", "터미널 셸"),
     (
         "settings.terminal_shell_desc",
@@ -1908,6 +2366,15 @@ const KO: Table = &[
     (
         "dialog.unsaved_quit",
         "저장되지 않은 변경이 있습니다. 모두 저장하고 종료하시겠습니까?",
+    ),
+    ("dialog.quit_terminal_title", "실행 중인 터미널"),
+    (
+        "dialog.quit_terminal_body",
+        "실행 중인 터미널이 있습니다. 종료하면 프로세스도 종료됩니다. 종료할까요?",
+    ),
+    (
+        "dialog.quit_terminal_note",
+        "실행 중인 터미널도 종료됩니다.",
     ),
     ("dialog.save", "저장"),
     (
@@ -2203,6 +2670,121 @@ const KO: Table = &[
         "바이너리 파일이라 차이를 표시할 수 없습니다",
     ),
     ("gitmsg.specify_file", "파일을 지정해 주세요"),
+    ("gitmsg.command_failed", "git {command} 실패: {detail}"),
+    (
+        "gitmsg.command_failed_code",
+        "git {command} 실패: {detail} (종료 코드 {code})",
+    ),
+    (
+        "gitmsg.command_timeout",
+        "git {command} 시간 초과({seconds}초)",
+    ),
+    ("gitmsg.exit_code", "종료 코드 {code}"),
+    (
+        "gitmsg.discarded_worktree",
+        "작업 트리 변경을 버렸습니다(스테이징된 변경은 남습니다): {path}",
+    ),
+    (
+        "gitmsg.discarded_staged",
+        "스테이징된 변경을 버렸습니다(작업 트리는 남습니다): {path}",
+    ),
+    (
+        "gitmsg.deleted_recreated",
+        "다시 만들어진 파일을 삭제했습니다(스테이징된 변경은 남습니다): {path}",
+    ),
+    (
+        "gitmsg.no_worktree_changes",
+        "버릴 수 있는 작업 트리 변경이 없습니다: {path}",
+    ),
+    (
+        "gitmsg.no_staged_changes",
+        "스테이징된 변경이 없습니다: {path}",
+    ),
+    (
+        "dialog.reload_unsaved_body",
+        "“{title}”에 저장되지 않은 변경이 있습니다. 다시 읽으면 사라집니다. 그래도 다시 읽을까요?",
+    ),
+    ("dialog.commit_all_title", "모든 변경 커밋"),
+    (
+        "dialog.commit_all_body",
+        "스테이징된 변경이 없습니다. 추적되지 않은 파일과 삭제를 포함한 모든 변경({count}건)을 스테이징하고 커밋할까요?",
+    ),
+    ("dialog.commit_all", "모두 커밋"),
+    (
+        "scm.commit_all_tip",
+        "스테이징된 변경이 없어 추적되지 않은 파일과 삭제를 포함한 모든 변경을 커밋합니다(확인 있음)",
+    ),
+    (
+        "dialog.discard_untracked",
+        "“{path}”은(는) 추적되지 않은 파일입니다. 버리면 파일 자체가 삭제되며 되돌릴 수 없습니다. 삭제할까요?",
+    ),
+    (
+        "dialog.discard_staged_new",
+        "“{path}”은(는) 새로 스테이징된 파일입니다. 버리면 인덱스에서 제거되고 파일 자체도 삭제됩니다. 되돌릴 수 없습니다.",
+    ),
+    (
+        "dialog.discard_tracked",
+        "“{path}”의 스테이징된 변경과 스테이징되지 않은 변경을 모두 HEAD 상태로 되돌립니다. 되돌릴 수 없습니다.",
+    ),
+    (
+        "dialog.discard_worktree",
+        "“{path}”의 스테이징되지 않은 변경만 버립니다(스테이징된 변경은 남습니다). 되돌릴 수 없습니다.",
+    ),
+    (
+        "msg.external_changed_save_blocked",
+        "파일이 외부에서 변경되어 저장을 취소했습니다: {path}",
+    ),
+    (
+        "msg.encoding_lossy_blocked",
+        "{encoding}(으)로 표현할 수 없는 문자가 있어 저장을 취소했습니다. 인코딩을 UTF-8로 바꾸세요.",
+    ),
+    (
+        "msg.binary_refused",
+        "바이너리 또는 UTF-16 파일은 열 수 없습니다(내용 손상 방지): {path}",
+    ),
+    (
+        "msg.file_too_large",
+        "파일이 너무 커서 열 수 없습니다(상한 {limit}MB): {path}",
+    ),
+    ("msg.dialog_failed", "파일 대화상자를 열 수 없습니다"),
+    ("msg.already_open", "이미 열려 있습니다: {path}"),
+    (
+        "msg.another_instance",
+        "다른 SagamiCode가 실행 중일 수 있습니다. 세션을 덮어쓰지 않도록 주의하세요.",
+    ),
+    (
+        "msg.reload_blocked_dirty",
+        "저장되지 않은 변경이 있어 다시 읽기를 취소했습니다",
+    ),
+    (
+        "msg.save_as_other_tab",
+        "저장 대상이 다른 탭에 열려 있어 취소했습니다: {path}",
+    ),
+    (
+        "explorer.deleted_dirty_tabs",
+        "삭제했습니다. 저장되지 않은 탭 {count}개의 내용은 유지됩니다(저장하면 다시 생성됩니다)",
+    ),
+    (
+        "explorer.delete_confirm_dirty",
+        "“{name}”을(를) 완전히 삭제합니다. 저장되지 않은 탭 {count}개의 내용은 유지되지만 파일은 복구할 수 없습니다.",
+    ),
+    (
+        "explorer.truncated_rows",
+        "행 수 상한 때문에 일부만 표시합니다",
+    ),
+    ("preview.anchor_not_found", "제목을 찾을 수 없습니다: {url}"),
+    (
+        "project.error_path_too_long",
+        "프로젝트 이름 또는 대상 경로가 너무 깁니다",
+    ),
+    (
+        "msg.encoding_changed_dirty",
+        "인코딩을 변경했습니다(저장되지 않음)",
+    ),
+    (
+        "msg.session_write_failed",
+        "세션을 저장할 수 없습니다: {error}",
+    ),
 ];
 
 /// 全言語のテーブル（言語, テーブル）。
@@ -2265,8 +2847,28 @@ pub fn apply_language_pref(pref: &str) -> Language {
 ///
 /// gitクレートはUI言語を知らない（依存を増やさない）ため、既知の
 /// メッセージ（`gitmsg.*` キーの日本語文）だけをここで対応付ける。
-/// 未知の文字列（gitコマンド自体の出力など）はそのまま返す。
+/// 未知の文字列（gitコマンド自体の出力など。LC_ALL=C 固定なので
+/// 英語で返る）はそのまま返す。コマンド名・終了コード付きの
+/// 失敗メッセージ（`git push が失敗しました: fatal: …（終了コード 128）`）
+/// は包んでいる日本語部分だけを置き換え、git 自体の出力は残す。
 pub fn localize_git_message(message: &str) -> String {
+    // 複数行（sync の "pull: …\npush: …" やエラー要約）は行ごとに
+    if message.contains('\n') {
+        return message
+            .lines()
+            .map(localize_git_message)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    // sync 成功時の "pull: pullが完了しました" 形式
+    for prefix in ["pull: ", "push: "] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return format!("{prefix}{}", localize_git_message(rest));
+        }
+    }
+    if let Some(localized) = localize_git_command_failure(message) {
+        return localized;
+    }
     // 長いテンプレートから照合する（「コミットしました: {hash}」を
     // 「コミットしました」より先に当てるため）
     let mut keys: Vec<&'static str> = JA
@@ -2282,21 +2884,98 @@ pub fn localize_git_message(message: &str) -> String {
             continue;
         };
         if let Some((prefix, suffix)) = template.split_once('{') {
-            // {name} は1つだけの前提（gitmsg.* は全てそうなっている）
             let Some((name, suffix)) = suffix.split_once('}') else {
                 continue;
             };
+            // プレースホルダが2つあるテンプレート（command_failed 等）は
+            // 上の専用パースで扱うので、ここでは照合しない
+            if suffix.contains('{') {
+                continue;
+            }
             if let Some(value) = message
                 .strip_prefix(prefix)
                 .and_then(|rest| rest.strip_suffix(suffix))
             {
-                return tf(key, &[(name, value)]);
+                // detail / error の中身も git メッセージなら再帰的に訳す
+                // （"pullに失敗しました: git pull が失敗しました: …" 等）
+                let value = if matches!(name, "detail" | "error") {
+                    localize_git_message(value)
+                } else {
+                    value.to_string()
+                };
+                return tf(key, &[(name, &value)]);
             }
         } else if message == template {
             return t(key).to_string();
         }
     }
     message.to_string()
+}
+
+/// `git {command} が失敗しました: {detail}（終了コード {code}）` /
+/// `git {command} がタイムアウトしました（{seconds}秒）` 形式の置き換え。
+/// detail（git 自体の英語出力）はそのまま残す。形式が違えば `None`。
+fn localize_git_command_failure(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("git ")?;
+    let (command, rest) = rest.split_once(' ')?;
+    if command.is_empty()
+        || !command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    if let Some(detail) = rest.strip_prefix("が失敗しました: ") {
+        // 末尾の「（終了コード N）」を切り分ける
+        if let Some((detail, code)) = detail
+            .strip_suffix('）')
+            .and_then(|d| d.rsplit_once("（終了コード "))
+            && !code.is_empty()
+        {
+            return Some(tf(
+                "gitmsg.command_failed_code",
+                &[("command", command), ("detail", detail), ("code", code)],
+            ));
+        }
+        // detail 自体が「終了コード N」だけの場合
+        if let Some(code) = detail.strip_prefix("終了コード ")
+            && !code.is_empty()
+        {
+            let detail = tf("gitmsg.exit_code", &[("code", code)]);
+            return Some(tf(
+                "gitmsg.command_failed",
+                &[("command", command), ("detail", &detail)],
+            ));
+        }
+        return Some(tf(
+            "gitmsg.command_failed",
+            &[("command", command), ("detail", detail)],
+        ));
+    }
+    // `git --version が失敗しました（終了コード N）` 形式
+    if let Some(code) = rest
+        .strip_prefix("が失敗しました（終了コード ")
+        .and_then(|r| r.strip_suffix('）'))
+        && !code.is_empty()
+    {
+        let detail = tf("gitmsg.exit_code", &[("code", code)]);
+        return Some(tf(
+            "gitmsg.command_failed",
+            &[("command", command), ("detail", &detail)],
+        ));
+    }
+    if let Some(seconds) = rest
+        .strip_prefix("がタイムアウトしました（")
+        .and_then(|r| r.strip_suffix("秒）"))
+        && !seconds.is_empty()
+        && seconds.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(tf(
+            "gitmsg.command_timeout",
+            &[("command", command), ("seconds", seconds)],
+        ));
+    }
+    None
 }
 
 /// コミット日時（gitクレートの `"2026-12-14 18:50"` 形式）を
@@ -2451,6 +3130,44 @@ mod tests {
         assert_eq!(
             localize_git_message("fatal: not a git repository"),
             "fatal: not a git repository"
+        );
+        // コマンド名・終了コード付き失敗（git出力は英語のまま残す）
+        assert_eq!(
+            localize_git_message(
+                "git push が失敗しました: fatal: No configured push destination.（終了コード 128）"
+            ),
+            "git push failed: fatal: No configured push destination. (exit code 128)"
+        );
+        assert_eq!(
+            localize_git_message("git commit が失敗しました: 終了コード 1"),
+            "git commit failed: exit code 1"
+        );
+        assert_eq!(
+            localize_git_message("git --version が失敗しました（終了コード 1）"),
+            "git --version failed: exit code 1"
+        );
+        assert_eq!(
+            localize_git_message("git pull がタイムアウトしました（30秒）"),
+            "git pull timed out (30s)"
+        );
+        // detail の中身も再帰的に訳す
+        assert_eq!(
+            localize_git_message(
+                "pullに失敗しました: git pull が失敗しました: fatal: x（終了コード 128）"
+            ),
+            "Pull failed: git pull failed: fatal: x (exit code 128)"
+        );
+        // sync 成功の複数行
+        assert_eq!(
+            localize_git_message("pull: pullが完了しました\npush: pushが完了しました"),
+            "pull: Pull complete\npush: Push complete"
+        );
+        // 破棄の範囲付きメッセージ
+        assert_eq!(
+            localize_git_message(
+                "作業ツリーの変更を破棄しました（ステージ済み変更は残ります）: src/main.rs"
+            ),
+            "Discarded worktree changes (staged changes kept): src/main.rs"
         );
         set_language(Language::Japanese);
         assert_eq!(localize_git_message("変更なし"), "変更なし");

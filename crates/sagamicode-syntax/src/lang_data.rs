@@ -1084,12 +1084,13 @@ pub(crate) fn css(line: &str, state: &State) -> (Vec<Token>, State) {
             after_property = false;
             continue;
         }
-        // !important
+        // !important（残り全体を小文字化コピーしない。!!!!... のような
+        // 入力で二乗にならないよう先頭 9 文字だけを見る）
         if c == b'!'
             && s.line[s.pos + 1..]
                 .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("important")
+                .get(..9)
+                .is_some_and(|head| head.eq_ignore_ascii_case("important"))
         {
             let start = s.pos;
             s.pos += 1;

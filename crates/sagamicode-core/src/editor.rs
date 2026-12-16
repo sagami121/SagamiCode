@@ -722,21 +722,60 @@ struct EditRecord {
     anchor_before: Option<Pos>,
     cursor_after: Pos,
     anchor_after: Option<Pos>,
+    /// `edits` の保持バイト数の見積もり（構築時に 1 回だけ計算する。
+    /// 打鍵ごとに全レコード・全編集を走査しないため）。
+    byte_len: usize,
 }
 
 impl EditRecord {
+    fn new(
+        edits: Vec<Edit>,
+        cursor_before: Pos,
+        anchor_before: Option<Pos>,
+        cursor_after: Pos,
+        anchor_after: Option<Pos>,
+    ) -> Self {
+        let byte_len = Self::compute_byte_len(&edits);
+        Self {
+            edits,
+            cursor_before,
+            anchor_before,
+            cursor_after,
+            anchor_after,
+            byte_len,
+        }
+    }
+
+    fn compute_byte_len(edits: &[Edit]) -> usize {
+        // replace_all のように削除・挿入テキストを Arc で共有する場合は
+        // 実体を 1 回だけ数える（共有分を重複計上して履歴を早く捨てない）。
+        let mut seen: std::collections::HashSet<*const str> = std::collections::HashSet::new();
+        let mut total = 64usize;
+        for edit in edits {
+            total += 64;
+            for text in [&edit.deleted, &edit.inserted] {
+                if seen.insert(Arc::as_ptr(text)) {
+                    total += text.len();
+                }
+            }
+        }
+        total
+    }
+
     fn byte_len(&self) -> usize {
-        self.edits
-            .iter()
-            .map(|edit| edit.deleted.len() + edit.inserted.len() + 64)
-            .sum::<usize>()
-            + 64
+        self.byte_len
+    }
+
+    /// IME 差し替えで挿入テキストを更新したときに見積もりを直す。
+    fn refresh_byte_len(&mut self) {
+        self.byte_len = Self::compute_byte_len(&self.edits);
     }
 }
 
 fn push_capped(stack: &mut Vec<EditRecord>, record: EditRecord) {
     stack.push(record);
     // 件数と合計バイトの両方で古いものから捨てる（最低1件は残す）。
+    // 合計はレコード数（最大 201 件）分の整数加算だけで済む。
     let mut total: usize = stack.iter().map(EditRecord::byte_len).sum();
     while stack.len() > 1 && (stack.len() > UNDO_LIMIT || total > UNDO_BYTE_LIMIT) {
         total -= stack[0].byte_len();
@@ -1037,7 +1076,9 @@ impl Buffer {
         self.insert_inner(text, true);
     }
 
-    /// `insert_text` と同じだが Undo に記録しない（IME 変換中文字列の差し替え用）。
+    /// `insert_text` と同じだが、直前の記録済み編集に吸収できる場合は
+    /// 新しい Undo レコードを作らない（IME 変換中文字列の差し替え用）。
+    /// 吸収できない場合は編集を失わないよう通常どおり記録する。
     /// 現在はテストでのみ使用。
     #[cfg(test)]
     pub fn insert_text_no_undo(&mut self, text: &str) {
@@ -1056,6 +1097,9 @@ impl Buffer {
     /// `record_undo == false` で、直前の記録済み編集が挿入した範囲を
     /// ちょうど置き換える場合は、そのレコードの挿入テキストを更新する
     /// （IME 変換中文字列の差し替えを 1 回の Undo で戻せるようにするため）。
+    /// 吸収できない場合（範囲や内容が直前レコードと一致しない等）は、
+    /// 記録なし編集を残して Undo で文書が壊れないよう、この編集自体を
+    /// 1 件の Undo レコードとして記録する。
     pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str, record_undo: bool) {
         let (start, end) = if start <= end {
             (self.clamp_pos(start), self.clamp_pos(end))
@@ -1067,43 +1111,53 @@ impl Buffer {
             return;
         }
         let cursor_after = insertion_end(start, &normalized);
-        if record_undo {
-            let start_byte = self.rope.pos_to_byte(start);
+        let start_byte = self.rope.pos_to_byte(start);
+        // IME 変換中の差し替えなら直前レコードに吸収する。
+        // 位置だけでなく現在の内容が直前の挿入テキストと一致することも確認する
+        // （別の編集を挟んだ場合に誤って吸収して履歴を壊さないため）。
+        let absorbed = if record_undo {
+            false
+        } else {
+            let end_byte = self.rope.pos_to_byte(end);
+            let current_text = self.range_text(start, end);
+            match self.undo_stack.last_mut() {
+                Some(top) if top.edits.len() == 1 => {
+                    let edit = &mut top.edits[0];
+                    if edit.start_before == start_byte
+                        && edit.start_before + edit.inserted.len() == end_byte
+                        && current_text.as_str() == &*edit.inserted
+                    {
+                        edit.inserted = Arc::from(normalized.as_ref());
+                        top.cursor_after = cursor_after;
+                        top.anchor_after = None;
+                        top.refresh_byte_len();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        if !absorbed {
             let deleted = self.range_text(start, end);
             push_capped(
                 &mut self.undo_stack,
-                EditRecord {
-                    edits: vec![Edit {
+                EditRecord::new(
+                    vec![Edit {
                         start_before: start_byte,
                         start_after: start_byte,
                         deleted: Arc::from(deleted),
                         inserted: Arc::from(normalized.as_ref()),
                     }],
-                    cursor_before: self.cursor,
-                    anchor_before: self.anchor,
+                    self.cursor,
+                    self.anchor,
                     cursor_after,
-                    anchor_after: None,
-                },
+                    None,
+                ),
             );
-            self.redo_stack.clear();
-        } else {
-            // IME 変換中の差し替えなら直前レコードに吸収する。
-            let start_byte = self.rope.pos_to_byte(start);
-            let end_byte = self.rope.pos_to_byte(end);
-            if let Some(top) = self.undo_stack.last_mut() {
-                if top.edits.len() == 1 {
-                    let edit = &mut top.edits[0];
-                    if edit.start_before == start_byte
-                        && edit.start_before + edit.inserted.len() == end_byte
-                    {
-                        edit.inserted = Arc::from(normalized.as_ref());
-                        top.cursor_after = cursor_after;
-                        top.anchor_after = None;
-                    }
-                }
-            }
-            self.redo_stack.clear();
         }
+        self.redo_stack.clear();
         self.replace_range_inner(start, end, &normalized);
         self.cursor = cursor_after;
         self.anchor = None;
@@ -1116,15 +1170,19 @@ impl Buffer {
     fn replace_range_inner(&mut self, start: Pos, end: Pos, normalized: &str) -> Pos {
         let total_lines = self.line_count();
         // 対象行範囲の置換後テキスト（前後の行の残りを含む）を組み立てる。
-        let mut segment = String::with_capacity(normalized.len() + 64);
+        // 長大行でも再確保コピーを繰り返さないよう、必要な容量を先に確保する。
+        let prefix_len = byte_index(self.rope.line(start.line), start.col);
+        let suffix_start = byte_index(self.rope.line(end.line), end.col);
+        let suffix_len = self.rope.line(end.line).len() - suffix_start;
+        let mut segment = String::with_capacity(prefix_len + normalized.len() + suffix_len + 1);
         {
             let line = self.rope.line(start.line);
-            segment.push_str(&line[..byte_index(line, start.col)]);
+            segment.push_str(&line[..prefix_len]);
         }
         segment.push_str(normalized);
         {
             let line = self.rope.line(end.line);
-            segment.push_str(&line[byte_index(line, end.col)..]);
+            segment.push_str(&line[suffix_start..]);
         }
         if end.line + 1 < total_lines {
             segment.push('\n');
@@ -1323,6 +1381,30 @@ impl Buffer {
     /// 編集は文書の後ろから適用するので位置はずれない。
     fn apply_record(&mut self, record: &EditRecord, inverse: bool) {
         let version = self.version;
+        if record.edits.len() > 64 {
+            // 編集が多い場合（replace_all の Undo / Redo 等）は
+            // 1 回の走査で組み立て直す。編集ごとに置換すると
+            // 長大行で二乗になるため。
+            let edits: Vec<(usize, usize, &str)> = record
+                .edits
+                .iter()
+                .map(|edit| {
+                    if inverse {
+                        (edit.start_after, edit.inserted.len(), &*edit.deleted)
+                    } else {
+                        (edit.start_before, edit.deleted.len(), &*edit.inserted)
+                    }
+                })
+                .collect();
+            let sorted = edits
+                .windows(2)
+                .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0);
+            if sorted {
+                self.splice_edits(&edits);
+                self.version = version.wrapping_add(1);
+                return;
+            }
+        }
         self.defer_rebuild = true;
         for edit in record.edits.iter().rev() {
             let (offset, remove_len, text) = if inverse {
@@ -1339,24 +1421,72 @@ impl Buffer {
         self.maybe_rebuild();
     }
 
+    /// 文書順に並んだ重ならない編集 `(開始バイト, 削除長, 挿入テキスト)` を
+    /// 1 回の走査で適用して rope を組み立て直す。版番号は呼び出し側で進める。
+    fn splice_edits(&mut self, edits: &[(usize, usize, &str)]) {
+        let output_len = edits.iter().fold(self.byte_count(), |total, edit| {
+            total.saturating_sub(edit.1).saturating_add(edit.2.len())
+        });
+        let mut new_text = String::with_capacity(output_len);
+        let mut cursor_byte = 0usize;
+        let mut edit_index = 0usize;
+        self.rope.scan_chunks(&mut |chunk, _, base_byte| {
+            let chunk_end = base_byte + chunk.text.len();
+            let mut pos = cursor_byte.max(base_byte);
+            while edit_index < edits.len() {
+                let (start, remove_len, insert) = edits[edit_index];
+                if start >= chunk_end {
+                    break;
+                }
+                if start > pos {
+                    new_text.push_str(&chunk.text[pos - base_byte..start - base_byte]);
+                }
+                new_text.push_str(insert);
+                pos = start + remove_len;
+                edit_index += 1;
+                if pos >= chunk_end {
+                    break;
+                }
+            }
+            if pos < chunk_end {
+                new_text.push_str(&chunk.text[pos - base_byte..]);
+            }
+            cursor_byte = pos.max(chunk_end);
+            true
+        });
+        // 文書末尾への挿入など、チャンク走査で届かなかった編集。
+        while edit_index < edits.len() {
+            new_text.push_str(edits[edit_index].2);
+            edit_index += 1;
+        }
+        self.rope = Rope::from_owned(new_text);
+    }
+
     /// `from` 以降で最初に一致する範囲を返す。末尾までなければ先頭へ回り込む。
     /// クエリは単一行のみ（空、または改行を含む場合は `None`）。
     /// 一致範囲は `(開始, 終了)` で、終了は一致文字列の直後。
     pub fn find_next(&self, query: &str, case_sensitive: bool, from: Pos) -> Option<(Pos, Pos)> {
         let from = self.clamp_pos(from);
-        let mut first = None;
+        // from より前のチャンクは走査しない（繰り返し検索で毎回先頭から
+        // 全一致を数え直さないため）。回り込みが必要な場合だけ先頭から探す。
+        let from_byte = self.rope.pos_to_byte(from);
         let mut found = None;
-        self.scan_matches(query, case_sensitive, &mut |start, end, _, _| {
-            if first.is_none() {
-                first = Some((start, end));
-            }
+        self.scan_matches_from(query, case_sensitive, from_byte, &mut |start, end, _, _| {
             if start >= from {
                 found = Some((start, end));
                 return false; // 見つけたら走査を止める
             }
             true
         });
-        found.or(first)
+        if found.is_some() {
+            return found;
+        }
+        let mut first = None;
+        self.scan_matches(query, case_sensitive, &mut |start, end, _, _| {
+            first = Some((start, end));
+            false
+        });
+        first
     }
 
     /// `from` より前で最後に一致する範囲を返す。先頭までなければ末尾へ回り込む。
@@ -1368,6 +1498,10 @@ impl Buffer {
         self.scan_matches(query, case_sensitive, &mut |start, end, _, _| {
             if start < from {
                 last_before = Some((start, end));
+            } else if last_before.is_some() {
+                // from 以降は回り込み用にしか要らない。前方に一致が
+                // あるならここで打ち切る。
+                return false;
             }
             last = Some((start, end));
             true
@@ -1384,6 +1518,18 @@ impl Buffer {
         case_sensitive: bool,
         callback: &mut dyn FnMut(Pos, Pos, usize, &str) -> bool,
     ) {
+        self.scan_matches_from(query, case_sensitive, 0, callback);
+    }
+
+    /// `skip_before_byte` より前で終わるチャンクを飛ばして走査する。
+    /// 一致は単一行内なので、チャンク境界（行境界）を跨ぐ一致はない。
+    fn scan_matches_from(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        skip_before_byte: usize,
+        callback: &mut dyn FnMut(Pos, Pos, usize, &str) -> bool,
+    ) {
         if query.is_empty() || query.contains(['\n', '\r']) {
             return;
         }
@@ -1391,23 +1537,27 @@ impl Buffer {
         if case_sensitive {
             // クエリに改行がないので一致がチャンクを跨ぐことはない。
             // チャンク単位の文字列検索（memchr 系）で高速に探す。
+            // 行・列は前回位置から進めて追跡する（一致ごとに先頭から
+            // 数え直すと長大行で二乗になるため）。
             self.rope.scan_chunks(&mut |chunk, base_line, base_byte| {
+                if base_byte + chunk.text.len() <= skip_before_byte {
+                    return true;
+                }
                 let text = &chunk.text;
                 let mut search_from = 0usize;
-                // 行・列の追跡は前回位置から進める（チャンク内を 1 回だけ走査）。
                 let mut scanned = 0usize;
                 let mut line = base_line;
-                let mut line_start = 0usize;
+                let mut col = 0usize;
                 while let Some(found) = text[search_from..].find(query) {
                     let byte = search_from + found;
-                    for (index, ch) in text[scanned..byte].char_indices() {
+                    for ch in text[scanned..byte].chars() {
                         if ch == '\n' {
                             line += 1;
-                            line_start = scanned + index + 1;
+                            col = 0;
+                        } else {
+                            col += 1;
                         }
                     }
-                    scanned = byte;
-                    let col = text[line_start..byte].chars().count();
                     let start = Pos::new(line, col);
                     let end = Pos::new(line, col + query_chars.len());
                     if !callback(
@@ -1418,17 +1568,36 @@ impl Buffer {
                     ) {
                         return false;
                     }
-                    search_from = byte + query.len();
+                    // 一致分も走査済みとして列を進める（クエリに改行はない）。
+                    col += query_chars.len();
+                    scanned = byte + query.len();
+                    search_from = scanned;
                 }
                 true
             });
         } else {
-            // 大文字小文字を区別しない場合は行単位で文字を照合する。
-            let mut window: VecDeque<char> = VecDeque::with_capacity(query_chars.len());
+            // 大文字小文字を区別しない場合は KMP 法で線形に照合する。
+            // 等価判定は「小文字化した列が等しい」ことであり同値関係に
+            // なるので、KMP の失敗関数がそのまま使える。
+            let query_len = query_chars.len();
+            let mut failure = vec![0usize; query_len];
+            let mut matched = 0usize;
+            for i in 1..query_len {
+                while matched > 0 && !chars_equal(query_chars[i], query_chars[matched], false) {
+                    matched = failure[matched - 1];
+                }
+                if chars_equal(query_chars[i], query_chars[matched], false) {
+                    matched += 1;
+                }
+                failure[i] = matched;
+            }
             let mut keep_going = true;
             self.rope.scan_chunks(&mut |chunk, base_line, base_byte| {
                 if !keep_going {
                     return false;
+                }
+                if base_byte + chunk.text.len() <= skip_before_byte {
+                    return true;
                 }
                 let text = &chunk.text;
                 let mut line = base_line;
@@ -1439,30 +1608,41 @@ impl Buffer {
                         None => text.len(),
                     };
                     let line_text = &text[line_start..line_end];
-                    window.clear();
-                    for (col, ch) in line_text.chars().enumerate() {
-                        window.push_back(ch);
-                        if window.len() > query_chars.len() {
-                            window.pop_front();
+                    // 一致開始位置のバイト位置を引くための直近位置の輪。
+                    let mut recent: VecDeque<(usize, usize)> = VecDeque::with_capacity(query_len);
+                    let mut state = 0usize;
+                    for (col, (byte_in_line, ch)) in line_text.char_indices().enumerate() {
+                        recent.push_back((col, byte_in_line));
+                        if recent.len() > query_len {
+                            recent.pop_front();
                         }
-                        if window.len() == query_chars.len()
-                            && window
-                                .iter()
-                                .zip(query_chars.iter())
-                                .all(|(&a, &b)| chars_equal(a, b, false))
-                        {
-                            let start_col = col + 1 - query_chars.len();
-                            let byte_in_line = byte_index(line_text, start_col);
-                            let matched = &line_text[byte_in_line..byte_index(line_text, col + 1)];
+                        while state > 0 && !chars_equal(ch, query_chars[state], false) {
+                            state = failure[state - 1];
+                        }
+                        if chars_equal(ch, query_chars[state], false) {
+                            state += 1;
+                        }
+                        if state == query_len {
+                            let start_col = col + 1 - query_len;
+                            let start_byte = recent
+                                .front()
+                                .map(|&(_, byte)| byte)
+                                .unwrap_or(byte_in_line);
+                            let matched_text = &line_text[start_byte..byte_in_line + ch.len_utf8()];
                             let start = Pos::new(line, start_col);
                             let end = Pos::new(line, col + 1);
-                            if !callback(start, end, base_byte + line_start + byte_in_line, matched)
-                            {
+                            if !callback(
+                                start,
+                                end,
+                                base_byte + line_start + start_byte,
+                                matched_text,
+                            ) {
                                 keep_going = false;
                                 return false;
                             }
                             // 重ならない一致だけを数える。
-                            window.clear();
+                            state = 0;
+                            recent.clear();
                         }
                     }
                     if line_end >= text.len() {
@@ -1521,28 +1701,34 @@ impl Buffer {
             delta += replacement.len() as isize - deleted.len() as isize;
         }
 
-        // 後ろから適用すれば前の一致位置はずれない。
         let version = self.version;
-        self.defer_rebuild = true;
-        for (start, end, _, _) in matches.iter().rev() {
-            self.replace_range_inner(*start, *end, &replacement);
+        if matches.len() > 64 {
+            // 一致が多い場合は 1 回の走査で全文を組み立て直す。
+            // 一致ごとに置換すると、長大行では行全体のコピーが
+            // 一致数回繰り返されて二乗になるため。
+            let edits: Vec<(usize, usize, &str)> = matches
+                .iter()
+                .map(|(_, _, byte, deleted)| (*byte, deleted.len(), replacement.as_ref()))
+                .collect();
+            self.splice_edits(&edits);
+            self.version = version.wrapping_add(1);
+        } else {
+            // 後ろから適用すれば前の一致位置はずれない。
+            self.defer_rebuild = true;
+            for (start, end, _, _) in matches.iter().rev() {
+                self.replace_range_inner(*start, *end, &replacement);
+            }
+            self.defer_rebuild = false;
+            self.version = version.wrapping_add(1);
+            self.maybe_rebuild();
         }
-        self.defer_rebuild = false;
-        self.version = version.wrapping_add(1);
-        self.maybe_rebuild();
 
         self.cursor = self.clamp_pos(cursor_before);
         self.anchor = None;
         self.goal_col = None;
         push_capped(
             &mut self.undo_stack,
-            EditRecord {
-                edits,
-                cursor_before,
-                anchor_before,
-                cursor_after: self.cursor,
-                anchor_after: None,
-            },
+            EditRecord::new(edits, cursor_before, anchor_before, self.cursor, None),
         );
         self.redo_stack.clear();
         self.note_edit(first_line);
@@ -1587,8 +1773,8 @@ impl Buffer {
         self.goal_col = None;
         push_capped(
             &mut self.undo_stack,
-            EditRecord {
-                edits: vec![Edit {
+            EditRecord::new(
+                vec![Edit {
                     start_before: start_byte,
                     start_after: start_byte,
                     deleted: Arc::from(deleted),
@@ -1596,9 +1782,9 @@ impl Buffer {
                 }],
                 cursor_before,
                 anchor_before,
-                cursor_after: self.cursor,
-                anchor_after: self.anchor,
-            },
+                self.cursor,
+                self.anchor,
+            ),
         );
         self.redo_stack.clear();
         self.note_edit(start.line);
@@ -1921,14 +2107,17 @@ fn char_len(s: &str) -> usize {
     s.chars().count()
 }
 
-/// 行頭の空白（スペース・タブ）の文字数。
+/// 行頭の空白の文字数。全角スペース等の Unicode 空白も含める。
+/// `trim` 系の判定（コメント済み判定など）と揃えないと、
+/// 全角スペース字下げの行でコメント解除時に文字境界を割って
+/// パニックするため、判定基準を統一する。
 fn indent_char_len(s: &str) -> usize {
-    s.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+    s.chars().take_while(|c| c.is_whitespace()).count()
 }
 
 /// 行頭の空白文字列（インデントそのもの）。
 fn leading_indent(s: &str) -> String {
-    s.chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+    s.chars().take_while(|c| c.is_whitespace()).collect()
 }
 
 /// 文字インデックス `col` に対応するバイト位置。範囲外は末尾。
@@ -2176,16 +2365,54 @@ mod tests {
     }
 
     #[test]
-    fn insert_no_undo_does_not_record() {
+    fn insert_no_undo_without_prior_record_is_undoable() {
+        // 直前レコードに吸収できない編集は、記録なしで残して Undo で
+        // 文書を壊さないよう、通常の Undo レコードとして記録される。
         let mut buf = Buffer::new();
         buf.insert_text_no_undo("変換中");
         assert_eq!(buf.text(), "変換中");
-        assert!(!buf.undo());
-        // 選択置換もできる
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "変換中");
+        // 直前挿入範囲ちょうどの置換は IME 差し替えとして吸収され、
+        // 1 回の Undo で変換開始前に戻る
         buf.select_all();
         buf.insert_text_no_undo("確定");
         assert_eq!(buf.text(), "確定");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn ime_unabsorbed_edit_does_not_corrupt_undo() {
+        // 変換開始を記録したあと、範囲がずれた差し替え（吸収できない）が
+        // 来ても、各編集が順に Undo できて文書が壊れない。
+        let mut buf = Buffer::from_text("hello");
+        buf.set_cursor(Pos::new(0, 5), false);
+        buf.replace_range(Pos::new(0, 5), Pos::new(0, 5), "か", true);
+        // 直前挿入範囲 (5..6) ではない範囲への記録なし置換
+        buf.replace_range(Pos::new(0, 0), Pos::new(0, 5), "HELLO", false);
+        assert_eq!(buf.text(), "HELLOか");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "helloか");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello");
         assert!(!buf.undo());
+        assert!(buf.redo());
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "HELLOか");
+
+        // 直前挿入範囲より広い範囲の置換は吸収せず、別レコードになる
+        let mut buf = Buffer::from_text("ab");
+        buf.set_cursor(Pos::new(0, 2), false);
+        buf.replace_range(Pos::new(0, 2), Pos::new(0, 2), "か", true);
+        buf.replace_range(Pos::new(0, 0), Pos::new(0, 3), "漢", false);
+        assert_eq!(buf.text(), "漢");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abか");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ab");
     }
 
     #[test]
@@ -2210,9 +2437,12 @@ mod tests {
         assert_eq!(buf.cursor(), Pos::new(1, 1));
         assert!(buf.undo());
         assert_eq!(buf.text(), "ab\ncd\nef");
-        // start > end は入れ替え、record_undo=false は記録しない
+        // start > end は入れ替え。record_undo=false でも吸収できない
+        // 編集は Undo 可能に記録される（記録なし編集を残さない）。
         buf.replace_range(Pos::new(0, 2), Pos::new(0, 0), "z", false);
         assert_eq!(buf.text(), "z\ncd\nef");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ab\ncd\nef");
         assert!(!buf.undo());
     }
 
@@ -3185,5 +3415,77 @@ mod tests {
         assert_eq!(seen.len(), 5);
         assert_eq!(seen[0], (9_990, "line 9990".to_string()));
         assert_eq!(seen[4], (9_994, "line 9994".to_string()));
+    }
+    #[test]
+    fn toggle_comment_fullwidth_space_indent() {
+        // 全角スペース字下げでもコメント解除でパニックしない（高21）
+        let mut buf = Buffer::from_text("\u{3000}// let x = 1;");
+        buf.set_cursor(Pos::new(0, 3), false);
+        buf.toggle_comment(CommentStyle::Line("//"));
+        assert_eq!(buf.text(), "\u{3000}let x = 1;");
+        buf.toggle_comment(CommentStyle::Line("//"));
+        assert_eq!(buf.text(), "\u{3000}// let x = 1;");
+
+        // ブロックコメントも同様
+        let mut buf = Buffer::from_text("\u{3000}<!-- text -->");
+        buf.toggle_comment(CommentStyle::Block("<!--", "-->"));
+        assert_eq!(buf.text(), "\u{3000}text");
+
+        // 全角スペースのみの行は空行としてスキップされる
+        let mut buf = Buffer::from_text("\u{3000}\nlet x = 1;");
+        buf.select_all();
+        buf.toggle_comment(CommentStyle::Line("//"));
+        assert_eq!(buf.text(), "\u{3000}\n// let x = 1;");
+    }
+
+    #[test]
+    fn find_case_insensitive_overlapping_pattern() {
+        // KMP 化後も部分一致の重なりを正しく拾う
+        let buf = Buffer::from_text("aaab AAAB aAb");
+        assert_eq!(
+            buf.find_next("aab", false, Pos::ZERO),
+            Some((Pos::new(0, 1), Pos::new(0, 4)))
+        );
+        assert_eq!(
+            buf.find_next("aab", false, Pos::new(0, 2)),
+            Some((Pos::new(0, 6), Pos::new(0, 9)))
+        );
+        // 一致は重ならないものだけを数えるので、途中から探すと回り込む
+        let buf = Buffer::from_text("ababab");
+        assert_eq!(
+            buf.find_next("abab", false, Pos::new(0, 1)),
+            Some((Pos::new(0, 0), Pos::new(0, 4)))
+        );
+        // 長大行で一致が大量にあっても列がずれない
+        let line = "a".repeat(100_000);
+        let buf = Buffer::from_string(line);
+        assert_eq!(
+            buf.find_next("aaa", true, Pos::new(0, 99_990)),
+            Some((Pos::new(0, 99_990), Pos::new(0, 99_993)))
+        );
+        assert_eq!(
+            buf.find_prev("aaa", true, Pos::new(0, 50_000)),
+            Some((Pos::new(0, 49_998), Pos::new(0, 50_001)))
+        );
+    }
+
+    #[test]
+    fn replace_all_long_single_line_many_matches() {
+        // 長大な 1 行に大量の一致があっても正しく置換・Undo できる
+        let line = "foo bar ".repeat(20_000);
+        let mut buf = Buffer::from_string(line.clone());
+        assert_eq!(buf.replace_all("foo", "bazqux", true), 20_000);
+        assert_eq!(buf.text(), "bazqux bar ".repeat(20_000));
+        assert!(buf.undo());
+        assert_eq!(buf.text(), line);
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "bazqux bar ".repeat(20_000));
+
+        // 大文字小文字を区別しない場合も同様
+        let mut buf = Buffer::from_string("Foo fOO ".repeat(5_000));
+        assert_eq!(buf.replace_all("foo", "x", false), 10_000);
+        assert_eq!(buf.text(), "x x ".repeat(5_000));
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "Foo fOO ".repeat(5_000));
     }
 }

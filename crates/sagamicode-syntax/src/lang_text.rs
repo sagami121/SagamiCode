@@ -3,7 +3,7 @@
 use crate::highlight::{continuation, line_comment, number, quoted};
 use crate::keywords::*;
 use crate::language::Language;
-use crate::scanner::Scanner;
+use crate::scanner::{DEAD_CLOSE_BRACE, DEAD_CLOSE_BRACKET, Scanner};
 use crate::token::{CommentTerminator, Mode, State, Token, TokenKind};
 
 fn finish(s: Scanner, state: Option<State>) -> (Vec<Token>, State) {
@@ -78,7 +78,7 @@ pub(crate) fn markdown(line: &str, state: &State) -> (Vec<Token>, State) {
                 s,
                 Some(State::from_mode(Mode::MarkdownFence {
                     marker,
-                    len: run.min(255) as u8,
+                    len: run as u32,
                     language,
                     inner: Box::new(State::normal()),
                 })),
@@ -99,15 +99,31 @@ pub(crate) fn markdown(line: &str, state: &State) -> (Vec<Token>, State) {
         }
     }
 
-    // 水平線 / Setext 見出しの下線
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if indent <= 3
-        && compact.len() >= 3
-        && (compact.bytes().all(|c| c == b'-')
-            || compact.bytes().all(|c| c == b'*')
-            || compact.bytes().all(|c| c == b'_')
-            || compact.bytes().all(|c| c == b'='))
-    {
+    // 水平線 / Setext 見出しの下線（行全体をコピーせずに判定する）
+    let is_rule = {
+        let mut marker: Option<u8> = None;
+        let mut count = 0usize;
+        let mut valid = true;
+        for &byte in trimmed.as_bytes() {
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'-' | b'*' | b'_' | b'=' => {
+                    if marker.is_some_and(|m| m != byte) {
+                        valid = false;
+                        break;
+                    }
+                    marker = Some(byte);
+                    count += 1;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        valid && count >= 3
+    };
+    if indent <= 3 && is_rule {
         s.emit_rest(TokenKind::Punctuation);
         return finish(s, None);
     }
@@ -198,6 +214,13 @@ fn list_marker_len(trimmed: &str) -> Option<usize> {
 
 /// Markdown インライン要素（強調・コード・リンク等）を処理する。
 fn markdown_inline(s: &mut Scanner) {
+    // 対応する `]` を 1 回の走査で求めておく。`[[[[...` のような入力で
+    // `[` ごとに末尾まで探し直す二乗時間を避けるため。
+    let bracket_matches = bracket_match_map(s.line, s.pos);
+    // 探索失敗の記憶（残りは短くなる一方なので、再探索は無駄になる）。
+    let mut next_gt: Option<Option<usize>> = None; // 次の '>' の絶対位置
+    let mut dead_code_run: Option<usize> = None; // これ以上の長さのコードフェンスは閉じない
+    let mut dead_emphasis: Vec<(u8, usize)> = Vec::new(); // 閉じが無い (マーカー, 長さ)
     while !s.eof() {
         let c = s.peek_byte().unwrap();
         match c {
@@ -210,28 +233,37 @@ fn markdown_inline(s: &mut Scanner) {
             }
             b'`' => {
                 let run = s.remaining().bytes().take_while(|&b| b == b'`').count();
-                let fence = "`".repeat(run);
                 let start = s.pos;
                 s.pos += run;
+                if dead_code_run.is_some_and(|dead| run >= dead) {
+                    s.push(TokenKind::Plain, start, s.pos);
+                    continue;
+                }
+                let fence = "`".repeat(run);
                 if let Some(idx) = s.remaining().find(&fence) {
                     s.pos += idx + run;
                     s.push(TokenKind::Code, start, s.pos);
                 } else {
+                    // これより長いフェンスも、残りの中では閉じない。
+                    dead_code_run = Some(match dead_code_run {
+                        Some(dead) => dead.min(run),
+                        None => run,
+                    });
                     s.push(TokenKind::Plain, start, s.pos);
                 }
             }
             b'!' if s.byte_at(1) == Some(b'[') => {
-                if !markdown_link(s, true) {
+                if !markdown_link(s, true, &bracket_matches) {
                     s.emit_len(TokenKind::Plain, 1);
                 }
             }
             b'[' => {
-                if !markdown_link(s, false) {
+                if !markdown_link(s, false, &bracket_matches) {
                     s.emit_len(TokenKind::Plain, 1);
                 }
             }
             b'<' => {
-                if !markdown_autolink_or_tag(s) {
+                if !markdown_autolink_or_tag(s, &mut next_gt) {
                     s.emit_len(TokenKind::Plain, 1);
                 }
             }
@@ -243,7 +275,7 @@ fn markdown_inline(s: &mut Scanner) {
                 }
             }
             b'*' | b'_' | b'~' => {
-                if !markdown_emphasis(s, c) {
+                if !markdown_emphasis(s, c, &mut dead_emphasis) {
                     s.emit_len(TokenKind::Plain, 1);
                 }
             }
@@ -276,32 +308,43 @@ fn markdown_inline(s: &mut Scanner) {
     }
 }
 
-/// `[text](url)` / `![alt](url)` / `[text][ref]` を処理する。
-/// リンクらしくなければ消費せず false。
-fn markdown_link(s: &mut Scanner, image: bool) -> bool {
-    let start = s.pos;
-    let bracket_start = start + if image { 1 } else { 0 };
-    // 対応する ] を探す（ネストした [] を数える）
-    let bytes = s.bytes;
-    let mut depth = 0i32;
-    let mut i = bracket_start;
-    let mut close = None;
+/// `from` 以降の `[` について、対応する `]` の位置を 1 回の走査で求める。
+/// エスケープされた括弧は数えない（従来の markdown_link の数え方と同じ）。
+fn bracket_match_map(line: &str, from: usize) -> std::collections::HashMap<usize, usize> {
+    let bytes = line.as_bytes();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut matches = std::collections::HashMap::new();
+    let mut i = from;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 1,
-            b'[' => depth += 1,
+            b'[' => stack.push(i),
             b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(i);
-                    break;
+                if let Some(open) = stack.pop() {
+                    matches.insert(open, i);
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    let Some(close) = close else { return false };
+    matches
+}
+
+/// `[text](url)` / `![alt](url)` / `[text][ref]` を処理する。
+/// リンクらしくなければ消費せず false。
+fn markdown_link(
+    s: &mut Scanner,
+    image: bool,
+    bracket_matches: &std::collections::HashMap<usize, usize>,
+) -> bool {
+    let start = s.pos;
+    let bracket_start = start + if image { 1 } else { 0 };
+    // 対応する ] は事前に求めた対応表から引く
+    let bytes = s.bytes;
+    let Some(&close) = bracket_matches.get(&bracket_start) else {
+        return false;
+    };
     let after = bytes.get(close + 1).copied();
     if after != Some(b'(') && after != Some(b'[') {
         return false;
@@ -371,11 +414,23 @@ fn markdown_link(s: &mut Scanner, image: bool) -> bool {
 }
 
 /// `<https://...>` 自動リンク、または `<b>` のような HTML タグ。
-fn markdown_autolink_or_tag(s: &mut Scanner) -> bool {
-    let rest = s.remaining();
-    let Some(gt) = rest.find('>') else {
+fn markdown_autolink_or_tag(s: &mut Scanner, next_gt: &mut Option<Option<usize>>) -> bool {
+    // 次の '>' の位置を覚えておく（<<<<... のような入力で
+    // '<' ごとに末尾まで探し直さないため）。
+    let gt_abs = match *next_gt {
+        Some(Some(gt)) if gt >= s.pos => Some(gt),
+        Some(None) => None,
+        _ => {
+            let found = s.remaining().find('>').map(|idx| s.pos + idx);
+            *next_gt = Some(found);
+            found
+        }
+    };
+    let Some(gt_abs) = gt_abs else {
         return false;
     };
+    let rest = s.remaining();
+    let gt = gt_abs - s.pos;
     let inner = &rest[1..gt];
     if inner.contains("://")
         || inner.starts_with("mailto:")
@@ -393,7 +448,7 @@ fn markdown_autolink_or_tag(s: &mut Scanner) -> bool {
 }
 
 /// `**太字**` / `*斜体*` / `__太字__` / `_斜体_` / `~~打ち消し~~`。
-fn markdown_emphasis(s: &mut Scanner, marker: u8) -> bool {
+fn markdown_emphasis(s: &mut Scanner, marker: u8, dead_emphasis: &mut Vec<(u8, usize)>) -> bool {
     let rest = s.remaining();
     let run = rest.bytes().take_while(|&b| b == marker).count();
     // 打ち消しは ~~ のみ
@@ -417,7 +472,12 @@ fn markdown_emphasis(s: &mut Scanner, marker: u8) -> bool {
     if after_open.starts_with([' ', '\t']) || after_open.is_empty() {
         return false;
     }
+    if dead_emphasis.contains(&(marker, use_len)) {
+        return false;
+    }
     let Some(idx) = after_open.find(&fence) else {
+        // このマーカー・長さの閉じは残りの中に無い。
+        dead_emphasis.push((marker, use_len));
         return false;
     };
     if idx == 0 {
@@ -793,7 +853,8 @@ fn shell_dollar(s: &mut Scanner) -> bool {
             true
         }
         Some(b'{') => {
-            if let Some(close) = s.remaining().find('}') {
+            // ${${${... のような入力で末尾まで探し直さない
+            if let Some(close) = s.find_byte_dead(b'}', DEAD_CLOSE_BRACE) {
                 s.emit_len(TokenKind::Variable, close + 1);
             } else {
                 s.emit_rest(TokenKind::Variable);
@@ -954,7 +1015,7 @@ fn powershell_rest(mut s: Scanner, mut command_pos: bool) -> (Vec<Token>, State)
         }
         // 型リテラル [string] / [System.IO.File] / 属性 [Parameter(...)]
         if c == b'[' {
-            if let Some(end) = powershell_type_literal_end(&s) {
+            if let Some(end) = powershell_type_literal_end(&mut s) {
                 let inner = &s.line[s.pos + 1..end - 1];
                 let kind = if inner.chars().next().is_some_and(|ch| ch.is_uppercase())
                     && s.bytes.get(end) == Some(&b'(')
@@ -1071,7 +1132,7 @@ fn powershell_variable(s: &mut Scanner) -> bool {
     let prefix = s.peek_byte().unwrap();
     s.pos += 1;
     if s.peek_byte() == Some(b'{') {
-        if let Some(close) = s.remaining().find('}') {
+        if let Some(close) = s.find_byte_dead(b'}', DEAD_CLOSE_BRACE) {
             s.pos += close + 1;
             s.push(TokenKind::Variable, start, s.pos);
             return true;
@@ -1122,9 +1183,10 @@ fn powershell_variable(s: &mut Scanner) -> bool {
 }
 
 /// `[string]` `[int[]]` `[System.IO.FileInfo]` の終了位置。
-fn powershell_type_literal_end(s: &Scanner) -> Option<usize> {
+fn powershell_type_literal_end(s: &mut Scanner) -> Option<usize> {
+    // [[[[... のような入力で ']' を末尾まで探し直さない
+    let close = s.find_byte_dead(b']', DEAD_CLOSE_BRACKET)?;
     let rest = s.remaining();
-    let close = rest.find(']')?;
     let inner = &rest[1..close];
     if inner.is_empty()
         || !inner

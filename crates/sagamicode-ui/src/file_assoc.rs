@@ -396,9 +396,21 @@ mod windows_impl {
             }
         };
         for key in open_with_progids_keys() {
-            note(delete_value(&key, Some(PROG_ID)));
+            // 自分が書いた空文字の値だけ消す
+            if read_value(&key, Some(PROG_ID)).as_deref() == Some("") {
+                note(delete_value(&key, Some(PROG_ID)));
+            }
         }
-        note(delete_tree(&format!(r"{CLASSES}\{PROG_ID}")));
+        // ProgIDツリーはコマンドが自exeを指す（または無い）ときだけ消す。
+        // 別インストール先のSagamiCode登録を消さないため。
+        let prog_command = read_value(&format!(r"{CLASSES}\{PROG_ID}\shell\open\command"), None);
+        let prog_is_ours = match &prog_command {
+            None => true,
+            Some(command) => command.to_lowercase().contains(&exe.to_lowercase()),
+        };
+        if prog_is_ours {
+            note(delete_tree(&format!(r"{CLASSES}\{PROG_ID}")));
+        }
         // Applications キーは自分のものと確認できたときだけ消す
         // （同名 exe の他アプリの登録を消さないため）。
         if applications_is_ours(exe) {
@@ -413,7 +425,9 @@ mod windows_impl {
                 Some("SagamiCode"),
             ));
         }
-        note(delete_tree(CAPABILITIES_KEY));
+        if read_value(CAPABILITIES_KEY, Some("ApplicationName")).as_deref() == Some("SagamiCode") {
+            note(delete_tree(CAPABILITIES_KEY));
+        }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -439,6 +453,9 @@ mod windows_impl {
             Some(existing) if existing != CAPABILITIES_KEY
         );
         let app_prefix = format!(r"{}\", app_key(&exe));
+        // 失敗時の巻き戻し用に、書く前の値と書いた値を記録する。
+        // 以前から正常に登録されていた値を unregister で全消ししない。
+        let mut written: Vec<(super::RegValue, Option<String>)> = Vec::new();
         for value in super::registration_values(&exe, type_name, app_description) {
             if skip_applications
                 && (value.subkey == app_key(&exe) || value.subkey.starts_with(&app_prefix))
@@ -451,13 +468,33 @@ mod windows_impl {
             {
                 continue;
             }
+            let previous = read_value(&value.subkey, value.name.as_deref());
             if let Err(error) = set_value(&value.subkey, value.name.as_deref(), &value.value) {
-                // 半端に登録された状態を残さない（設定はOFFのままになるため、
-                // 残すとUIから解除できなくなる）
-                let _ = unregister(&exe);
+                // 自分が書いた値だけを元に戻す（既存の正常登録は保持する）
+                for (written_value, previous) in written.iter().rev() {
+                    if read_value(&written_value.subkey, written_value.name.as_deref()).as_deref()
+                        != Some(written_value.value.as_str())
+                    {
+                        continue;
+                    }
+                    match previous {
+                        Some(previous) => {
+                            let _ = set_value(
+                                &written_value.subkey,
+                                written_value.name.as_deref(),
+                                previous,
+                            );
+                        }
+                        None => {
+                            let _ =
+                                delete_value(&written_value.subkey, written_value.name.as_deref());
+                        }
+                    }
+                }
                 notify_assoc_changed();
                 return Err(error);
             }
+            written.push((value, previous));
         }
         notify_assoc_changed();
         Ok(())

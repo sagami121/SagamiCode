@@ -118,6 +118,7 @@ pub struct CreatedProject {
 #[derive(Debug)]
 pub enum CreateError {
     InvalidName,
+    PathTooLong,
     ParentMissing,
     ExistsNotEmpty,
     ExistsFile,
@@ -128,6 +129,7 @@ impl CreateError {
     fn message(&self) -> String {
         match self {
             CreateError::InvalidName => t("project.error_invalid_name").to_string(),
+            CreateError::PathTooLong => t("project.error_path_too_long").to_string(),
             CreateError::ParentMissing => t("project.error_parent_missing").to_string(),
             CreateError::ExistsNotEmpty => t("project.error_exists_not_empty").to_string(),
             CreateError::ExistsFile => t("project.error_exists_file").to_string(),
@@ -139,7 +141,10 @@ impl CreateError {
 /// プロジェクト名として使えるか（フォルダ名として安全か）。
 /// Windowsの禁止文字・予約名も弾く（実機はWindows前提）。
 pub fn validate_project_name(name: &str) -> bool {
-    let name = name.trim();
+    // 前後の空白は勝手に取り除いて別名にしない
+    if name != name.trim() || name.len() > 100 {
+        return false;
+    }
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }
@@ -162,8 +167,13 @@ pub fn validate_project_name(name: &str) -> bool {
     }
     if (stem.starts_with("COM") || stem.starts_with("LPT"))
         && stem.len() == 4
-        && stem[3..].chars().all(|c| c.is_ascii_digit())
+        && stem[3..]
+            .chars()
+            .all(|c| matches!(c, '0'..='9' | '¹' | '²' | '³'))
     {
+        return false;
+    }
+    if matches!(stem.as_str(), "CONIN$" | "CONOUT$") {
         return false;
     }
     true
@@ -183,6 +193,13 @@ fn cargo_package_name(name: &str) -> String {
         .collect();
     while package.starts_with('-') || package.starts_with('_') {
         package.remove(0);
+    }
+    while package.ends_with('-') {
+        package.pop();
+    }
+    // 連続ハイフンを畳む
+    while package.contains("--") {
+        package = package.replace("--", "-");
     }
     if package.is_empty() || package.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         package = format!("project-{package}");
@@ -204,13 +221,13 @@ fn write_new_file(path: &Path, content: &str) -> Result<(), CreateError> {
 /// テンプレートに従ってプロジェクトを作成する。
 ///
 /// 既存フォルダが空でない場合は何も書かずに `ExistsNotEmpty` を返す。
-/// git init の失敗は警告として返し、プロジェクト自体は作成済みとする。
+/// 途中で失敗したら作成したものだけを後始末し、再試行できる状態に戻す。
+/// git init は最後に行い、失敗は警告として返す。
 pub fn create_project(
     location: &Path,
     name: &str,
     template: ProjectTemplate,
 ) -> Result<CreatedProject, CreateError> {
-    let name = name.trim();
     if !validate_project_name(name) {
         return Err(CreateError::InvalidName);
     }
@@ -218,7 +235,11 @@ pub fn create_project(
         return Err(CreateError::ParentMissing);
     }
     let root = location.join(name);
-    if root.exists() {
+    // Windowsの従来パス長制限に余裕を持たせる
+    if root.to_string_lossy().chars().count() > 220 {
+        return Err(CreateError::PathTooLong);
+    }
+    let created_root = if root.exists() {
         if !root.is_dir() {
             return Err(CreateError::ExistsFile);
         }
@@ -227,10 +248,75 @@ pub fn create_project(
         if entries.next().is_some() {
             return Err(CreateError::ExistsNotEmpty);
         }
+        false
     } else {
         std::fs::create_dir(&root)
             .map_err(|e| CreateError::Io(format!("{}: {e}", root.display())))?;
+        true
+    };
+
+    // 作成したパスを記録し、失敗時に逆順で消す
+    let mut created: Vec<PathBuf> = Vec::new();
+    fn write_tracked(
+        created: &mut Vec<PathBuf>,
+        path: PathBuf,
+        content: &str,
+    ) -> Result<(), CreateError> {
+        write_new_file(&path, content)?;
+        created.push(path);
+        Ok(())
     }
+    let result = (|| -> Result<Option<PathBuf>, CreateError> {
+        let readme = format!("# {name}\n");
+        if template.is_rust() {
+            let package = cargo_package_name(name);
+            write_tracked(
+                &mut created,
+                root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
+                ),
+            )?;
+            let src = root.join("src");
+            std::fs::create_dir(&src)
+                .map_err(|e| CreateError::Io(format!("{}: {e}", src.display())))?;
+            created.push(src.clone());
+            write_tracked(
+                &mut created,
+                src.join("main.rs"),
+                "fn main() {\n    println!(\"Hello, world!\");\n}\n",
+            )?;
+            write_tracked(&mut created, root.join(".gitignore"), "/target\n")?;
+            write_tracked(&mut created, root.join("README.md"), &readme)?;
+            Ok(Some(root.join("README.md")))
+        } else if template.is_git() {
+            write_tracked(
+                &mut created,
+                root.join(".gitignore"),
+                "target/\nnode_modules/\n.DS_Store\n",
+            )?;
+            write_tracked(&mut created, root.join("README.md"), &readme)?;
+            Ok(Some(root.join("README.md")))
+        } else {
+            Ok(None)
+        }
+    })();
+    let open_file = match result {
+        Ok(open_file) => open_file,
+        Err(error) => {
+            for path in created.iter().rev() {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            if created_root {
+                let _ = std::fs::remove_dir(&root);
+            }
+            return Err(error);
+        }
+    };
 
     let mut warning = None;
     if template.is_git() {
@@ -238,36 +324,6 @@ pub fn create_project(
             warning = Some(tf("project.git_init_failed", &[("error", &error)]));
         }
     }
-
-    let readme = format!("# {name}\n");
-    let open_file = if template.is_rust() {
-        let package = cargo_package_name(name);
-        write_new_file(
-            &root.join("Cargo.toml"),
-            &format!(
-                "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
-            ),
-        )?;
-        let src = root.join("src");
-        std::fs::create_dir(&src)
-            .map_err(|e| CreateError::Io(format!("{}: {e}", src.display())))?;
-        write_new_file(
-            &src.join("main.rs"),
-            "fn main() {\n    println!(\"Hello, world!\");\n}\n",
-        )?;
-        write_new_file(&root.join(".gitignore"), "/target\n")?;
-        write_new_file(&root.join("README.md"), &readme)?;
-        Some(root.join("README.md"))
-    } else if template.is_git() {
-        write_new_file(
-            &root.join(".gitignore"),
-            "target/\nnode_modules/\n.DS_Store\n",
-        )?;
-        write_new_file(&root.join("README.md"), &readme)?;
-        Some(root.join("README.md"))
-    } else {
-        None
-    };
 
     Ok(CreatedProject {
         root,
@@ -334,18 +390,26 @@ impl NoteApp {
             cx.spawn(async move |this, cx| {
                 let picked = cx
                     .background_executor()
-                    .spawn(async move { file_dialog::pick_folder_blocking().flatten() })
+                    .spawn(async move { file_dialog::pick_folder_blocking() })
                     .await;
-                if let Some(path) = picked {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(state) = &mut this.new_project {
-                            state.location = path;
-                            state.error = None;
+                let _ = this.update(cx, |this, cx| {
+                    match picked {
+                        Ok(Some(path)) => {
+                            if let Some(state) = &mut this.new_project {
+                                state.location = path;
+                                state.error = None;
+                            }
                         }
-                        this.target = FocusTarget::NewProject;
-                        cx.notify();
-                    });
-                }
+                        Ok(None) => {}
+                        Err(_) => {
+                            if let Some(state) = &mut this.new_project {
+                                state.error = Some(t("msg.dialog_failed").to_string());
+                            }
+                        }
+                    }
+                    this.target = FocusTarget::NewProject;
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -383,7 +447,7 @@ impl NoteApp {
         if state.creating {
             return;
         }
-        let name = state.name.trim().to_string();
+        let name = state.name.clone();
         if !validate_project_name(&name) {
             state.error = Some(t("project.error_invalid_name").to_string());
             return;
@@ -892,6 +956,16 @@ mod tests {
         assert!(!validate_project_name("com1.txt"));
         assert!(!validate_project_name("name."));
         assert!(!validate_project_name("a:b"));
+    }
+
+    #[test]
+    fn validate_name_rejects_transforms_and_reserved() {
+        assert!(!validate_project_name(" foo"));
+        assert!(!validate_project_name("foo "));
+        assert!(!validate_project_name("CON"));
+        assert!(!validate_project_name("com1.txt"));
+        assert!(!validate_project_name(&"a".repeat(101)));
+        assert!(validate_project_name("my-project"));
     }
 
     #[test]

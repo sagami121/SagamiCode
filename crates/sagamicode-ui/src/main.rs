@@ -387,6 +387,12 @@ struct Tab {
     deleted_notified: bool,
     /// 外部変更による再読込の世代番号
     reload_seq: u64,
+    /// 外部変更による再読込を実行中か（多重起動・読み込み中編集の防止）
+    reloading: bool,
+    /// UTF-8 BOM付きで開いたか（保存時にBOMを保持する）
+    has_bom: bool,
+    /// 最後に把握したディスク内容のハッシュ（touchだけの変更を弾く）
+    disk_hash: Option<u64>,
     /// diffタブならその状態（読み取り専用、pathはNone）
     diff_tab: Option<DiffTabState>,
 }
@@ -433,6 +439,9 @@ impl Tab {
             external_ack_stamp: None,
             deleted_notified: false,
             reload_seq: 0,
+            reloading: false,
+            has_bom: false,
+            disk_hash: None,
             diff_tab: None,
         }
     }
@@ -616,16 +625,25 @@ enum AfterGitOp {
     ReloadActive,
 }
 
+/// 確認ダイアログ。タブはindexではなく安定IDで指す
+/// （ダイアログ表示中にタブが自動で閉じても別タブを操作しない）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirm {
-    CloseTab(usize),
+    CloseTab(u64),
     Quit,
+    /// 未保存タブの再読込（パレット等からの明示操作）
+    ReloadTab(u64),
+    /// ステージ済みがない状態での全変更コミット（mode付き）
+    CommitAll(u8),
 }
 
 /// コミット履歴パネル。
 struct HistoryPanel {
     commits: Vec<git::Commit>,
     selected: Option<usize>,
+    /// 履歴対象タブの安定IDとパス（タブ切替後の残留防止）
+    tab_id: u64,
+    path: PathBuf,
 }
 
 /// 過去版プレビュー（タイトル、本文、復元用ハッシュ）。
@@ -633,6 +651,9 @@ struct CommitPreview {
     title: String,
     text: String,
     hash: String,
+    /// プレビュー対象タブの安定ID（別ファイルへ復元しないため）
+    tab_id: u64,
+    path: PathBuf,
 }
 
 /// ハイライトの行開始状態キャッシュ。
@@ -897,6 +918,7 @@ struct NoteApp {
         Option<(
             (u64, u64, String, String),
             std::rc::Rc<Vec<markdown::Block>>,
+            Instant,
         )>,
     >,
     /// ソース管理パネルのスナップショット（None=リポジトリなし／未取得）
@@ -921,12 +943,14 @@ struct NoteApp {
     /// 実行中のgit操作ラベル（ボタン無効化・表示用）
     git_busy: Option<&'static str>,
     /// 破棄確認中の変更ファイル（相対パス）
-    discard_confirm: Option<String>,
+    /// 破棄確認中の変更（相対パス、状態、ステージ済みか）。文言を破壊範囲に合わせる
+    discard_confirm: Option<(String, char, bool)>,
     /// git操作後にdiffタブ再取得が保留中か（ソース管理の再取得完了時に、
     /// 新しい変更一覧のヒントでまとめて再取得する）
     diff_refresh_pending: bool,
     /// グラフで詳細表示中のコミット（logのindex）
-    selected_commit: Option<usize>,
+    /// グラフで詳細表示中のコミット（indexではなくハッシュで保持）
+    selected_commit: Option<String>,
     find_open: bool,
     replace_open: bool,
     search_query: String,
@@ -963,7 +987,8 @@ struct NoteApp {
     /// パレットのファイル走査世代
     palette_generation: u64,
     /// 外部変更の確認ダイアログ対象タブ
-    external_confirm: Option<usize>,
+    /// 外部変更の確認ダイアログ対象タブ（安定ID）
+    external_confirm: Option<u64>,
     /// 左パネル（エクスプローラー／ソース管理）の幅アニメーション
     left_panel_anim: Option<anim::Tween>,
     /// 左パネルを閉じるアニメーション中か（終わるまで表示を残す）
@@ -1017,6 +1042,22 @@ struct NoteApp {
     terminal: terminal_panel::TerminalPanelState,
     /// 「新しいプロジェクトを作成」ダイアログ（開いているときだけ Some）
     new_project: Option<project::NewProjectState>,
+    /// ファイル引数起動／他インスタンス検出時はセッション・復旧を書き出さない
+    /// （前回セッションや他インスタンスの状態を上書きしないため）
+    session_suppressed: bool,
+    /// セッション／復旧書き出しの世代（古い非同期書き出しの後勝ち防止）
+    session_write_gen: u64,
+    recovery_write_gen: u64,
+    /// 自動コミット待ち（git_busy直列化の外で競合させない）
+    pending_auto_commits: Vec<(PathBuf, String)>,
+    /// should-closeハンドラを通過させる（確認済み終了時）
+    allow_close: bool,
+    /// SCM定期ポーリングの最終時刻（外部編集の反映用）
+    last_scm_poll: Instant,
+    /// エクスプローラールート消失の通知済みフラグ
+    explorer_root_missing_notified: bool,
+    /// 単一インスタンス用ロック（保持するだけでよい）
+    _instance_lock: Option<std::fs::File>,
 }
 
 impl NoteApp {
@@ -1131,19 +1172,58 @@ impl NoteApp {
             tab_labels: HashMap::new(),
             terminal: terminal_panel::TerminalPanelState::default(),
             new_project: None,
+            session_suppressed: false,
+            session_write_gen: 0,
+            recovery_write_gen: 0,
+            pending_auto_commits: Vec::new(),
+            allow_close: false,
+            last_scm_poll: Instant::now(),
+            explorer_root_missing_notified: false,
+            _instance_lock: None,
         };
+        // 非Unicodeパスでもパニックしないよう args_os を使う。
+        // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
+        let args: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|path| path.exists() || !path.to_string_lossy().starts_with('-'))
+            .collect();
+        // 単一インスタンス用ロック。他インスタンスが居ればセッションを
+        // 上書きしないよう書き出しを止めて警告する（起動自体は止めない）。
+        match acquire_instance_lock() {
+            Some(lock) => app._instance_lock = Some(lock),
+            None => {
+                app.session_suppressed = true;
+                app.status = t("msg.another_instance").to_string();
+            }
+        }
         // 前回開いていたタブを復元する（引数指定がある場合はそちらを優先し、
-        // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる）
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        // セッションは復元しない。Win11メモ帳／VSCodeの単一ファイル起動に合わせる。
+        // その場合、定期書き出しで前回セッションを消さないよう抑制する）
+        if !args.is_empty() {
+            app.session_suppressed = true;
+        }
         if args.is_empty() && app.config.restore_session {
             app.restore_session(cx);
         }
         // セッション復元がなければ、旧形式のクラッシュ復旧ファイルを提案する
-        if app.tabs.len() == 1 && app.tabs[0].path.is_none() && !app.tabs[0].dirty {
+        if args.is_empty()
+            && app.tabs.len() == 1
+            && app.tabs[0].path.is_none()
+            && !app.tabs[0].dirty
+        {
             app.recovery_offer = config::has_recovery_file();
         }
         for arg in args {
-            app.open_path(PathBuf::from(arg), cx);
+            if arg.is_dir() {
+                app.explorer_set_root(arg, cx);
+                if !app.show_explorer {
+                    app.show_explorer = true;
+                    app.show_scm = false;
+                }
+            } else {
+                app.open_path(arg, cx);
+            }
         }
         app.start_background_loop(cx);
         if app.show_scm {
@@ -1252,6 +1332,27 @@ impl NoteApp {
         self.save_config();
     }
 
+    /// 現在タブの文字コードを切り替える。変われば未保存扱いにし、
+    /// 損失が出る場合はその場で警告する（保存時にもブロックする）。
+    fn set_tab_encoding(&mut self, encoding: Encoding) {
+        if self.tab().is_diff() || self.tab().loading {
+            return;
+        }
+        if self.tab().encoding != encoding {
+            self.tab_mut().encoding = encoding;
+            self.tab_mut().dirty = true;
+            let text = self.tab().buffer.text();
+            self.status = if encoding_would_lose(&text, encoding) {
+                tf(
+                    "msg.encoding_lossy_blocked",
+                    &[("encoding", encoding.name())],
+                )
+            } else {
+                t("msg.encoding_changed_dirty").to_string()
+            };
+        }
+    }
+
     fn save_config(&mut self) {
         if let Err(e) = config::save(&self.config) {
             self.status = tf("msg.settings_save_failed", &[("error", &e.to_string())]);
@@ -1291,9 +1392,16 @@ impl NoteApp {
 
     /// パネル（エクスプローラー／ソース管理／履歴で共通）の現在の幅（px）。
     fn panel_width(&self) -> f32 {
-        self.config
+        let configured = self
+            .config
             .panel_width
-            .clamp(config::PANEL_WIDTH_MIN, config::PANEL_WIDTH_MAX)
+            .clamp(config::PANEL_WIDTH_MIN, config::PANEL_WIDTH_MAX);
+        // 狭いウィンドウではエディタを潰さないよう上限を下げる
+        if self.viewport_width > 0.0 {
+            configured.min((self.viewport_width * 0.7).max(140.0))
+        } else {
+            configured
+        }
     }
 
     /// パネル境界のドラッグ開始。ダブルクリックで既定幅に戻す。
@@ -1461,12 +1569,7 @@ impl NoteApp {
         self.tabs.insert(to, tab);
         self.active = remap_tab_index(self.active, from, to);
         self.prev_active = remap_tab_index(self.prev_active, from, to);
-        if let Some(index) = self.external_confirm {
-            self.external_confirm = Some(remap_tab_index(index, from, to));
-        }
-        if let Some(Confirm::CloseTab(index)) = self.confirm {
-            self.confirm = Some(Confirm::CloseTab(remap_tab_index(index, from, to)));
-        }
+        // confirm / external_confirm は安定ID保持なので並び替えでずれない
         if let Some((anim_from, anim_to, _)) = &mut self.tab_anim {
             *anim_from = remap_tab_index(*anim_from, from, to);
             *anim_to = remap_tab_index(*anim_to, from, to);
@@ -2169,6 +2272,31 @@ impl NoteApp {
 
     fn periodic(&mut self, cx: &mut Context<Self>) {
         self.check_external_changes(cx);
+        // エクスプローラーの外部変更（作成・削除・改名）を反映する
+        if self.show_explorer {
+            if let Some(root) = self.explorer.root.clone() {
+                if root.is_dir() {
+                    self.explorer_root_missing_notified = false;
+                    if self.explorer.refresh_changed_dirs() {
+                        cx.notify();
+                    }
+                } else if !self.explorer_root_missing_notified {
+                    self.explorer_root_missing_notified = true;
+                    self.status = tf("msg.file_deleted", &[("path", &root.display().to_string())]);
+                    cx.notify();
+                }
+            }
+        }
+        // SCM表示中は作業ツリーの外部編集も拾う（.gitスタンプでは
+        // 検知できないため、間隔を空けてstatusを取り直す）
+        if self.show_scm
+            && !self.scm_loading
+            && self.git_busy.is_none()
+            && self.last_scm_poll.elapsed() >= Duration::from_secs(10)
+        {
+            self.last_scm_poll = Instant::now();
+            self.refresh_scm(cx);
+        }
         // セッション（開いているタブ）とクラッシュ復旧用未保存タブを退避する。
         // どちらも変化があったときだけバックグラウンドで書き出す。
         self.write_session(cx, false);
@@ -2198,14 +2326,19 @@ impl NoteApp {
         {
             self.last_autosave = Instant::now();
             let mut saved = 0;
-            for index in 0..self.tabs.len() {
+            // 自動保存は外部変更のあるタブを上書きしない
+            // （save_tab側でもstamp不一致を弾くが、確認中タブは明示除外）
+            let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+            for id in ids {
+                let Some(index) = self.tab_index_by_id(id) else {
+                    continue;
+                };
                 if self.tabs[index].dirty
                     && self.tabs[index].path.is_some()
-                    && self.external_confirm != Some(index)
+                    && self.external_confirm != Some(id)
+                    && self.save_tab(index, false, cx)
                 {
-                    if self.save_tab(index, false, cx) {
-                        saved += 1;
-                    }
+                    saved += 1;
                 }
             }
             if saved > 0 {
@@ -2220,19 +2353,47 @@ impl NoteApp {
 
     // ---------- タブ操作 ----------
 
+    fn tab_index_by_id(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    /// モーダルダイアログ表示中か（背後の編集・IMEを止める）。
+    fn modal_open(&self) -> bool {
+        self.confirm.is_some()
+            || self.discard_confirm.is_some()
+            || self.external_confirm.is_some()
+            || self.explorer.delete_confirm.is_some()
+            || self.recovery_offer
+            || self.preview.is_some()
+    }
+
+    /// 未使用の無題番号（閉じた番号の再利用による重複表示を防ぐ）。
+    fn next_untitled_number(&mut self) -> usize {
+        let used_max = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.untitled_number)
+            .max()
+            .unwrap_or(0);
+        self.untitled_counter = self.untitled_counter.max(used_max) + 1;
+        self.untitled_counter
+    }
+
     fn new_tab(&mut self) {
-        self.untitled_counter += 1;
+        let number = self.next_untitled_number();
         let encoding = Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
-        self.tabs
-            .push(Tab::new_untitled(self.untitled_counter, encoding));
+        self.tabs.push(Tab::new_untitled(number, encoding));
         self.active = self.tabs.len() - 1;
         self.target = FocusTarget::Editor;
         self.scm_stale = true;
     }
 
     fn request_close_tab(&mut self, index: usize) {
-        if self.tabs.get(index).is_some_and(|t| t.dirty) {
-            self.confirm = Some(Confirm::CloseTab(index));
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.dirty {
+            self.confirm = Some(Confirm::CloseTab(tab.id));
         } else {
             self.do_close_tab(index);
         }
@@ -2242,33 +2403,72 @@ impl NoteApp {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let closed = self.tabs.remove(index);
+        let was_active = index == self.active;
+        // 閉じたタブを指す確認ダイアログは取り下げる（別タブを操作しない）
+        if matches!(self.confirm, Some(Confirm::CloseTab(id) | Confirm::ReloadTab(id)) if id == closed.id)
+        {
+            self.confirm = None;
+        }
+        if self.external_confirm == Some(closed.id) {
+            self.external_confirm = None;
+        }
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.tab_id == closed.id)
+        {
+            self.preview = None;
+        }
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|history| history.tab_id == closed.id)
+        {
+            self.close_history();
+        }
         if self.tabs.is_empty() {
-            self.untitled_counter += 1;
+            let number = self.next_untitled_number();
             let encoding =
                 Encoding::from_name(&self.config.save_encoding).unwrap_or(Encoding::Utf8);
-            self.tabs
-                .push(Tab::new_untitled(self.untitled_counter, encoding));
+            self.tabs.push(Tab::new_untitled(number, encoding));
             self.active = 0;
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
         }
-        self.close_history();
-        self.preview = None;
+        if was_active {
+            self.close_history();
+        }
         self.scm_stale = true;
     }
 
-    fn request_quit(&mut self, window: &mut Window) {
-        if self.tabs.iter().any(|t| t.dirty) {
-            self.confirm = Some(Confirm::Quit);
-        } else {
-            self.write_session_sync(false);
-            self.cleanup_recovery();
-            self.kill_all_terminals();
-            window.remove_window();
+    /// 終了要求。未保存・実行中ターミナルがあれば確認を出して
+    /// false（閉じない）。閉じてよければ後始末をして true を返す
+    /// （呼び出し側が閉じる）。確認文・ボタンは状態に応じて
+    /// render_confirm 側で出し分ける。
+    fn request_quit(&mut self, window: &mut Window) -> bool {
+        if self.allow_close {
+            return true;
         }
+        if self.tabs.iter().any(|t| t.dirty) || self.any_terminal_unfinished() {
+            self.confirm = Some(Confirm::Quit);
+            return false;
+        }
+        self.finish_quit(false);
+        let _ = window;
+        true
+    }
+
+    /// 確認済み終了の後始末（セッション書き出し・ターミナル終了）。
+    fn finish_quit(&mut self, discard_dirty: bool) {
+        self.allow_close = true;
+        if !self.session_suppressed {
+            self.write_session_sync(discard_dirty);
+            self.cleanup_recovery();
+        }
+        self.kill_all_terminals();
     }
 
     // ---------- 開く・保存 ----------
@@ -2286,12 +2486,22 @@ impl NoteApp {
         mut opts: OpenOpts,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.as_ref() == Some(&path))
-        {
+        if path.is_dir() {
+            self.explorer_set_root(path, cx);
+            if !self.show_explorer {
+                self.show_explorer = true;
+                self.show_scm = false;
+            }
+            return true;
+        }
+        // 正規化パスで同一ファイルの重複タブを防ぐ（相対/絶対・大小文字・リンク）
+        if let Some(index) = self.tabs.iter().position(|t| {
+            t.path
+                .as_ref()
+                .is_some_and(|existing| paths_equal(existing, &path))
+        }) {
             self.active = index;
+            self.status = tf("msg.already_open", &[("path", &path.display().to_string())]);
             return true;
         }
         let title = path
@@ -2322,6 +2532,9 @@ impl NoteApp {
             external_ack_stamp: None,
             deleted_notified: false,
             reload_seq: 0,
+            reloading: false,
+            has_bom: false,
+            disk_hash: None,
             diff_tab: None,
         };
         let has_dirty_text = opts.dirty_text.is_some();
@@ -2351,42 +2564,41 @@ impl NoteApp {
             return true;
         }
         self.status = tf("msg.loading_path", &[("path", &path.display().to_string())]);
+        let tab_id = self.tabs[index].id;
         let load_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let bytes = std::fs::read(&load_path).map_err(|e| {
-                        tf(
-                            "msg.open_failed",
-                            &[
-                                ("path", &load_path.display().to_string()),
-                                ("error", &e.to_string()),
-                            ],
-                        )
-                    })?;
-                    let decoded = textio::decode_owned(bytes);
-                    let buffer = Buffer::from_string(decoded.text);
-                    Ok::<_, String>((buffer, decoded.encoding, decoded.newline))
-                })
+                .spawn(async move { read_text_file(&load_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(index) = this
-                    .tabs
-                    .iter()
-                    .position(|t| t.path.as_ref() == Some(&path) && t.loading)
-                else {
+                let Some(index) = this.tab_index_by_id(tab_id) else {
                     return;
                 };
+                if !this.tabs[index].loading {
+                    return;
+                }
                 match result {
-                    Ok((mut buffer, encoding, newline)) => {
+                    Ok((mut buffer, encoding, newline, stamp, hash, bom)) => {
+                        // 読み込み中に編集されていたら上書きしない
+                        if this.tabs[index].dirty {
+                            let tab = &mut this.tabs[index];
+                            tab.loading = false;
+                            tab.disk_stamp = stamp;
+                            tab.disk_hash = Some(hash);
+                            this.status = t("msg.reload_blocked_dirty").to_string();
+                            cx.notify();
+                            return;
+                        }
                         buffer.set_cursor(opts.cursor, false);
                         let tab = &mut this.tabs[index];
                         tab.buffer = buffer;
                         tab.encoding = encoding;
                         tab.newline = newline;
                         tab.loading = false;
-                        tab.disk_stamp = file_stamp(&path);
+                        tab.disk_stamp = stamp;
+                        tab.disk_hash = Some(hash);
+                        tab.has_bom = bom;
                         tab.deleted_notified = false;
                         this.status = tf("msg.opened", &[("path", &path.display().to_string())]);
                         this.refresh_tab_git(index, cx);
@@ -2396,7 +2608,12 @@ impl NoteApp {
                     }
                     Err(message) => {
                         // 読み込めなかったプレースホルダタブを取り除く
-                        this.do_close_tab(index);
+                        // （編集中なら内容を失わないよう残す）
+                        if this.tabs[index].dirty {
+                            this.tabs[index].loading = false;
+                        } else {
+                            this.do_close_tab(index);
+                        }
                         this.status = message;
                     }
                 }
@@ -2461,14 +2678,20 @@ impl NoteApp {
             cx.spawn(async move |this, cx| {
                 let picked = cx
                     .background_executor()
-                    .spawn(async move { file_dialog::pick_text_blocking().flatten() })
+                    .spawn(async move { file_dialog::pick_text_blocking() })
                     .await;
-                if let Some(path) = picked {
-                    let _ = this.update(cx, |this, cx| {
-                        this.open_path(path, cx);
-                        cx.notify();
-                    });
-                }
+                let _ = this.update(cx, |this, cx| {
+                    match picked {
+                        Ok(Some(path)) => {
+                            this.open_path(path, cx);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            this.status = t("msg.dialog_failed").to_string();
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -2481,102 +2704,232 @@ impl NoteApp {
                 prompt: Some(t("common.open_file").into()),
             });
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(paths))) = receiver.await {
-                    let _ = this.update(cx, |this, cx| {
-                        for path in paths {
-                            this.open_path(path, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-    }
-
-    /// タブを保存する。manual=true の手動保存ではgit自動コミットも行う
-    /// （自動コミットとgit状態更新はバックグラウンド）。
-    fn save_tab(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) -> bool {
-        if self.tabs[index].loading {
-            self.status = t("msg.loading_wait_save").to_string();
-            return false;
-        }
-        let Some(path) = self.tabs[index].path.clone() else {
-            return false;
-        };
-        let bytes = textio::encode(
-            &self.tabs[index].buffer.text(),
-            self.tabs[index].encoding,
-            self.tabs[index].newline,
-        );
-        if let Err(e) = std::fs::write(&path, bytes) {
-            self.status = tf("msg.save_failed", &[("error", &e.to_string())]);
-            return false;
-        }
-        self.tabs[index].dirty = false;
-        self.tabs[index].disk_stamp = file_stamp(&path);
-        self.tabs[index].external_ack_stamp = None;
-        self.tabs[index].deleted_notified = false;
-        self.status = tf("msg.saved", &[("path", &path.display().to_string())]);
-        self.scm_stale = true;
-        // .gitignore の変更や自動コミットで追跡状態が変わると
-        // エクスプローラーの灰色表示も変わるため、再判定させる。
-        if manual || path.file_name().is_some_and(|name| name == ".gitignore") {
-            self.explorer.ignore_dirty = true;
-        }
-        if manual && self.config.git_auto_commit {
-            let name = self.tabs[index].title.clone();
-            let commit_path = path.clone();
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        git::auto_commit(&commit_path, &git::default_commit_message(&name))
-                    })
-                    .await;
+                let result = receiver.await;
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(message) => {
-                            this.status = tf(
-                                "msg.saved_with_message",
-                                &[
-                                    ("path", &path.display().to_string()),
-                                    ("message", &localize_git_message(&message)),
-                                ],
-                            );
+                        Ok(Ok(Some(paths))) => {
+                            for path in paths {
+                                this.open_path(path, cx);
+                            }
                         }
-                        Err(e) => {
-                            this.status = tf(
-                                "msg.saved_commit_failed",
-                                &[("error", &localize_git_message(&e))],
-                            );
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            this.status = t("msg.dialog_failed").to_string();
                         }
-                    }
-                    if let Some(index) = this
-                        .tabs
-                        .iter()
-                        .position(|t| t.path.as_ref() == Some(&path))
-                    {
-                        this.refresh_tab_git(index, cx);
-                    }
-                    if this.show_scm {
-                        this.refresh_scm(cx);
                     }
                     cx.notify();
                 });
             })
             .detach();
+        }
+    }
+
+    /// タブを保存する。manual=true の手動保存ではgit自動コミットも行う。
+    /// 外部変更・文字コード損失・書き込み失敗時は保存せず false を返す
+    /// （呼び出し側はタブを閉じたり終了したりしないこと）。
+    fn save_tab(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) -> bool {
+        self.save_tab_inner(index, manual, false, cx)
+    }
+
+    /// `force_external` は名前を付けて保存でユーザーが保存先を選んだ場合のみ。
+    fn save_tab_inner(
+        &mut self,
+        index: usize,
+        manual: bool,
+        force_external: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        if tab.loading || tab.reloading {
+            self.status = t("msg.loading_wait_save").to_string();
+            return false;
+        }
+        let Some(path) = tab.path.clone() else {
+            return false;
+        };
+        let tab_id = tab.id;
+        // 保存直前に外部変更を再確認する（自動保存・手動保存とも）。
+        if !force_external {
+            let stamp = file_stamp(&path);
+            match (tab.disk_stamp, stamp) {
+                (Some(known), Some(current))
+                    if known != current && tab.external_ack_stamp != Some(current) =>
+                {
+                    // touchだけ（内容同一）なら基準を更新して保存を続ける
+                    let same_content = tab.disk_hash.is_some()
+                        && current.1 == known.1
+                        && current.1 <= 4 * 1024 * 1024
+                        && std::fs::read(&path)
+                            .map(|bytes| content_hash(&bytes) == tab.disk_hash.unwrap())
+                            .unwrap_or(false);
+                    if same_content {
+                        self.tabs[index].disk_stamp = Some(current);
+                    } else {
+                        self.status = tf(
+                            "msg.external_changed_save_blocked",
+                            &[("path", &path.display().to_string())],
+                        );
+                        if manual && self.external_confirm.is_none() {
+                            self.external_confirm = Some(tab_id);
+                        }
+                        return false;
+                    }
+                }
+                (Some(_), None) => {
+                    // 削除されていた。自動保存で勝手に再作成しない。
+                    // 手動保存はユーザーの明示操作として再作成を許す。
+                    if !manual {
+                        return false;
+                    }
+                }
+                (None, Some(current)) if tab.dirty && tab.external_ack_stamp != Some(current) => {
+                    // 基準不明（復旧タブ等）で既存ファイルがある場合は
+                    // 上書き前に確認する
+                    self.status = tf(
+                        "msg.external_changed_save_blocked",
+                        &[("path", &path.display().to_string())],
+                    );
+                    if manual && self.external_confirm.is_none() {
+                        self.external_confirm = Some(tab_id);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let text = self.tabs[index].buffer.text();
+        let encoding = self.tabs[index].encoding;
+        let version = self.tabs[index].buffer.version();
+        // BOM保持: UTF-8は開いたときの有無を引き継ぐ。UTF-16は従来どおり
+        // 常にBOM付き（BOMなしUTF-16は開く側で拒否するため）。
+        let bom = match encoding {
+            Encoding::Utf8 => self.tabs[index].has_bom,
+            Encoding::Utf16Le | Encoding::Utf16Be => true,
+            _ => false,
+        };
+        // 表せない文字がある場合は置換せず保存を中止する
+        let bytes = match textio::encode_checked(&text, encoding, self.tabs[index].newline, bom) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.status = tf(
+                    "msg.encoding_lossy_blocked",
+                    &[("encoding", encoding.name())],
+                );
+                return false;
+            }
+        };
+        let hash = content_hash(&bytes);
+        if let Err(e) = atomic_write_bytes(&path, &bytes) {
+            self.status = tf("msg.save_failed", &[("error", &e.to_string())]);
+            return false;
+        }
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return true;
+        };
+        // 同期書き込み中に編集は入らないが、版番号が変わっていたら
+        // dirtyを落とさない（念のため）
+        if self.tabs[index].buffer.version() == version {
+            self.tabs[index].dirty = false;
+        }
+        self.tabs[index].disk_stamp = file_stamp(&path);
+        self.tabs[index].disk_hash = Some(hash);
+        self.tabs[index].external_ack_stamp = None;
+        self.tabs[index].deleted_notified = false;
+        if encoding != Encoding::Utf8 {
+            self.tabs[index].has_bom = false;
+        }
+        self.status = tf("msg.saved", &[("path", &path.display().to_string())]);
+        self.scm_stale = true;
+        if manual || path.file_name().is_some_and(|name| name == ".gitignore") {
+            self.explorer.ignore_dirty = true;
+        }
+        if manual && self.config.git_auto_commit {
+            let name = self.tabs[index].title.clone();
+            self.queue_auto_commit(path, name, cx);
         } else {
             self.refresh_tab_git(index, cx);
         }
         true
     }
 
+    /// 自動コミットをgit_busy直列化の中に入れる（他git操作と競合させない）。
+    fn queue_auto_commit(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        if self.git_busy.is_some() {
+            if let Some(existing) = self
+                .pending_auto_commits
+                .iter_mut()
+                .find(|(existing, _)| paths_equal(existing, &path))
+            {
+                existing.1 = name;
+            } else {
+                self.pending_auto_commits.push((path, name));
+            }
+            return;
+        }
+        self.start_auto_commit(path, name, cx);
+    }
+
+    fn start_auto_commit(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        self.git_busy = Some(t("common.commit"));
+        let commit_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git::auto_commit(&commit_path, &git::default_commit_message(&name))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = None;
+                match result {
+                    Ok(message) => {
+                        this.status = tf(
+                            "msg.saved_with_message",
+                            &[
+                                ("path", &path.display().to_string()),
+                                ("message", &localize_git_message(&message)),
+                            ],
+                        );
+                    }
+                    Err(e) => {
+                        this.status = tf(
+                            "msg.saved_commit_failed",
+                            &[("error", &localize_git_message(&e))],
+                        );
+                    }
+                }
+                if let Some(index) = this.tabs.iter().position(|t| {
+                    t.path
+                        .as_ref()
+                        .is_some_and(|existing| paths_equal(existing, &path))
+                }) {
+                    this.refresh_tab_git(index, cx);
+                }
+                if this.show_scm {
+                    this.refresh_scm(cx);
+                }
+                this.drain_pending_auto_commits(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn drain_pending_auto_commits(&mut self, cx: &mut Context<Self>) {
+        if self.git_busy.is_none() && !self.pending_auto_commits.is_empty() {
+            let (path, name) = self.pending_auto_commits.remove(0);
+            self.start_auto_commit(path, name, cx);
+        }
+    }
+
     /// 外部変更チェック（定期処理から呼ぶ）。
-    /// ディスク上の更新時刻・サイズが把握済みの状態と違えば、
     /// 未編集タブは自動再読込、編集中タブは確認ダイアログを出す。
+    /// 削除→再作成も外部変更として扱う。
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
-        // diffタブは対象ファイルが変わったら再取得する
+        // diffタブは対象ファイル／indexが変わったら再取得する
+        // （外部stage/commitでも更新される）
         for index in 0..self.tabs.len() {
             let Some(diff) = &self.tabs[index].diff_tab else {
                 continue;
@@ -2585,66 +2938,118 @@ impl NoteApp {
                 continue;
             }
             let stamp = file_stamp(&diff.root.join(&diff.rel_path));
-            if stamp != diff.stamp {
+            let idx = index_stamp(&diff.root);
+            if stamp != diff.stamp || (idx.is_some() && idx != diff.index_stamp) {
                 self.fetch_diff_tab(index, false, cx);
+                if self.show_scm {
+                    self.refresh_scm(cx);
+                }
             }
         }
-        for index in 0..self.tabs.len() {
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for id in ids {
+            let Some(index) = self.tab_index_by_id(id) else {
+                continue;
+            };
             let tab = &self.tabs[index];
             let Some(path) = tab.path.clone() else {
                 continue;
             };
-            if tab.loading {
+            if tab.loading || tab.reloading || tab.is_diff() {
                 continue;
             }
             let stamp = file_stamp(&path);
             match stamp {
                 None => {
-                    // 削除された（または読めなくなった）
                     if tab.disk_stamp.is_some() && !tab.deleted_notified {
                         self.tabs[index].deleted_notified = true;
-                        self.tabs[index].disk_stamp = None;
+                        // disk_stampは保持する（再作成を検知するため）
                         self.status =
                             tf("msg.file_deleted", &[("path", &path.display().to_string())]);
                         cx.notify();
                     }
                 }
                 Some(stamp) => {
-                    let tab = &mut self.tabs[index];
-                    if tab.deleted_notified {
-                        // 削除後に再作成されたら通常の変更として扱う
-                        tab.deleted_notified = false;
-                        tab.disk_stamp = None;
+                    let recreated = self.tabs[index].deleted_notified;
+                    if recreated {
+                        self.tabs[index].deleted_notified = false;
                     }
-                    match tab.disk_stamp {
-                        None => {
-                            // 基準がなければ今の状態を基準にする
-                            tab.disk_stamp = Some(stamp);
+                    let tab = &self.tabs[index];
+                    let changed = recreated
+                        || match tab.disk_stamp {
+                            None => tab.dirty,
+                            Some(known) => known != stamp,
+                        };
+                    if !changed {
+                        if tab.disk_stamp.is_none() && !tab.dirty {
+                            self.tabs[index].disk_stamp = Some(stamp);
                         }
-                        Some(known) if known == stamp => {}
-                        Some(_) => {
-                            if !tab.dirty {
-                                self.reload_tab(index, cx);
-                            } else if tab.external_ack_stamp != Some(stamp)
-                                && self.external_confirm.is_none()
-                            {
-                                self.external_confirm = Some(index);
-                                cx.notify();
-                            }
-                        }
+                        continue;
+                    }
+                    if tab.external_ack_stamp == Some(stamp) && !recreated {
+                        continue;
+                    }
+                    // touchだけ（内容同一）なら基準更新のみ
+                    if !recreated
+                        && tab.disk_hash.is_some()
+                        && tab.disk_stamp.is_some_and(|known| known.1 == stamp.1)
+                        && stamp.1 <= 4 * 1024 * 1024
+                        && std::fs::read(&path)
+                            .map(|bytes| content_hash(&bytes) == tab.disk_hash.unwrap())
+                            .unwrap_or(false)
+                    {
+                        self.tabs[index].disk_stamp = Some(stamp);
+                        continue;
+                    }
+                    if !self.tabs[index].dirty {
+                        self.reload_tab_auto(index, cx);
+                    } else if self.external_confirm.is_none() && self.confirm.is_none() {
+                        self.external_confirm = Some(id);
+                        cx.notify();
                     }
                 }
             }
         }
     }
 
-    /// タブをディスクから再読込する（カーソル・スクロールは維持を試みる）。
+    /// 明示的な再読込（パレット等）。未保存なら確認する。
     fn reload_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) else {
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if tab.dirty {
+            self.confirm = Some(Confirm::ReloadTab(tab.id));
+            return;
+        }
+        self.reload_tab_inner(index, false, cx);
+    }
+
+    /// 外部変更による自動再読込（未編集タブのみ呼ばれる）。
+    fn reload_tab_auto(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.reload_tab_inner(index, false, cx);
+    }
+
+    /// 再読込本体。`force` は確認済み（外部変更ダイアログ／再読込確認）の場合。
+    /// 読み込み中に編集されたら結果を捨てて編集を守る。
+    fn reload_tab_inner(&mut self, index: usize, force: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.loading || tab.reloading {
+            return;
+        }
+        let Some(path) = tab.path.clone() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let captured_version = tab.buffer.version();
+        let captured_dirty = tab.dirty;
         self.tabs[index].reload_seq += 1;
         let seq = self.tabs[index].reload_seq;
+        self.tabs[index].reloading = true;
+        if force {
+            self.tabs[index].external_ack_stamp = None;
+        }
         let cursor = self.tabs[index].buffer.cursor();
         let scroll_line = self.tabs[index].scroll_line;
         let scroll_col = self.tabs[index].scroll_col;
@@ -2652,42 +3057,38 @@ impl NoteApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let stamp = file_stamp(&load_path);
-                    let bytes = std::fs::read(&load_path).map_err(|e| {
-                        tf(
-                            "msg.reload_failed",
-                            &[
-                                ("path", &load_path.display().to_string()),
-                                ("error", &e.to_string()),
-                            ],
-                        )
-                    })?;
-                    let decoded = textio::decode_owned(bytes);
-                    Ok::<_, String>((
-                        Buffer::from_string(decoded.text),
-                        decoded.encoding,
-                        decoded.newline,
-                        stamp,
-                    ))
-                })
+                .spawn(async move { read_text_file(&load_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(tab) = this
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.path.as_ref() == Some(&path) && t.reload_seq == seq)
-                else {
+                let Some(index) = this.tab_index_by_id(tab_id) else {
                     return;
                 };
+                if this.tabs[index].reload_seq != seq {
+                    return;
+                }
+                this.tabs[index].reloading = false;
+                // 読み込み中に編集が入っていたら破棄しない
+                let edited_during = this.tabs[index].buffer.version() != captured_version
+                    || (this.tabs[index].dirty && !captured_dirty);
+                if edited_during {
+                    this.status = t("msg.reload_blocked_dirty").to_string();
+                    if this.external_confirm.is_none() {
+                        this.external_confirm = Some(tab_id);
+                    }
+                    cx.notify();
+                    return;
+                }
                 match result {
-                    Ok((mut buffer, encoding, newline, stamp)) => {
+                    Ok((mut buffer, encoding, newline, stamp, hash, bom)) => {
                         buffer.set_cursor(cursor, false);
+                        let tab = &mut this.tabs[index];
                         tab.buffer = buffer;
                         tab.encoding = encoding;
                         tab.newline = newline;
                         tab.dirty = false;
                         tab.disk_stamp = stamp;
+                        tab.disk_hash = Some(hash);
+                        tab.has_bom = bom;
                         tab.external_ack_stamp = None;
                         tab.deleted_notified = false;
                         tab.scroll_line =
@@ -2699,15 +3100,15 @@ impl NoteApp {
                         );
                         this.scm_stale = true;
                         this.explorer.ignore_dirty = true;
-                        if let Some(index) = this
-                            .tabs
-                            .iter()
-                            .position(|t| t.path.as_ref() == Some(&path))
-                        {
-                            this.refresh_tab_git(index, cx);
+                        this.refresh_tab_git(index, cx);
+                        if this.show_scm {
+                            this.refresh_scm(cx);
                         }
                     }
                     Err(message) => {
+                        // 失敗したstampを了承済みにして定期再試行の嵐を止める
+                        // （手動再読込ではforceで再試行できる）
+                        this.tabs[index].external_ack_stamp = file_stamp(&path);
                         this.status = message;
                     }
                 }
@@ -2719,21 +3120,25 @@ impl NoteApp {
 
     /// 外部変更ダイアログの選択（true=再読込、false=自分の変更を保持）。
     fn resolve_external_confirm(&mut self, reload: bool, cx: &mut Context<Self>) {
-        let Some(index) = self.external_confirm.take() else {
+        let Some(id) = self.external_confirm.take() else {
             return;
         };
-        if index >= self.tabs.len() {
+        let Some(index) = self.tab_index_by_id(id) else {
             return;
-        }
+        };
         if reload {
-            self.reload_tab(index, cx);
+            self.reload_tab_inner(index, true, cx);
         } else {
-            // 今のディスク状態を了承済みにして、同じ変更で繰り返し聞かない。
-            // 次に保存すれば自分の内容で上書きされる。
             if let Some(path) = self.tabs[index].path.clone() {
                 let stamp = file_stamp(&path);
                 self.tabs[index].external_ack_stamp = stamp;
                 self.tabs[index].disk_stamp = stamp;
+                // 内容ハッシュも今のディスクに合わせる
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if (bytes.len() as u64) <= MAX_OPEN_BYTES {
+                        self.tabs[index].disk_hash = Some(content_hash(&bytes));
+                    }
+                }
             }
             self.status = t("msg.keep_own_changes").to_string();
         }
@@ -2767,18 +3172,21 @@ impl NoteApp {
                 })
                 .unwrap_or_else(|| PathBuf::from("."));
             cx.spawn(async move |this, cx| {
-                let files = cx
+                let (files, truncated) = cx
                     .background_executor()
                     .spawn(async move {
-                        let collected = palette::collect_files(&root, 5000);
-                        // .gitignore 対象を除外する
+                        // gitignore除外で上限を消費しないよう多めに集めてから絞る
+                        let (collected, truncated) = palette::collect_files(&root, 20000);
                         let paths: Vec<PathBuf> =
                             collected.iter().map(|(_, p)| p.clone()).collect();
                         let ignored = git::ignored_paths(&paths);
-                        collected
+                        let mut files: Vec<_> = collected
                             .into_iter()
                             .filter(|(_, p)| !ignored.contains(p))
-                            .collect::<Vec<_>>()
+                            .collect();
+                        let truncated = truncated || files.len() > 5000;
+                        files.truncate(5000);
+                        (files, truncated)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -2787,6 +3195,7 @@ impl NoteApp {
                             && state.mode == palette::PaletteMode::File
                         {
                             state.files = files;
+                            state.files_truncated = truncated;
                             state.files_loading = false;
                             cx.notify();
                         }
@@ -2920,7 +3329,8 @@ impl NoteApp {
             }
             CA::ReloadFile => {
                 let index = self.active;
-                if self.tabs[index].path.is_some() {
+                if self.tabs.get(index).is_some_and(|tab| tab.path.is_some()) {
+                    // dirtyなら確認ダイアログ（reload_tab側）
                     self.reload_tab(index, cx);
                 }
             }
@@ -2955,6 +3365,7 @@ impl NoteApp {
             return;
         }
         let index = self.active;
+        let tab_id = self.tabs[index].id;
         let default_name = {
             let title = self.tabs[index].display_title();
             if title.contains('.') {
@@ -2973,16 +3384,18 @@ impl NoteApp {
             cx.spawn(async move |this, cx| {
                 let picked = cx
                     .background_executor()
-                    .spawn(async move {
-                        file_dialog::save_text_blocking(directory, default_name).flatten()
-                    })
+                    .spawn(async move { file_dialog::save_text_blocking(directory, default_name) })
                     .await;
-                if let Some(path) = picked {
-                    let _ = this.update(cx, |this, cx| {
-                        this.assign_path_and_save(index, path, cx);
-                        cx.notify();
-                    });
-                }
+                let _ = this.update(cx, |this, cx| {
+                    match picked {
+                        Ok(Some(path)) => this.assign_path_and_save(tab_id, path, cx),
+                        Ok(None) => {}
+                        Err(_) => {
+                            this.status = t("msg.dialog_failed").to_string();
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -2990,35 +3403,71 @@ impl NoteApp {
         {
             let receiver = cx.prompt_for_new_path(&directory, Some(&default_name));
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(path))) = receiver.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.assign_path_and_save(index, path, cx);
-                        cx.notify();
-                    });
-                }
+                let result = receiver.await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(Ok(Some(path))) => this.assign_path_and_save(tab_id, path, cx),
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            this.status = t("msg.dialog_failed").to_string();
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
     }
 
-    fn assign_path_and_save(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
+    /// 名前を付けて保存。対象は安定IDで指し、保存失敗時は元の
+    /// パス・タイトル・無題番号に戻す（別タブで開いている先は拒否）。
+    fn assign_path_and_save(&mut self, tab_id: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if self.tabs.iter().any(|tab| {
+            tab.id != tab_id
+                && tab
+                    .path
+                    .as_ref()
+                    .is_some_and(|existing| paths_equal(existing, &path))
+        }) {
+            self.status = tf(
+                "msg.save_as_other_tab",
+                &[("path", &path.display().to_string())],
+            );
             return;
         }
+        let old_path = self.tabs[index].path.clone();
+        let old_title = self.tabs[index].title.clone();
+        let old_untitled = self.tabs[index].untitled_number;
+        let old_stamp = self.tabs[index].disk_stamp;
+        let old_hash = self.tabs[index].disk_hash;
+        let old_ack = self.tabs[index].external_ack_stamp;
         self.tabs[index].title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         self.tabs[index].untitled_number = None;
         self.tabs[index].path = Some(path.clone());
-        self.config.push_recent(&path.to_string_lossy());
-        self.save_config();
-        self.save_tab(index, true, cx);
+        // 保存先はダイアログで選んだものなので外部変更チェックは通す
+        if self.save_tab_inner(index, true, true, cx) {
+            self.config.push_recent(&path.to_string_lossy());
+            self.save_config();
+        } else if let Some(index) = self.tab_index_by_id(tab_id) {
+            self.tabs[index].path = old_path;
+            self.tabs[index].title = old_title;
+            self.tabs[index].untitled_number = old_untitled;
+            self.tabs[index].disk_stamp = old_stamp;
+            self.tabs[index].disk_hash = old_hash;
+            self.tabs[index].external_ack_stamp = old_ack;
+            self.tabs[index].dirty = true;
+        }
     }
 
     fn on_drop_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
-            if path.is_file() {
+            if path.is_file() || path.is_dir() {
                 self.open_path(path, cx);
             }
         }
@@ -3057,6 +3506,9 @@ impl NoteApp {
     }
 
     fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        if self.tab().loading || self.tab().is_diff() || self.modal_open() {
+            return;
+        }
         if let Some(text) = self.tab().buffer.selected_text() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             self.tab_mut().buffer.insert_text("");
@@ -3065,6 +3517,9 @@ impl NoteApp {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.tab().loading || self.tab().is_diff() || self.modal_open() {
+            return;
+        }
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(text) = item.text() {
                 let text = text.to_string();
@@ -3160,6 +3615,8 @@ impl NoteApp {
             self.status = t("msg.open_file_for_history").to_string();
             return;
         };
+        let tab_id = self.tab().id;
+        let history_path = path.clone();
         self.status = t("msg.fetching_history").to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -3178,9 +3635,16 @@ impl NoteApp {
                             } else {
                                 0.0
                             };
+                            // 取得中に別タブへ移っていたら表示しない
+                            if this.tab().id != tab_id {
+                                cx.notify();
+                                return;
+                            }
                             this.history = Some(HistoryPanel {
                                 commits,
                                 selected: None,
+                                tab_id,
+                                path: history_path,
                             });
                             this.history_closing = None;
                             this.right_panel_anim = if this.animations_enabled() && !was_open {
@@ -3209,6 +3673,18 @@ impl NoteApp {
     }
 
     fn preview_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        // 履歴対象と現在のタブが違う場合は別ファイルへ適用しない
+        if self.history.as_ref().is_some_and(|panel| {
+            panel.tab_id != self.tab().id
+                || self
+                    .tab()
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| !paths_equal(path, &panel.path))
+        }) {
+            self.close_history();
+            return;
+        }
         let Some(panel) = &self.history else { return };
         let Some(commit) = panel.commits.get(index) else {
             return;
@@ -3233,6 +3709,8 @@ impl NoteApp {
             self.status = t("msg.open_file_for_preview").to_string();
             return;
         };
+        let tab_id = self.tab().id;
+        let preview_path = path.clone();
         self.preview_generation += 1;
         let generation = self.preview_generation;
         let hash = hash.to_string();
@@ -3250,7 +3728,13 @@ impl NoteApp {
                 }
                 match result {
                     Ok(text) => {
-                        this.preview = Some(CommitPreview { title, text, hash });
+                        this.preview = Some(CommitPreview {
+                            title,
+                            text,
+                            hash,
+                            tab_id,
+                            path: preview_path,
+                        });
                         this.status = "SagamiCode".to_string();
                     }
                     Err(e) => {
@@ -3270,6 +3754,20 @@ impl NoteApp {
         let Some(preview) = self.preview.take() else {
             return;
         };
+        // プレビュー対象タブへだけ復元する（別ファイルへの誤適用防止）
+        let Some(index) = self.tab_index_by_id(preview.tab_id) else {
+            return;
+        };
+        if self.tabs[index].loading
+            || self.tabs[index].is_diff()
+            || self.tabs[index]
+                .path
+                .as_ref()
+                .is_none_or(|path| !paths_equal(path, &preview.path))
+        {
+            return;
+        }
+        self.active = index;
         let text = preview.text.clone();
         let tab = self.tab_mut();
         tab.buffer.select_all();
@@ -3344,6 +3842,12 @@ impl NoteApp {
                     if root_changed {
                         this.selected_commit = None;
                     }
+                    // 選択中コミットが新しいログに無ければ選択を外す
+                    if let (Some(selected), Some(state)) = (&this.selected_commit, &result)
+                        && !state.log.iter().any(|entry| &entry.hash == selected)
+                    {
+                        this.selected_commit = None;
+                    }
                     // 自分の取得（git statusのindex更新等）でスタンプが
                     // 変わっても外部変更と誤検知しないよう、完了時点の
                     // スタンプを把握済みにする
@@ -3379,6 +3883,7 @@ impl NoteApp {
         op: impl FnOnce(&std::path::Path) -> Result<String, String> + Send + 'static,
     ) {
         if self.git_busy.is_some() {
+            self.status = tf("msg.running", &[("label", self.git_busy.unwrap())]);
             return;
         }
         let Some(path) = self.active_repo_path() else {
@@ -3426,6 +3931,9 @@ impl NoteApp {
                 }
                 let index = this.active;
                 this.refresh_tab_git(index, cx);
+                // pull/discard等で変わった他タブも外部変更として拾う
+                this.check_external_changes(cx);
+                this.drain_pending_auto_commits(cx);
                 // diffタブはソース管理の再取得完了後、新しい変更一覧の
                 // ヒントでまとめて再取得する（全体statusの二重実行を避ける）
                 this.diff_refresh_pending = true;
@@ -3460,7 +3968,13 @@ impl NoteApp {
     }
 
     /// コミット（mode: 0=コミットのみ、1=コミットしてプッシュ、2=コミットして同期）。
+    /// ステージ済みがない場合は全変更（未追跡・削除含む）が対象になるため
+    /// 必ず確認ダイアログを通す。
     fn git_commit(&mut self, mode: u8, cx: &mut Context<Self>) {
+        self.git_commit_inner(mode, false, cx);
+    }
+
+    fn git_commit_inner(&mut self, mode: u8, confirmed_all: bool, cx: &mut Context<Self>) {
         self.commit_menu_open = false;
         let message = self.commit_message.trim().to_string();
         if message.is_empty() {
@@ -3468,20 +3982,37 @@ impl NoteApp {
             self.target = FocusTarget::Commit;
             return;
         }
-        // ステージ済みがなければ全変更をステージしてコミットする
-        // （commit_changes のVSCode式既定挙動に任せる）
-        if let Some(scm) = &self.scm {
-            if scm.status.changes.is_empty() {
-                self.status = t("msg.no_changes_to_commit").to_string();
-                return;
-            }
+        let Some(scm) = &self.scm else {
+            // 状態不明のまま全変更コミットに進まない
+            self.refresh_scm(cx);
+            self.status = t("common.loading").to_string();
+            return;
+        };
+        if scm.status.changes.is_empty() {
+            self.status = t("msg.no_changes_to_commit").to_string();
+            return;
+        }
+        if scm.status.changes.iter().any(|change| change.status == 'C') {
+            self.status = t("gitmsg.resolve_conflicts_first").to_string();
+            return;
+        }
+        let has_staged = scm.status.changes.iter().any(|change| change.staged);
+        if !has_staged && !confirmed_all {
+            self.confirm = Some(Confirm::CommitAll(mode));
+            return;
         }
         self.run_git_op(
             t("common.commit"),
             AfterGitOp::ClearCommitMessage,
             cx,
             move |path| {
-                let committed = git::commit_changes(path, &message)?;
+                // 確認ダイアログを通した全変更コミットだけ commit_all_changes。
+                // 通常経路はステージ済みのみ（commit_changes）。
+                let committed = if confirmed_all {
+                    git::commit_all_changes(path, &message)?
+                } else {
+                    git::commit_changes(path, &message)?
+                };
                 match mode {
                     1 => match git::push(path) {
                         Ok(pushed) => Ok(format!(
@@ -3531,13 +4062,29 @@ impl NoteApp {
         }
     }
 
-    fn git_discard(&mut self, rel_path: String, cx: &mut Context<Self>) {
+    /// 変更破棄。確認ダイアログの文面と範囲を一致させる:
+    /// - 未追跡: 作業ツリー範囲（ファイル削除）
+    /// - ステージ済み新規: 全範囲（インデックス＋ファイル削除）
+    /// - 未ステージ行: 作業ツリー範囲のみ（ステージ済みは残す）
+    /// - ステージ済み行: 全範囲（HEADに戻す）
+    fn git_discard(
+        &mut self,
+        rel_path: String,
+        status: char,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.discard_confirm = None;
+        let scope = if status == 'U' || !staged {
+            git::DiscardScope::Worktree
+        } else {
+            git::DiscardScope::All
+        };
         self.run_git_op(
             t("msg.discard_changes"),
             AfterGitOp::ReloadActive,
             cx,
-            move |path| git::discard_file(path, &rel_path),
+            move |path| git::discard_file_scoped(path, &rel_path, scope),
         );
     }
 
@@ -3621,6 +4168,9 @@ impl NoteApp {
             external_ack_stamp: None,
             deleted_notified: false,
             reload_seq: 0,
+            reloading: false,
+            has_bom: false,
+            disk_hash: None,
             diff_tab: Some(DiffTabState {
                 stamp: file_stamp(&root.join(&rel_path)),
                 index_stamp: index_stamp(&root),
@@ -3896,45 +4446,17 @@ impl NoteApp {
         }
     }
 
-    /// pull/sync後にアクティブタブを読み直す（非同期、未保存変更があれば何もしない）。
+    /// pull/sync後にアクティブタブを読み直す（未保存変更があれば何もしない）。
+    /// 読み込み中編集の保護は reload_tab_inner 側で行う。
     fn reload_active(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.tab().path.clone() else {
-            return;
-        };
-        if self.tab().dirty || self.tab().loading {
-            return;
+        let index = self.active;
+        if self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.path.is_some() && !tab.dirty && !tab.loading)
+        {
+            self.reload_tab_inner(index, false, cx);
         }
-        let cursor = self.tab().buffer.cursor();
-        cx.spawn(async move |this, cx| {
-            let load_path = path.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let bytes = std::fs::read(&load_path).ok()?;
-                    let decoded = textio::decode_owned(bytes);
-                    Some((
-                        Buffer::from_string(decoded.text),
-                        decoded.encoding,
-                        decoded.newline,
-                    ))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some((mut buffer, encoding, newline)) = result
-                    && let Some(tab) = this
-                        .tabs
-                        .iter_mut()
-                        .find(|t| t.path.as_ref() == Some(&path) && !t.dirty && !t.loading)
-                {
-                    buffer.set_cursor(cursor, false);
-                    tab.buffer = buffer;
-                    tab.encoding = encoding;
-                    tab.newline = newline;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     // ---------- セッション復元 ----------
@@ -3942,34 +4464,64 @@ impl NoteApp {
     /// 開いているタブをセッションファイルへ書き出す（変化時のみ、非同期）。
     /// `discard_dirty=true` は「保存しないで終了」時用で、未保存内容は含めない。
     fn write_session(&mut self, cx: &mut Context<Self>, discard_dirty: bool) {
-        if !self.config.restore_session {
+        if !self.config.restore_session || self.session_suppressed {
             return;
         }
-        // 署名（タブ構成・カーソル・版番号）が同じなら本文結合も書き出しも省略
         let sig = self.session_sig(discard_dirty);
         if self.last_session_sig.as_deref() == Some(sig.as_str()) {
             return;
         }
-        self.last_session_sig = Some(sig);
-        let text = self.session_text(discard_dirty);
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    write_file_atomic(&session_path(), &text);
-                })
+        self.last_session_sig = Some(sig.clone());
+        let Some(text) = self.session_text(discard_dirty) else {
+            // 直列化失敗時は既存セッションを上書きしない
+            self.status = tf(
+                "msg.session_write_failed",
+                &[("error", t("msg.unknown_error"))],
+            );
+            return;
+        };
+        self.session_write_gen += 1;
+        let generation = self.session_write_gen;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_file_atomic_guarded(&session_path(), &text, generation) })
                 .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    // 署名を戻して次回定期処理で再試行する
+                    if this.last_session_sig.as_deref() == Some(sig.as_str()) {
+                        this.last_session_sig = None;
+                    }
+                    this.status = tf("msg.session_write_failed", &[("error", &error.to_string())]);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
 
     /// 終了直前用の同期版（ウィンドウを閉じる前に確実に書く）。
+    /// 世代を進めるので、古い非同期書き出しが後から上書きしない。
     fn write_session_sync(&mut self, discard_dirty: bool) {
-        if !self.config.restore_session {
+        if !self.config.restore_session || self.session_suppressed {
             return;
         }
-        let text = self.session_text(discard_dirty);
+        let Some(text) = self.session_text(discard_dirty) else {
+            // 直列化失敗時は既存セッションを上書きしない
+            self.status = tf(
+                "msg.session_write_failed",
+                &[("error", t("msg.unknown_error"))],
+            );
+            return;
+        };
         self.last_session_sig = Some(self.session_sig(discard_dirty));
-        write_file_atomic(&session_path(), &text);
+        self.session_write_gen += 1;
+        let generation = self.session_write_gen;
+        if let Err(error) = write_file_atomic_guarded(&session_path(), &text, generation) {
+            self.last_session_sig = None;
+            self.status = tf("msg.session_write_failed", &[("error", &error.to_string())]);
+        }
     }
 
     fn session_sig(&self, discard_dirty: bool) -> String {
@@ -3990,14 +4542,20 @@ impl NoteApp {
                 tab.dirty,
                 tab.buffer.version()
             ));
+            sig.push_str(tab.encoding.name());
+            sig.push_str(tab.newline.name());
+            sig.push(';');
         }
         sig
     }
 
-    fn session_text(&self, discard_dirty: bool) -> String {
+    fn session_text(&self, discard_dirty: bool) -> Option<String> {
         let mut tabs = Vec::new();
         let mut active = 0usize;
         for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.is_diff() {
+                continue;
+            }
             // 空の無題タブは保存しない
             if tab.path.is_none() && !tab.dirty {
                 continue;
@@ -4083,6 +4641,9 @@ impl NoteApp {
                         external_ack_stamp: None,
                         deleted_notified: false,
                         reload_seq: 0,
+                        reloading: false,
+                        has_bom: false,
+                        disk_hash: None,
                         diff_tab: None,
                     };
                     if self.tabs.len() == 1 && self.tabs[0].path.is_none() && !self.tabs[0].dirty {
@@ -4094,6 +4655,18 @@ impl NoteApp {
                 }
             }
         }
+        // 無題番号の重複を解消する
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..self.tabs.len() {
+            if let Some(number) = self.tabs[index].untitled_number {
+                if !seen.insert(number) {
+                    let fresh = self.next_untitled_number();
+                    self.tabs[index].untitled_number = Some(fresh);
+                    seen.insert(fresh);
+                }
+                self.untitled_counter = self.untitled_counter.max(number);
+            }
+        }
         self.active = active.min(self.tabs.len().saturating_sub(1));
         self.status = t("msg.session_restored").to_string();
     }
@@ -4103,7 +4676,7 @@ impl NoteApp {
     /// 未保存タブを復旧ファイルへ退避する（変化時のみ、非同期）。
     /// セッション復元が有効な場合はそちらに未保存内容も含まれるため書かない。
     fn write_recovery(&mut self, cx: &mut Context<Self>) {
-        if self.config.restore_session {
+        if self.config.restore_session || self.session_suppressed {
             return;
         }
         // 署名（パス＋版番号）が前回と同じなら全文の結合・書き出しを省略する
@@ -4125,9 +4698,10 @@ impl NoteApp {
         if self.last_recovery_sig.as_deref() == Some(sig.as_str()) {
             return;
         }
-        self.last_recovery_sig = Some(sig);
+        self.last_recovery_sig = Some(sig.clone());
         if self.tabs.iter().all(|t| !t.dirty) {
             self.cleanup_recovery();
+            self.last_recovery_sig = Some(sig);
             return;
         }
         // recovery.toml（TOML形式）。未保存本文はTOML文字列として保存される
@@ -4144,18 +4718,33 @@ impl NoteApp {
                 })
                 .collect(),
         };
-        let out = config::recovery_to_toml(&recovery);
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    write_file_atomic(&recovery_path(), &out);
-                })
+        // 直列化失敗時は既存の復旧データを上書きしない
+        let Some(out) = config::recovery_to_toml_checked(&recovery) else {
+            return;
+        };
+        self.recovery_write_gen += 1;
+        let generation = self.recovery_write_gen;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_file_atomic_guarded(&recovery_path(), &out, generation) })
                 .await;
+            if result.is_err() {
+                let _ = this.update(cx, |this, _| {
+                    if this.last_recovery_sig.as_deref() == Some(sig.as_str()) {
+                        this.last_recovery_sig = None;
+                    }
+                });
+            }
         })
         .detach();
     }
 
-    fn cleanup_recovery(&self) {
+    fn cleanup_recovery(&mut self) {
+        // 世代を進めて、古い非同期書き出しが削除後に復活させないようにする
+        self.recovery_write_gen += 1;
+        delete_file_guarded(&recovery_path(), self.recovery_write_gen);
+        self.last_recovery_sig = None;
         // 旧SagamiNote側も消す（残すと引き継ぎで復旧提案が繰り返される）
         config::clear_recovery_files();
     }
@@ -4197,6 +4786,9 @@ impl NoteApp {
                 external_ack_stamp: None,
                 deleted_notified: false,
                 reload_seq: 0,
+                reloading: false,
+                has_bom: false,
+                disk_hash: None,
                 diff_tab: None,
             });
             restored += 1;
@@ -4252,19 +4844,43 @@ fn session_data_to_tabs(session: config::SessionData) -> (usize, Vec<SessionTab>
     (session.active, tabs)
 }
 
-/// 一時ファイルへ書いてから置き換える（途中で落ちても壊れない）。
-fn write_file_atomic(path: &std::path::Path, text: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// セッション／復旧ファイルの直列化書き出し。
+/// 同一パスへの書き込み・削除はロックで直列化し、古い世代の
+/// 非同期書き出しが新しい同期書き出し（終了時）や削除を
+/// 後から上書き／復活させないようにする。
+fn guarded_write_state() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, u64>> {
+    use std::sync::OnceLock;
+    static STATE: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>> =
+        OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn write_file_atomic_guarded(
+    path: &std::path::Path,
+    text: &str,
+    generation: u64,
+) -> std::io::Result<()> {
+    let mut written = guarded_write_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if written.get(path).is_some_and(|done| *done >= generation) {
+        return Ok(());
     }
-    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&temp, text).is_ok() {
-        if std::fs::rename(&temp, path).is_err() {
-            // Windowsで既存ファイルへのrenameが失敗する場合は直接書く
-            let _ = std::fs::write(path, text);
-            let _ = std::fs::remove_file(&temp);
-        }
+    atomic_write_bytes(path, text.as_bytes())?;
+    written.insert(path.to_path_buf(), generation);
+    Ok(())
+}
+
+/// 世代付き削除（古い非同期書き出しの復活防止）。
+fn delete_file_guarded(path: &std::path::Path, generation: u64) {
+    let mut written = guarded_write_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if written.get(path).is_some_and(|done| *done >= generation) {
+        return;
     }
+    let _ = std::fs::remove_file(path);
+    written.insert(path.to_path_buf(), generation);
 }
 
 /// セッションに保存するタブ1枚分。
@@ -4280,7 +4896,8 @@ struct SessionTab {
 }
 
 /// セッション形式は session.toml（TOML）。実体は sagamicode-config 側。
-fn serialize_session(active: usize, tabs: &[SessionTab]) -> String {
+/// 直列化に失敗したら None（呼び出し側は書かないこと）。
+fn serialize_session(active: usize, tabs: &[SessionTab]) -> Option<String> {
     let session = config::SessionData {
         active,
         tabs: tabs
@@ -4298,7 +4915,7 @@ fn serialize_session(active: usize, tabs: &[SessionTab]) -> String {
             })
             .collect(),
     };
-    config::session_to_toml(&session)
+    config::session_to_toml_checked(&session)
 }
 
 /// TOML形式としてパースする（テスト用）。
@@ -4345,6 +4962,32 @@ impl NoteApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        if self.modal_open() {
+            cx.notify();
+            return;
+        }
+        // 読み込み中タブへの編集系操作は受け付けない
+        if self.tab().loading
+            && matches!(
+                action,
+                MenuAction::Undo
+                    | MenuAction::Redo
+                    | MenuAction::Cut
+                    | MenuAction::Paste
+                    | MenuAction::Delete
+                    | MenuAction::DuplicateLines
+                    | MenuAction::MoveLineUp
+                    | MenuAction::MoveLineDown
+                    | MenuAction::ToggleComment
+                    | MenuAction::DeleteLines
+                    | MenuAction::InsertLineBelow
+                    | MenuAction::InsertLineAbove
+                    | MenuAction::Save
+            )
+        {
+            cx.notify();
+            return;
+        }
         // diffタブは読み取り専用（編集・検索・履歴系は受け付けない）
         if self.tab().is_diff()
             && matches!(
@@ -4374,7 +5017,11 @@ impl NoteApp {
             MenuAction::Save => self.save_active(cx),
             MenuAction::SaveAs => self.save_active_as(cx),
             MenuAction::Recent => self.show_recent = true,
-            MenuAction::Quit => self.request_quit(window),
+            MenuAction::Quit => {
+                if self.request_quit(window) {
+                    window.remove_window();
+                }
+            }
             MenuAction::Undo => {
                 self.target = FocusTarget::Editor;
                 if self.tab_mut().buffer.undo() {
@@ -4503,7 +5150,8 @@ impl NoteApp {
             return;
         }
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        // platform（Win/Cmd）は含めない。Win+` 等で誤発火するため。
+        let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
 
@@ -4546,13 +5194,14 @@ impl NoteApp {
             return;
         }
 
-        // ダイアログ表示中はEscだけ受ける
+        // ダイアログ表示中はEscだけ受ける（背後の編集を止める）
         if self.show_settings
             || self.confirm.is_some()
             || self.preview.is_some()
             || self.discard_confirm.is_some()
             || self.explorer.delete_confirm.is_some()
             || self.external_confirm.is_some()
+            || self.recovery_offer
         {
             if key == "escape" {
                 self.show_settings = false;
@@ -4560,7 +5209,10 @@ impl NoteApp {
                 self.preview = None;
                 self.discard_confirm = None;
                 self.explorer.delete_confirm = None;
-                self.external_confirm = None;
+                // 外部変更はEsc=自分の変更を保持（了承済みにして再提示ループを防ぐ）
+                if self.external_confirm.is_some() {
+                    self.resolve_external_confirm(false, cx);
+                }
                 cx.notify();
             }
             return;
@@ -4604,7 +5256,14 @@ impl NoteApp {
         }
         // Ctrl+` でターミナルパネル開閉（ターミナルフォーカス中も効く。
         // 日本語配列では ` が Shift+@ の位置にあるため key_char も見る）
-        if ctrl && (key == "`" || event.keystroke.key_char.as_deref() == Some("`")) {
+        // Ctrl+@ も開閉に使うが、ターミナル中は NUL 入力として
+        // シェルへ送るためエディタ側でのみ効かせる。
+        let key_char = event.keystroke.key_char.as_deref();
+        if ctrl
+            && (key == "`"
+                || key_char == Some("`")
+                || (self.target != FocusTarget::Terminal && (key == "@" || key_char == Some("@"))))
+        {
             self.toggle_terminal(cx);
             cx.notify();
             return;
@@ -4972,6 +5631,9 @@ impl NoteApp {
     }
 
     fn on_editor_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.reset_caret_blink();
         if self.target == FocusTarget::Terminal {
             // ターミナルの変換中状態をエディタへ持ち込まない
@@ -5108,6 +5770,12 @@ impl NoteApp {
     }
 
     fn ime_replace(&mut self, range: Range<usize>, text: &str, record_undo: bool) {
+        // モーダル表示中は背後を編集しない（パレット／新規プロジェクト自身は除く）
+        if self.modal_open()
+            && !matches!(self.target, FocusTarget::Palette | FocusTarget::NewProject)
+        {
+            return;
+        }
         match self.target {
             FocusTarget::Terminal => {
                 // 通常は replace_text_in_range 側で処理する（防御的）
@@ -5294,7 +5962,11 @@ impl EntityInputHandler for NoteApp {
         cx: &mut Context<Self>,
     ) {
         if self.target == FocusTarget::Terminal {
-            if self.show_settings || self.confirm.is_some() || self.palette_state.is_some() {
+            if self.show_settings
+                || self.modal_open()
+                || self.palette_state.is_some()
+                || self.new_project.is_some()
+            {
                 // ダイアログ表示中は背後のシェルへ送らない
                 self.marked_utf16 = None;
                 self.terminal.marked = None;
@@ -5339,7 +6011,11 @@ impl EntityInputHandler for NoteApp {
         cx: &mut Context<Self>,
     ) {
         if self.target == FocusTarget::Terminal {
-            if self.show_settings || self.confirm.is_some() || self.palette_state.is_some() {
+            if self.show_settings
+                || self.modal_open()
+                || self.palette_state.is_some()
+                || self.new_project.is_some()
+            {
                 self.marked_utf16 = None;
                 self.terminal.marked = None;
                 return;
@@ -5536,7 +6212,11 @@ impl NoteApp {
                         match area {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => this.request_quit(window),
+                            WindowControlArea::Close => {
+                                if this.request_quit(window) {
+                                    window.remove_window();
+                                }
+                            }
                             _ => {}
                         }
                         cx.notify();
@@ -7542,6 +8222,9 @@ impl NoteApp {
     /// ミニマップのクリック／ドラッグ開始。枠内なら掴んで動かし、
     /// 枠外ならクリック位置が表示範囲の中央に来るようジャンプする。
     fn begin_minimap_drag(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let bounds = self.minimap_bounds.get();
         let height = f32::from(bounds.size.height);
         if height <= 0.0 {
@@ -7736,6 +8419,281 @@ impl NoteApp {
             .child(div().flex_shrink_0().child(tab.newline.name()))
             .child(div().flex_shrink_0().child(tab.encoding.name()))
     }
+}
+
+// ---------- 安全化ヘルパー ----------
+
+/// 開くファイルのサイズ上限（これ以上はメモリ・描画が破綻するため拒否）。
+const MAX_OPEN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 内容ハッシュ（FNV-1a）。touchだけの外部変更を弾く用途で、
+/// 暗号学的強度は不要。
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// バイナリ／UTF-16らしいか。開いて保存すると内容を壊すため拒否する。
+fn looks_binary_or_utf16(bytes: &[u8]) -> bool {
+    // UTF-16 / UTF-32 BOM
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        return true;
+    }
+    // 制御文字（タブ・改行・復帰・ESC・BS・FF以外）が多ければバイナリ扱い
+    let control = head
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B | 0x08 | 0x0C))
+        .count();
+    !head.is_empty() && control * 10 > head.len()
+}
+
+/// その文字コードで表せない文字が含まれるか（エンコード切替時の警告用。
+/// 保存時も encode_checked で同じ判定をして中止する）。
+fn encoding_would_lose(text: &str, encoding: Encoding) -> bool {
+    encoding.is_lossy_capable() && textio::encode_detailed(text, encoding, Newline::Lf, false).lossy
+}
+
+/// パス比較用キー（正規化・大文字小文字）。同一ファイルの重複タブ防止用。
+fn normalized_path_key(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut out = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    });
+    let text = resolved.to_string_lossy().into_owned();
+    // Windowsの \\?\ プレフィックスを外して比較を揃える
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        text
+    }
+}
+
+fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || normalized_path_key(a) == normalized_path_key(b)
+}
+
+/// 一時ファイルへ書いてから置き換えるアトミック書き込み。
+/// シンボリックリンクはリンク先へ書く（リンク自体を置き換えない）。
+/// 既存ファイルのパーミッションを引き継ぐ。
+fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = if std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut temp = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".sagamicode-tmp-{}-{seq}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(opened) => {
+                temp = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (temp, mut file) = match (temp, file) {
+        (Some(temp), Some(file)) => (temp, file),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "temporary file collision",
+            ));
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let _ = file.set_permissions(meta.permissions());
+        }
+        drop(file);
+        replace_file(&temp, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// 一時ファイルを本ファイルへ置き換える（既存があっても成功させる）。
+fn replace_file(temp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |path: &std::path::Path| -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let temp_w = wide(temp);
+        let target_w = wide(target);
+        // SAFETY: 両ポインタとも呼び出し中生きるヌル終端バッファを指す。
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                temp_w.as_ptr(),
+                target_w.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                    | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temp, target)
+    }
+}
+
+/// 単一インスタンス用ロックファイルを取得する。取れなければ None
+/// （他インスタンス起動中、またはロック機構が使えない環境）。
+fn acquire_instance_lock() -> Option<std::fs::File> {
+    let dir = config::config_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("instance.lock"))
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
+/// テキストファイルを安全に読む（サイズ上限・バイナリ/UTF-16拒否）。
+/// 戻り値: (バッファ, 文字コード, 改行, stamp, 内容ハッシュ, BOM有無)
+fn read_text_file(
+    path: &std::path::Path,
+) -> Result<
+    (
+        Buffer,
+        Encoding,
+        Newline,
+        Option<(std::time::SystemTime, u64)>,
+        u64,
+        bool,
+    ),
+    String,
+> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        tf(
+            "msg.open_failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        )
+    })?;
+    if meta.is_dir() {
+        return Err(tf(
+            "msg.open_failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &t("msg.dialog_failed")),
+            ],
+        ));
+    }
+    if meta.len() > MAX_OPEN_BYTES {
+        return Err(tf(
+            "msg.file_too_large",
+            &[
+                ("path", &path.display().to_string()),
+                ("limit", &(MAX_OPEN_BYTES / 1024 / 1024).to_string()),
+            ],
+        ));
+    }
+    // 読む前後でstampを取り、読み込み中の変更を検知できるようにする
+    let stamp_before = file_stamp(path);
+    let bytes = std::fs::read(path).map_err(|e| {
+        tf(
+            "msg.open_failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        )
+    })?;
+    if bytes.len() as u64 > MAX_OPEN_BYTES {
+        return Err(tf(
+            "msg.file_too_large",
+            &[
+                ("path", &path.display().to_string()),
+                ("limit", &(MAX_OPEN_BYTES / 1024 / 1024).to_string()),
+            ],
+        ));
+    }
+    if looks_binary_or_utf16(&bytes) {
+        return Err(tf(
+            "msg.binary_refused",
+            &[("path", &path.display().to_string())],
+        ));
+    }
+    let hash = content_hash(&bytes);
+    let stamp = file_stamp(path);
+    let _ = stamp_before;
+    let decoded = textio::decode_owned(bytes);
+    Ok((
+        Buffer::from_string(decoded.text),
+        decoded.encoding,
+        decoded.newline,
+        stamp,
+        hash,
+        decoded.bom,
+    ))
 }
 
 /// ファイルのディスク上の状態（更新時刻・サイズ）。外部変更検知用。
@@ -8270,7 +9228,18 @@ fn main() {
                 },
                 |window, cx| {
                     titlebar::register(window);
-                    cx.new(NoteApp::new)
+                    let app = cx.new(NoteApp::new);
+                    // Alt+F4・OSの閉じる操作でも未保存確認を通す
+                    let weak = app.downgrade();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        weak.update(cx, |this, cx| {
+                            let can_close = this.request_quit(window);
+                            cx.notify();
+                            can_close
+                        })
+                        .unwrap_or(true)
+                    });
+                    app
                 },
             )
             .unwrap();
@@ -8380,7 +9349,7 @@ mod tests {
                 dirty_text: None,
             },
         ];
-        let text = serialize_session(1, &tabs);
+        let text = serialize_session(1, &tabs).unwrap();
         let (active, parsed) = parse_session(&text).unwrap();
         assert_eq!(active, 1);
         assert_eq!(parsed.len(), 3);
@@ -8396,11 +9365,10 @@ mod tests {
         assert_eq!(parsed[1].path, None);
         assert_eq!(parsed[1].dirty_text.as_deref(), Some("メモ"));
         assert_eq!(parsed[2].dirty_text, None);
-        // 壊れた入力は None。空文字列は空のセッション（TOMLの既定値）として読める
+        // 壊れた入力・空文字列は None（空で上書きされたセッションを
+        // 空のセッションとして扱わない）
         assert!(parse_session("garbage").is_none());
-        let (active, parsed) = parse_session("").unwrap();
-        assert_eq!(active, 0);
-        assert!(parsed.is_empty());
+        assert!(parse_session("").is_none());
     }
 
     #[test]

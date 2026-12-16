@@ -392,6 +392,8 @@ pub struct PaletteState {
     /// ファイル検索の候補（ルートからの相対パス表示と絶対パス）。
     pub files: Vec<(String, PathBuf)>,
     pub files_loading: bool,
+    /// 走査上限で切り捨てたか
+    pub files_truncated: bool,
     /// ファイル走査の世代番号（古い結果を捨てる）。
     pub generation: u64,
     /// ターミナルから開いたか（閉じたときフォーカスを戻すため）。
@@ -406,6 +408,7 @@ impl PaletteState {
             selected: 0,
             files: Vec::new(),
             files_loading: mode == PaletteMode::File,
+            files_truncated: false,
             generation,
             prev_terminal: false,
         }
@@ -418,6 +421,14 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
+    // 極端に長いクエリで候補全件を重く走査しない
+    let query_owned;
+    let query = if query.chars().count() > 128 {
+        query_owned = query.chars().take(128).collect::<String>();
+        &query_owned
+    } else {
+        query
+    };
     let q: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
     let cand: Vec<char> = candidate.chars().collect();
     let cand_lower: Vec<char> = candidate.chars().flat_map(|c| c.to_lowercase()).collect();
@@ -524,13 +535,23 @@ pub fn ranked_files<'a>(query: &str, files: &'a [(String, PathBuf)]) -> Vec<&'a 
     scored.into_iter().take(200).map(|(_, _, e)| e).collect()
 }
 
-/// ルート配下のファイルを再帰走査する（.git 除外、件数上限あり）。
+/// ルート配下のファイルを再帰走査する（.git 除外）。
+/// 戻り値は（候補, 上限で切り捨てたか）。巨大フォルダでも
+/// 走査エントリ数・深さに上限を設け、シンボリックリンクは辿らない。
 /// .gitignore の除外は呼び出し側で git::ignored_paths を使って行う。
-pub fn collect_files(root: &std::path::Path, limit: usize) -> Vec<(String, PathBuf)> {
+pub fn collect_files(root: &std::path::Path, limit: usize) -> (Vec<(String, PathBuf)>, bool) {
+    const MAX_SCANNED: usize = 60_000;
     let mut out = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= limit || depth > 16 {
+        if out.len() >= limit || scanned >= MAX_SCANNED {
+            truncated = true;
+            break;
+        }
+        if depth > 16 {
+            truncated = true;
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -539,7 +560,9 @@ pub fn collect_files(root: &std::path::Path, limit: usize) -> Vec<(String, PathB
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if out.len() >= limit {
+            scanned += 1;
+            if out.len() >= limit || scanned > MAX_SCANNED {
+                truncated = true;
                 break;
             }
             let path = entry.path();
@@ -547,6 +570,9 @@ pub fn collect_files(root: &std::path::Path, limit: usize) -> Vec<(String, PathB
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            if file_type.is_symlink() {
+                continue;
+            }
             if file_type.is_dir() {
                 if name != ".git" {
                     stack.push((path, depth + 1));
@@ -561,7 +587,7 @@ pub fn collect_files(root: &std::path::Path, limit: usize) -> Vec<(String, PathB
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    (out, truncated)
 }
 
 const MAX_ROWS: usize = 12;
@@ -680,6 +706,16 @@ pub fn render_palette(
         );
     }
 
+    if state.files_truncated {
+        list = list.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(t("explorer.truncated_rows")),
+        );
+    }
     anim::backdrop_fade(
         div()
             .absolute()

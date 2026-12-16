@@ -181,7 +181,14 @@ pub type Table<'a> = &'a [(&'a str, &'a str)];
 #[derive(Clone, Debug)]
 pub struct Translator<'a> {
     language: Language,
-    tables: Vec<(Language, Table<'a>)>,
+    /// 言語ごとの翻訳テーブルと、キー引き用インデックス。
+    /// `t()` が呼ばれるたびにテーブルを線形走査しないよう、
+    /// 登録時にハッシュマップを構築する。
+    tables: Vec<(
+        Language,
+        Table<'a>,
+        std::collections::HashMap<&'a str, &'a str>,
+    )>,
 }
 
 impl<'a> Translator<'a> {
@@ -195,10 +202,20 @@ impl<'a> Translator<'a> {
 
     /// 言語とその翻訳テーブルを登録する（同じ言語を再登録すると置き換わる）。
     pub fn register(&mut self, language: Language, table: Table<'a>) {
-        if let Some(slot) = self.tables.iter_mut().find(|(lang, _)| *lang == language) {
+        // 重複キーは従来どおり先に現れた方を優先する。
+        let mut index = std::collections::HashMap::with_capacity(table.len());
+        for &(key, value) in table {
+            index.entry(key).or_insert(value);
+        }
+        if let Some(slot) = self
+            .tables
+            .iter_mut()
+            .find(|(lang, _, _)| *lang == language)
+        {
             slot.1 = table;
+            slot.2 = index;
         } else {
-            self.tables.push((language, table));
+            self.tables.push((language, table, index));
         }
     }
 
@@ -216,8 +233,8 @@ impl<'a> Translator<'a> {
     pub fn lookup_in(&self, language: Language, key: &str) -> Option<&'a str> {
         self.tables
             .iter()
-            .find(|(lang, _)| *lang == language)
-            .and_then(|(_, table)| table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
+            .find(|(lang, _, _)| *lang == language)
+            .and_then(|(_, _, index)| index.get(key).copied())
     }
 
     /// 現在の言語でキーを引く。無ければ英語、それも無ければキー自体。
@@ -428,5 +445,26 @@ mod tests {
         const JA2: Table = &[("menu.file", "ファイル2")];
         translator.register(Language::Japanese, JA2);
         assert_eq!(translator.t("menu.file"), "ファイル2");
+    }
+    #[test]
+    fn duplicate_keys_keep_first_and_large_table_lookup() {
+        const DUP: Table = &[("k", "first"), ("k", "second")];
+        let mut translator = Translator::new(Language::Japanese);
+        translator.register(Language::Japanese, DUP);
+        assert_eq!(translator.t("k"), "first");
+
+        // 大きなテーブルでも末尾のキーが引ける（インデックス化の確認）
+        let entries: Vec<(String, String)> = (0..10_000)
+            .map(|i| (format!("key{i}"), format!("value{i}")))
+            .collect();
+        let table: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut translator = Translator::new(Language::English);
+        translator.register(Language::English, &table);
+        assert_eq!(translator.t("key9999"), "value9999");
+        assert_eq!(translator.t("key0"), "value0");
+        assert_eq!(translator.t("missing"), "missing");
     }
 }

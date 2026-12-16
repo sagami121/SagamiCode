@@ -22,13 +22,21 @@ pub const DUR_PANEL: Duration = Duration::from_millis(240);
 
 /// ease-out cubic（最初速く、最後ゆっくり止まる。Fluentの基本）。
 pub fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     1.0 - (1.0 - t).powi(3)
 }
 
 /// ease-in-out cubic（トグル・インジケーター等の往復移動用）。
 pub fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if t < 0.5 {
         4.0 * t * t * t
     } else {
@@ -42,7 +50,11 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
 
 /// 0xRRGGBB同士を補間する。
 pub fn blend_rgb(from: u32, to: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let channel = |shift: u32| {
         let a = ((from >> shift) & 0xff) as f32;
         let b = ((to >> shift) & 0xff) as f32;

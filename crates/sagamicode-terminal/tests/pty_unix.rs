@@ -122,3 +122,113 @@ fn resize_and_kill() {
     session.kill();
     assert!(!session.is_running());
 }
+
+#[test]
+fn output_backpressure_does_not_drop_mode_switches() {
+    // 代替画面へ入って大量出力し、抜けて終わる。受信を止めても
+    // チャネル上限で背圧がかかり、モード切替を含む出力は捨てられない。
+    let config = PtyConfig::new("/bin/sh", 80, 24).args([
+        "-c",
+        "printf '\\033[?1049h'; seq 1 200000; printf '\\033[?1049lDONE\\n'",
+    ]);
+    let (session, rx) = PtySession::spawn(config).expect("spawn sh");
+    std::thread::sleep(Duration::from_millis(300));
+    let out = collect_until(&rx, "DONE", Duration::from_secs(20));
+    assert!(out.contains("\x1b[?1049h"), "alt enter lost");
+    assert!(out.contains("\x1b[?1049l"), "alt leave lost");
+    assert!(
+        out.matches('\n').count() >= 200_000,
+        "output lines lost: {}",
+        out.matches('\n').count()
+    );
+    let _ = session.wait_timeout(Duration::from_secs(5));
+}
+
+#[test]
+fn write_queue_is_nonblocking_and_bounded() {
+    // 入力を読まない子への大量書き込みでUIが固まらず、
+    // 上限を超えた分は WouldBlock で返る。
+    let config = PtyConfig::new("/bin/sh", 80, 24).args(["-c", "sleep 30"]);
+    let (mut session, _rx) = PtySession::spawn(config).expect("spawn sh");
+    let chunk = vec![b'a'; 600 * 1024];
+    let started = Instant::now();
+    session.write(&chunk).expect("first write queued");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "write blocked the caller"
+    );
+    let second = session.write(&chunk);
+    assert_eq!(
+        second.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "queue should reject beyond its capacity"
+    );
+    assert!(session.pending_write_bytes() > 0);
+    let started = Instant::now();
+    session.kill();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "kill blocked too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        session
+            .wait_timeout(Duration::from_secs(5))
+            .expect("wait")
+            .is_some()
+    );
+}
+
+#[test]
+fn kill_after_leader_exit_still_kills_descendants() {
+    // リーダーが先に終了しても、残った孫プロセスを kill で落とせる。
+    let config =
+        PtyConfig::new("/bin/sh", 80, 24).args(["-c", "sleep 30 & echo CHILD=$!; echo ready"]);
+    let (mut session, rx) = PtySession::spawn(config).expect("spawn sh");
+    let out = collect_until(&rx, "ready", Duration::from_secs(5));
+    let child_pid: u32 = out
+        .split("CHILD=")
+        .nth(1)
+        .and_then(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .expect("child pid in output");
+    // リーダーの終了を待ってから kill する
+    assert!(
+        session
+            .wait_timeout(Duration::from_secs(5))
+            .expect("wait")
+            .is_some()
+    );
+    session.kill();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "descendant {child_pid} survived kill after leader exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn default_shell_is_absolute() {
+    let shell = sagamicode_terminal::default_shell();
+    assert!(
+        std::path::Path::new(&shell).is_absolute(),
+        "default shell should be an absolute path: {shell:?}"
+    );
+}
