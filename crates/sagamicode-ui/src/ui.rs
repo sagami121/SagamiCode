@@ -1130,39 +1130,27 @@ pub fn render_settings(
                     cx,
                 )))
             }
-            GithubState::Starting => card.child(
+            // 認証コードは専用ダイアログに表示する。カードは状態と再表示だけ
+            GithubState::Starting | GithubState::Waiting { .. } => card.child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child(t("common.loading")),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(t("github.waiting_short")),
+                    )
+                    .child(github_button(
+                        t("github.show_code"),
+                        false,
+                        |this, _| this.open_github_login_dialog(),
+                        cx,
+                    )),
             ),
-            GithubState::Waiting { user_code, .. } => card
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_sm()
-                        .text_color(rgb(palette.text))
-                        .child(tf("github.waiting", &[("code", user_code)])),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(github_button(
-                            t("github.open_browser"),
-                            false,
-                            |this, cx| this.github_open_browser(cx),
-                            cx,
-                        ))
-                        .child(github_button(
-                            t("github.cancel"),
-                            false,
-                            |this, _| this.github_cancel(),
-                            cx,
-                        )),
-                ),
             GithubState::LoggedIn { user, avatar } => {
                 let initial = user.login.chars().next().unwrap_or('?').to_string();
                 let avatar_el = match avatar {
@@ -3213,6 +3201,257 @@ pub fn render_external_confirm(
     )
 }
 
+/// GitHubログインの認証コード専用ダイアログ。
+/// 設定画面／上部バー／セットアップのどの入口からでもここに表示し、
+/// 設定やウィザードより前面に重ねる。承認成功で自動クローズ、
+/// 失敗・期限切れはダイアログ内に表示する。
+pub fn render_github_login_dialog(
+    app: &NoteApp,
+    palette: Palette,
+    light: bool,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    // 背景クリックは閉じるだけ（承認待ちは続け、上部バーから再表示できる）
+    let backdrop = overlay_backdrop(palette, cx, |this| this.close_github_login_dialog());
+    let mut card = div()
+        .w(px(420.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .rounded_lg()
+        .bg(rgb(palette.menu))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("sync", false, 20.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text))
+                        .child(t("github.login")),
+                )
+                .child(
+                    div()
+                        .id("github-login-close")
+                        .flex_shrink_0()
+                        .p_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(palette.hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_github_login_dialog();
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon("close", light, 16.0)),
+                ),
+        );
+    if let Some(error) = &app.github_login_error {
+        // 失敗・期限切れ・キャンセル（GitHub側）はここで分かるようにする
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("warning", light, 18.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(error.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(dialog_button(
+                        app,
+                        t("github.close"),
+                        false,
+                        palette,
+                        |this, _, _| this.close_github_login_dialog(),
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        app,
+                        t("github.retry"),
+                        true,
+                        palette,
+                        |this, _, cx| this.github_login(cx),
+                        cx,
+                    )),
+            );
+    } else {
+        match &app.github_state {
+            GithubState::Starting => {
+                card = card
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(t("common.loading")),
+                    )
+                    .child(div().flex().flex_row().justify_end().child(dialog_button(
+                        app,
+                        t("github.cancel"),
+                        false,
+                        palette,
+                        |this, _, _| this.github_login_cancel_dialog(),
+                        cx,
+                    )));
+            }
+            GithubState::Waiting { user_code, .. } => {
+                let copy_label = if app.github_code_copied {
+                    t("github.copied")
+                } else {
+                    t("common.copy")
+                };
+                card = card
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(t("github.code_desc")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .px_4()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(rgb(palette.editor))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .child(
+                                div()
+                                    .font(editor_font())
+                                    .text_size(px(32.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(palette.text))
+                                    .child(user_code.clone()),
+                            )
+                            .child(dialog_button(
+                                app,
+                                copy_label,
+                                false,
+                                palette,
+                                |this, _, cx| this.github_copy_code(cx),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon("sync", light, 14.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(t("github.waiting_short")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(
+                                app,
+                                t("github.cancel"),
+                                false,
+                                palette,
+                                |this, _, _| this.github_login_cancel_dialog(),
+                                cx,
+                            ))
+                            .child(dialog_button(
+                                app,
+                                t("github.open_browser"),
+                                true,
+                                palette,
+                                |this, _, cx| this.github_open_browser(cx),
+                                cx,
+                            )),
+                    );
+            }
+            // 成功時は自動クローズするので通常ここには来ない
+            GithubState::LoggedIn { user, .. } => {
+                card = card
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.text))
+                            .child(tf("github.logged_in", &[("login", &user.login)])),
+                    )
+                    .child(div().flex().flex_row().justify_end().child(dialog_button(
+                        app,
+                        t("github.close"),
+                        true,
+                        palette,
+                        |this, _, _| this.close_github_login_dialog(),
+                        cx,
+                    )));
+            }
+            GithubState::LoggedOut => {
+                card = card.child(div().flex().flex_row().justify_end().child(dialog_button(
+                    app,
+                    t("github.close"),
+                    false,
+                    palette,
+                    |this, _, _| this.close_github_login_dialog(),
+                    cx,
+                )));
+            }
+        }
+    }
+    dialog_overlay(
+        "github-login-dialog",
+        app.animations_enabled(),
+        backdrop,
+        card,
+    )
+}
+
 /// GitHubダイアログ（Gist公開範囲選択／Issue・PR一覧）。
 pub fn render_github_dialog(
     app: &NoteApp,
@@ -4131,40 +4370,27 @@ pub fn render_setup(
                     |this, cx| this.github_login(cx),
                     cx,
                 ))),
-                GithubState::Starting => body.child(
+                // 認証コードは専用ダイアログ（ウィザードの前面）に表示する
+                GithubState::Starting | GithubState::Waiting { .. } => body.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .child(t("common.loading")),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child(t("github.waiting_short")),
+                        )
+                        .child(github_button(
+                            "setup-github-show-code",
+                            t("github.show_code"),
+                            false,
+                            |this, _| this.open_github_login_dialog(),
+                            cx,
+                        )),
                 ),
-                GithubState::Waiting { user_code, .. } => body
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_sm()
-                            .text_color(rgb(palette.text))
-                            .child(tf("github.waiting", &[("code", user_code)])),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(github_button(
-                                "setup-github-open-browser",
-                                t("github.open_browser"),
-                                false,
-                                |this, cx| this.github_open_browser(cx),
-                                cx,
-                            ))
-                            .child(github_button(
-                                "setup-github-cancel",
-                                t("github.cancel"),
-                                false,
-                                |this, _| this.github_cancel(),
-                                cx,
-                            )),
-                    ),
                 GithubState::LoggedIn { user, avatar } => {
                     let initial = user.login.chars().next().unwrap_or('?').to_string();
                     let avatar_el = match avatar {

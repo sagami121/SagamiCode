@@ -1109,6 +1109,12 @@ struct NoteApp {
     github_generation: u64,
     /// GitHubダイアログ（Gist選択／Issue・PR一覧）
     github_dialog: Option<github_ui::GithubDialog>,
+    /// 認証コード専用ダイアログの表示中フラグ（設定／セットアップより前面）
+    github_login_dialog: bool,
+    /// ログイン失敗・期限切れのメッセージ（ダイアログ内に表示）
+    github_login_error: Option<String>,
+    /// 認証コードをコピー済みか（ダイアログのボタン表示用）
+    github_code_copied: bool,
     branch_dialog: Option<branch_ui::BranchDialog>,
     /// 初回起動セットアップ（ウェルカムウィザード。表示中だけ Some）
     setup: Option<setup_ui::SetupState>,
@@ -1246,6 +1252,9 @@ impl NoteApp {
             github_state: github_ui::GithubState::LoggedOut,
             github_generation: 0,
             github_dialog: None,
+            github_login_dialog: false,
+            github_login_error: None,
+            github_code_copied: false,
             branch_dialog: None,
             setup: show_setup.then(setup_ui::SetupState::new),
             github_avatar_cache: std::collections::HashMap::new(),
@@ -2789,6 +2798,7 @@ impl NoteApp {
             || self.recovery_offer
             || self.preview.is_some()
             || self.github_dialog.is_some()
+            || self.github_login_dialog
             || self.branch_dialog.is_some()
             || self.setup.is_some()
     }
@@ -5710,6 +5720,16 @@ impl NoteApp {
             return;
         }
 
+        // 認証コードダイアログ表示中はEscで閉じるだけ（承認待ちは続く）。
+        // セットアップ／設定の上に重なっているので先に処理する。
+        if self.github_login_dialog {
+            if key == "escape" {
+                self.close_github_login_dialog();
+            }
+            cx.notify();
+            return;
+        }
+
         // 初回セットアップ表示中はEscで閉じる（完了扱い）、Enterで次へ
         if self.setup.is_some() {
             match key {
@@ -6855,7 +6875,7 @@ impl NoteApp {
                 })
             }
             github_ui::GithubState::Starting | github_ui::GithubState::Waiting { .. } => {
-                // 承認待ち中。クリックでコードが見える設定画面を開く
+                // 承認待ち中。クリックで認証コードダイアログを再表示する
                 base.tooltip(tooltip::text_tooltip(t("github.waiting_short"), palette))
                     .text_color(rgb(palette.muted))
                     .bg(self.hover_bg("github-account", None, palette.hover))
@@ -6864,8 +6884,7 @@ impl NoteApp {
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_menu = None;
-                            this.settings_tab = 0;
-                            this.show_settings = true;
+                            this.open_github_login_dialog();
                             cx.notify();
                         }),
                     )
@@ -6880,9 +6899,7 @@ impl NoteApp {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.open_menu = None;
-                        // 承認コードが見えるよう設定画面を開いてから開始する
-                        this.settings_tab = 0;
-                        this.show_settings = true;
+                        // 認証コードは専用ダイアログに表示される
                         this.github_login(cx);
                         cx.notify();
                     }),
@@ -10178,6 +10195,10 @@ impl Render for NoteApp {
             })
             .when(self.setup.is_some(), |el| {
                 el.child(ui::render_setup(self, palette, light, cx))
+            })
+            // 認証コードダイアログは設定／セットアップより前面
+            .when(self.github_login_dialog, |el| {
+                el.child(ui::render_github_login_dialog(self, palette, light, cx))
             })
     }
 }

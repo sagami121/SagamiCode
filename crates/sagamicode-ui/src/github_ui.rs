@@ -88,14 +88,50 @@ impl NoteApp {
         .detach();
     }
 
-    /// 「GitHubでログイン」: デバイスコード取得→ブラウザ→承認ポーリング。
+    /// 認証コード専用ダイアログを開く（承認待ち中に閉じていた場合の再表示）。
+    pub fn open_github_login_dialog(&mut self) {
+        self.github_login_dialog = true;
+    }
+
+    /// 認証コードダイアログを閉じるだけ（承認待ち自体は続ける）。
+    /// 上部バーの「承認待ち…」や設定カードから再表示できる。
+    pub fn close_github_login_dialog(&mut self) {
+        self.github_login_dialog = false;
+        self.github_login_error = None;
+        self.github_code_copied = false;
+    }
+
+    /// ダイアログのキャンセル: 承認待ちを止めて閉じる。
+    pub fn github_login_cancel_dialog(&mut self) {
+        self.github_cancel();
+        self.close_github_login_dialog();
+    }
+
+    /// 認証コードをクリップボードへコピーする。
+    pub fn github_copy_code(&mut self, cx: &mut Context<Self>) {
+        if let GithubState::Waiting { user_code, .. } = &self.github_state {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(user_code.clone()));
+            self.github_code_copied = true;
+        }
+    }
+
+    /// 「GitHubでログイン」: 専用ダイアログを開き、デバイスコード取得→
+    /// ブラウザ→承認ポーリング。どの入口（設定／上部バー／セットアップ）
+    /// からでもコードはダイアログに表示する。
     pub fn github_login(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.github_state,
-            GithubState::Starting | GithubState::Waiting { .. } | GithubState::LoggedIn { .. }
-        ) {
+        if matches!(self.github_state, GithubState::LoggedIn { .. }) {
             return;
         }
+        if matches!(
+            self.github_state,
+            GithubState::Starting | GithubState::Waiting { .. }
+        ) {
+            self.open_github_login_dialog();
+            return;
+        }
+        self.github_login_dialog = true;
+        self.github_login_error = None;
+        self.github_code_copied = false;
         self.github_generation += 1;
         let generation = self.github_generation;
         self.github_state = GithubState::Starting;
@@ -110,7 +146,9 @@ impl NoteApp {
                     let _ = this.update(cx, |this, cx| {
                         if this.github_generation == generation {
                             this.github_state = GithubState::LoggedOut;
-                            this.status = tf("github.login_failed", &[("error", &error)]);
+                            let message = tf("github.login_failed", &[("error", &error)]);
+                            this.github_login_error = Some(message.clone());
+                            this.status = message;
                             cx.notify();
                         }
                     });
@@ -143,7 +181,9 @@ impl NoteApp {
                     let _ = this.update(cx, |this, cx| {
                         if this.github_generation == generation {
                             this.github_state = GithubState::LoggedOut;
-                            this.status = t("github.expired").to_string();
+                            let message = t("github.expired").to_string();
+                            this.github_login_error = Some(message.clone());
+                            this.status = message;
                             cx.notify();
                         }
                     });
@@ -180,10 +220,13 @@ impl NoteApp {
                                 Ok((user, avatar)) => {
                                     this.status = tf("github.logged_in", &[("login", &user.login)]);
                                     this.github_state = GithubState::LoggedIn { user, avatar };
+                                    this.close_github_login_dialog();
                                 }
                                 Err(error) => {
                                     this.github_state = GithubState::LoggedOut;
-                                    this.status = tf("github.login_failed", &[("error", &error)]);
+                                    let message = tf("github.login_failed", &[("error", &error)]);
+                                    this.github_login_error = Some(message.clone());
+                                    this.status = message;
                                 }
                             }
                             cx.notify();
@@ -194,13 +237,15 @@ impl NoteApp {
                         let _ = this.update(cx, |this, cx| {
                             if this.github_generation == generation {
                                 this.github_state = GithubState::LoggedOut;
-                                this.status = if error == "expired_token" {
+                                let message = if error == "expired_token" {
                                     t("github.expired").to_string()
                                 } else if error == "access_denied" {
                                     t("github.denied").to_string()
                                 } else {
                                     tf("github.login_failed", &[("error", &error)])
                                 };
+                                this.github_login_error = Some(message.clone());
+                                this.status = message;
                                 cx.notify();
                             }
                         });
@@ -220,6 +265,7 @@ impl NoteApp {
 
     /// ログアウト（保存済みトークンを削除）。
     pub fn github_logout(&mut self) {
+        self.close_github_login_dialog();
         self.github_generation += 1;
         crate::git::set_github_token(None);
         self.github_state = GithubState::LoggedOut;
