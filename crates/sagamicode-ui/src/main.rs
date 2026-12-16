@@ -7872,7 +7872,11 @@ impl NoteApp {
                                 )
                             }),
                     )
-                    .child(text_row),
+                    .child(
+                        // 横スクロールで左へ寄った文字が行番号にかぶらないよう
+                        // テキスト領域でクリップする
+                        div().flex_1().min_w_0().overflow_hidden().child(text_row),
+                    ),
             );
         }
 

@@ -2838,7 +2838,7 @@ pub fn render_diff_tab(
                                 .child(sign),
                         ),
                 )
-                .child(text_row),
+                .child(div().flex_1().min_w_0().overflow_hidden().child(text_row)),
         );
     }
     if diff.total_lines > MAX_DIFF_LINES && end >= diff.lines.len() {
