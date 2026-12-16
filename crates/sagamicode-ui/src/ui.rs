@@ -1407,7 +1407,7 @@ pub fn render_settings(
             ))
             .child(chip_card(
                 t("settings.autosave_interval"),
-                t("settings.seconds"),
+                t("settings.autosave_interval_desc"),
                 "history",
                 vec![
                     chip(
