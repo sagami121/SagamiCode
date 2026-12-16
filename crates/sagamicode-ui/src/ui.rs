@@ -3836,8 +3836,8 @@ pub fn render_diff_tab(
             .text_color(rgb(fg));
         text_row = text_row.child(styled_line_div(
             segments
-                .into_iter()
-                .map(|(segment, color)| (segment, false, false, color))
+                .iter()
+                .map(|(segment, color)| (segment.as_str(), false, false, *color))
                 .collect(),
             palette,
         ));

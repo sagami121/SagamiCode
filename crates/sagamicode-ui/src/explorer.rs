@@ -19,6 +19,7 @@ use gpui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// 1フォルダあたり表示する最大件数（超えた分は件数だけ表示）。
 const MAX_ENTRIES: usize = 2000;
@@ -66,6 +67,11 @@ pub struct ExplorerState {
     dir_stamps: HashMap<PathBuf, Option<std::time::SystemTime>>,
     /// 行数上限で切り捨てたか（表示で知らせる）
     pub rows_truncated: std::cell::Cell<bool>,
+    /// 表示行の世代（ツリーが変わるたびに増える）
+    rows_generation: u64,
+    /// 平坦化した表示行のキャッシュ（世代が同じ間は作り直さない。
+    /// 毎フレーム全エントリをcloneしていたため）
+    rows_cache: std::cell::RefCell<Option<(u64, Rc<Vec<(usize, ExplorerEntry)>>)>>,
     /// 右クリックメニュー（表示位置、対象パス、フォルダか）
     pub context: Option<(Point<Pixels>, PathBuf, bool)>,
     /// 名前入力欄の文字列（IME対象）
@@ -95,6 +101,8 @@ impl Default for ExplorerState {
             truncated: HashSet::new(),
             dir_stamps: HashMap::new(),
             rows_truncated: std::cell::Cell::new(false),
+            rows_generation: 0,
+            rows_cache: std::cell::RefCell::new(None),
             context: None,
             input: String::new(),
             input_kind: None,
@@ -109,7 +117,13 @@ impl Default for ExplorerState {
 }
 
 impl ExplorerState {
+    /// 表示行キャッシュを捨てる（外部からツリーを直接触ったとき用）。
+    pub fn invalidate_rows(&mut self) {
+        self.rows_generation += 1;
+    }
+
     pub fn set_root(&mut self, root: PathBuf) {
+        self.rows_generation += 1;
         self.root = Some(root.clone());
         self.expanded.clear();
         self.selected = None;
@@ -164,6 +178,7 @@ impl ExplorerState {
             std::fs::metadata(dir).and_then(|meta| meta.modified()).ok(),
         );
         self.children.insert(dir.to_path_buf(), entries);
+        self.rows_generation += 1;
         // 新しく表示されるエントリのignore判定が必要。
         self.ignore_dirty = true;
     }
@@ -204,6 +219,7 @@ impl ExplorerState {
                     self.children.remove(&dir);
                     self.dir_stamps.remove(&dir);
                     self.expanded.remove(&dir);
+                    self.rows_generation += 1;
                 } else {
                     self.refresh_dir(&dir);
                 }
@@ -214,6 +230,7 @@ impl ExplorerState {
     }
 
     pub fn toggle(&mut self, dir: &Path) {
+        self.rows_generation += 1;
         if self.expanded.remove(dir) {
             return;
         }
@@ -224,6 +241,7 @@ impl ExplorerState {
     /// 展開中のフォルダをすべて閉じて初期状態に戻す（選択・スクロールもクリア）。
     /// 読み込み済みキャッシュは残すので、再展開は速い。
     pub fn collapse_all(&mut self) {
+        self.rows_generation += 1;
         self.expanded.clear();
         self.selected = None;
         self.selection_cleared = true;
@@ -242,6 +260,7 @@ impl ExplorerState {
 
     /// 改名に合わせてルート・展開・キャッシュのパスを付け替える。
     pub fn remap_path(&mut self, old: &Path, new: &Path) {
+        self.rows_generation += 1;
         let remap = |path: &PathBuf| -> PathBuf {
             match path.strip_prefix(old) {
                 Ok(rest) => new.join(rest),
@@ -281,12 +300,20 @@ impl ExplorerState {
     }
 
     /// 表示行（深さ、エントリ）を平坦化する。展開中のフォルダだけ潜る。
-    fn rows(&self) -> Vec<(usize, ExplorerEntry)> {
+    /// ツリーが変わっていない間はキャッシュを返す。
+    fn rows(&self) -> Rc<Vec<(usize, ExplorerEntry)>> {
+        if let Some((generation, rows)) = &*self.rows_cache.borrow()
+            && *generation == self.rows_generation
+        {
+            return rows.clone();
+        }
         let mut rows = Vec::new();
         if let Some(root) = &self.root {
             self.collect_rows(root, 0, &mut rows);
         }
         self.rows_truncated.set(rows.len() >= MAX_ROWS);
+        let rows = Rc::new(rows);
+        *self.rows_cache.borrow_mut() = Some((self.rows_generation, rows.clone()));
         rows
     }
 
@@ -629,6 +656,7 @@ impl NoteApp {
                     self.explorer.root = None;
                     self.explorer.children.clear();
                     self.explorer.expanded.clear();
+                    self.explorer.invalidate_rows();
                     self.config.explorer_root = String::new();
                     self.save_config();
                 } else if let Some(parent) = path.parent() {
@@ -873,10 +901,26 @@ pub fn render_panel(
     };
 
     let rows = app.explorer.rows();
+    // 表示範囲の行だけ要素を作る（展開が多いと数百〜3000行の要素が
+    // 毎フレーム作られ、打鍵・点滅の再描画まで重くなっていた）。
+    // 見えない分は上下のスペーサーで高さを保つ。行高は26px固定。
+    const ROW_HEIGHT: f32 = 26.0;
+    let scroll_y = -f32::from(app.explorer.scroll.offset().y);
+    let visible_count = ((app.viewport_height / ROW_HEIGHT) as usize).max(10) + 20;
+    let total_rows = rows.len();
+    let start_index = ((scroll_y / ROW_HEIGHT) as usize)
+        .saturating_sub(10)
+        .min(total_rows.saturating_sub(visible_count.min(total_rows)));
+    let end_index = (start_index + visible_count).min(total_rows);
     // 外側はスクロール専用、内側flex列に行を並べる（行はshrink禁止）。
     // スクロールバーはrelativeなラッパーにオーバーレイする。
     let mut list = div().flex().flex_col().pb_2();
-    for (index, (depth, entry)) in rows.into_iter().enumerate() {
+    if start_index > 0 {
+        list = list.child(div().flex_shrink_0().h(px(start_index as f32 * ROW_HEIGHT)));
+    }
+    for (index, (depth, entry)) in rows[start_index..end_index].iter().enumerate() {
+        let index = start_index + index;
+        let depth = *depth;
         let is_current = app
             .explorer
             .is_highlighted(&entry.path, current_path.as_ref());
@@ -965,7 +1009,20 @@ pub fn render_panel(
                     icon_color,
                     16.0,
                 ))
-                .child(div().flex_1().min_w_0().truncate().child(entry.name)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(entry.name.clone()),
+                ),
+        );
+    }
+    if end_index < total_rows {
+        list = list.child(
+            div()
+                .flex_shrink_0()
+                .h(px((total_rows - end_index) as f32 * ROW_HEIGHT)),
         );
     }
     if app.explorer.rows_truncated.get() {

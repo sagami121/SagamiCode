@@ -774,6 +774,15 @@ struct HighlightCache {
     window_start: usize,
     /// `window_start` 行目からの開始状態。末尾に次行の分を 1 件含む。
     window: Vec<sagamicode_syntax::State>,
+    /// 行ごとのトークンラン（文字範囲, 種別）のキャッシュ。
+    /// キーは（行番号, 行テキストのハッシュ, 開始状態のハッシュ,
+    /// 長大行の窓開始列）。編集で変わっていない行は、点滅・ホバー・
+    /// スクロール等の再描画で再トークン化しない。色は描画時に
+    /// 種別から引くのでテーマ／アクセント変更でも捨てなくてよい。
+    line_runs: std::collections::HashMap<
+        (usize, u64, u64, usize),
+        Rc<Vec<(usize, usize, sagamicode_syntax::TokenKind)>>,
+    >,
 }
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
@@ -810,6 +819,15 @@ struct MinimapShaped {
     text_color: u32,
     /// 行ごとの（内容ハッシュ, シェイプ済み行）。空行は None。
     lines: Vec<Option<(u64, gpui::ShapedLine)>>,
+    /// 直近の描画用シェイプ済み行列（データRc・フォント・色が同じ間は
+    /// ハッシュ計算と868行分のcloneをせずRcをそのまま使う）。
+    /// データRc自体を保持してポインタ再利用による誤判定を防ぐ。
+    out: Option<(
+        Rc<minimap::MinimapData>,
+        u32,
+        u32,
+        Rc<Vec<Option<gpui::ShapedLine>>>,
+    )>,
 }
 
 /// ミニマップ1行分の内容ハッシュ（テキスト＋色ラン）。
@@ -933,6 +951,7 @@ impl HighlightCache {
             checkpoints: vec![sagamicode_syntax::State::normal()],
             window_start: 0,
             window: Vec::new(),
+            line_runs: std::collections::HashMap::new(),
         }
     }
 
@@ -1112,6 +1131,8 @@ struct NoteApp {
     scm_stamp: Option<u64>,
     /// 実測した半角1文字の送り幅px（0=未計測。描画時にシェイプして更新）
     measured_half_px: f32,
+    /// フォント送り幅を実測したときのフォントサイズ（同じなら再計測しない）
+    measured_font_size: f32,
     /// 実測した全角1文字の送り幅px（0=未計測）
     measured_full_px: f32,
     commit_message: String,
@@ -1347,6 +1368,7 @@ impl NoteApp {
             scm_refresh_queued: false,
             scm_stamp: None,
             measured_half_px: 0.0,
+            measured_font_size: 0.0,
             measured_full_px: 0.0,
             commit_message: String::new(),
             commit_menu_open: false,
@@ -1588,6 +1610,10 @@ impl NoteApp {
     /// 描画と一致するようにするため。
     fn measure_editor_font(&mut self, window: &mut Window) {
         let font_size = self.config.font_size;
+        if self.measured_font_size == font_size && self.measured_half_px > 0.0 {
+            return;
+        }
+        self.measured_font_size = font_size;
         let measure = |text: &str| -> f32 {
             let run = TextRun {
                 len: text.len(),
@@ -9216,51 +9242,51 @@ impl NoteApp {
     /// 生成されるトークンは表示分（数百文字）だけになる。
     /// 行をまたぐ状態（複数行コメント等）はチェックポイント＋表示
     /// ウィンドウでキャッシュし、全行分の状態は保持しない。
-    fn highlight_colors(
+    /// 表示窓ごとのトークンラン（絶対文字範囲, 種別）を返す。
+    /// 行単位でキャッシュするので、編集されていない行は再描画のたびに
+    /// トークン化し直さない（以前は表示行すべてを毎フレーム
+    /// トークン化し、文字ごとの色配列も作っていた）。
+    fn highlight_runs(
         &self,
         windows: &[(usize, usize, String, bool, f32, usize)],
-        palette: Palette,
-    ) -> Vec<Vec<u32>> {
+    ) -> Vec<Rc<Vec<(usize, usize, sagamicode_syntax::TokenKind)>>> {
         let tab = self.tab();
-        let plain: Vec<Vec<u32>> = windows
-            .iter()
-            .map(|(_, _, text, _, _, _)| vec![palette.text; text.chars().count()])
-            .collect();
+        let empty: Rc<Vec<(usize, usize, sagamicode_syntax::TokenKind)>> = Rc::new(Vec::new());
         if windows.is_empty() || !self.config.syntax_highlight || tab.loading {
-            return plain;
+            return vec![empty; windows.len()];
         }
         let Some(language) = tab
             .path
             .as_ref()
             .and_then(|path| sagamicode_syntax::language_for_path(path))
         else {
-            return plain;
+            return vec![empty; windows.len()];
         };
         if language == sagamicode_syntax::Language::PlainText {
-            return plain;
+            return vec![empty; windows.len()];
         }
         let start_line = windows.first().unwrap().0;
         let end_line = windows.last().unwrap().0 + 1;
         let key = (tab.buffer.id(), language);
         let version = tab.buffer.version();
-        let states = {
-            let mut cache = self.highlight_cache.borrow_mut();
-            let entry = cache[tab.pane].get_or_insert_with(|| HighlightCache::new(key, version));
-            if entry.key != key {
-                *entry = HighlightCache::new(key, version);
-            }
-            if entry.version != version {
-                let from_line = tab.buffer.edited_line_floor(entry.version).unwrap_or(0);
-                entry.invalidate_from(from_line);
-                entry.version = version;
-            }
-            entry.states_for(&tab.buffer, language, start_line, end_line)
-        };
-        let dark = self.config.dark;
+        let mut cache = self.highlight_cache.borrow_mut();
+        let entry = cache[tab.pane].get_or_insert_with(|| HighlightCache::new(key, version));
+        if entry.key != key {
+            *entry = HighlightCache::new(key, version);
+        }
+        if entry.version != version {
+            let from_line = tab.buffer.edited_line_floor(entry.version).unwrap_or(0);
+            entry.invalidate_from(from_line);
+            entry.version = version;
+        }
+        let states = entry.states_for(&tab.buffer, language, start_line, end_line);
+        if entry.line_runs.len() > 1024 {
+            entry.line_runs.clear();
+        }
+        use std::hash::{Hash, Hasher};
         windows
             .iter()
             .map(|(line_index, start_col, window_text, _, _, _)| {
-                let mut colors = vec![palette.text; window_text.chars().count()];
                 let state = states
                     .get(line_index - start_line)
                     .cloned()
@@ -9273,32 +9299,26 @@ impl NoteApp {
                 } else {
                     (window_text.as_str(), *start_col)
                 };
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                source.hash(&mut hasher);
+                let text_hash = hasher.finish();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                state.hash(&mut hasher);
+                let cache_key = (*line_index, text_hash, hasher.finish(), base_col);
+                if let Some(runs) = entry.line_runs.get(&cache_key) {
+                    return runs.clone();
+                }
                 let (tokens, _) = sagamicode_syntax::highlight_line(language, source, &state);
-                // トークンは隙間なく行を覆うので、文字位置は累積で追える
-                // （バイト→文字の対応表を作らない）。
+                let mut runs = Vec::with_capacity(tokens.len());
                 let mut char_pos = base_col;
                 for token in tokens {
                     let token_chars = source[token.range.clone()].chars().count();
-                    let token_start = char_pos;
-                    let token_end = char_pos + token_chars;
-                    char_pos = token_end;
-                    if token_end <= *start_col {
-                        continue;
-                    }
-                    if token_start >= start_col + colors.len() {
-                        break;
-                    }
-                    let color = token_color(token.kind, dark, palette);
-                    if color == palette.text {
-                        continue;
-                    }
-                    let from = token_start.max(*start_col) - start_col;
-                    let to = (token_end - start_col).min(colors.len());
-                    for slot in colors.iter_mut().take(to).skip(from) {
-                        *slot = color;
-                    }
+                    runs.push((char_pos, char_pos + token_chars, token.kind));
+                    char_pos += token_chars;
                 }
-                colors
+                let runs = Rc::new(runs);
+                entry.line_runs.insert(cache_key, runs.clone());
+                runs
             })
             .collect()
     }
@@ -9354,7 +9374,7 @@ impl NoteApp {
                 })
                 .collect()
         };
-        let line_colors = self.highlight_colors(&windows, palette);
+        let line_runs = self.highlight_runs(&windows);
 
         // インデントガイド（VSCode風の縦線）。表示行の前後少しだけ
         // 走査して、インデント単位の推定と空行のインデント補完を行う。
@@ -9503,48 +9523,96 @@ impl NoteApp {
         };
 
         let mut lines = div().flex().flex_col().w_full();
+        // インデントガイドは行ごとのdivにせず、後で1枚のcanvasに描く
+        // （表示行×ガイド数の要素が毎フレーム作られていたため）。
+        // (テキスト領域基準x px, 表示行番号, アクティブか)
+        let mut guide_segments: Vec<(f32, usize, bool)> = Vec::new();
         for (
             window_index,
             (line_index, col_offset, window_text, reached_end, skipped_width, segment_index),
         ) in windows.into_iter().enumerate()
         {
-            let colors = &line_colors[window_index];
-            let chars: Vec<char> = window_text.chars().collect();
-            let col_offset = col_offset;
-            // セグメント分割: 選択・変換中・カーソル位置
+            let runs = &line_runs[window_index];
+            let char_count = window_text.chars().count();
+            let line_end_col = col_offset + char_count;
+            // セグメント分割: トークンランと選択・変換中範囲の境界で切る。
+            // 文字単位で走査せず、境界区間ごとに文字列を切り出す
             // (text, selected, marked, color)
-            let mut segments: Vec<(String, bool, bool, u32)> = Vec::new();
-            let mut current = String::new();
-            let mut current_state = (false, false, palette.text);
-            let push_segment = |segments: &mut Vec<(String, bool, bool, u32)>,
-                                current: &mut String,
-                                state: (bool, bool, u32)| {
-                if !current.is_empty() {
-                    segments.push((std::mem::take(current), state.0, state.1, state.2));
+            let clip_range = |range: Option<(Pos, Pos)>| -> Option<(usize, usize)> {
+                let (start, end) = range?;
+                if end.line < line_index || start.line > line_index {
+                    return None;
                 }
-            };
-            for (index, ch) in chars.iter().enumerate() {
-                let col = col_offset + index;
-                let pos = Pos {
-                    line: line_index,
-                    col,
+                let from = if start.line == line_index {
+                    start.col
+                } else {
+                    col_offset
                 };
-                let selected = selection.is_some_and(|(start, end)| pos >= start && pos < end);
-                let marked = marked_pos.is_some_and(|(start, end)| pos >= start && pos < end);
-                let state = (
-                    selected,
-                    marked,
-                    colors.get(index).copied().unwrap_or(palette.text),
-                );
-                if state != current_state {
-                    push_segment(&mut segments, &mut current, current_state);
-                    current_state = state;
+                let to = if end.line == line_index {
+                    end.col
+                } else {
+                    line_end_col
+                };
+                let from = from.clamp(col_offset, line_end_col);
+                let to = to.clamp(col_offset, line_end_col);
+                (from < to).then_some((from, to))
+            };
+            let selected_range = clip_range(selection);
+            let marked_range = clip_range(marked_pos);
+            let mut boundaries: Vec<usize> = vec![col_offset, line_end_col];
+            for (from, to, _) in runs.iter() {
+                if *to > col_offset && *from < line_end_col {
+                    boundaries.push((*from).clamp(col_offset, line_end_col));
+                    boundaries.push((*to).clamp(col_offset, line_end_col));
                 }
-                current.push(*ch);
             }
-            push_segment(&mut segments, &mut current, current_state);
+            for range in [selected_range, marked_range].into_iter().flatten() {
+                boundaries.push(range.0);
+                boundaries.push(range.1);
+            }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            // 文字列→バイト位置（境界列だけ引く）
+            let byte_offsets: Vec<usize> = window_text
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(window_text.len()))
+                .collect();
+            let dark = self.config.dark;
+            // (開始列, 終了列, 選択, 変換中, 色)。文字列は切り出さず
+            // 描画時に窓テキストから借用する（確保を減らすため）
+            let mut segments: Vec<(usize, usize, bool, bool, u32)> = Vec::new();
+            let mut run_index = 0usize;
+            for pair in boundaries.windows(2) {
+                let (from, to) = (pair[0], pair[1]);
+                if from >= to {
+                    continue;
+                }
+                while run_index < runs.len() && runs[run_index].1 <= from {
+                    run_index += 1;
+                }
+                let color = match runs.get(run_index) {
+                    Some((run_from, run_to, kind)) if *run_from <= from && from < *run_to => {
+                        token_color(*kind, dark, palette)
+                    }
+                    _ => palette.text,
+                };
+                let selected =
+                    selected_range.is_some_and(|(start, end)| from >= start && from < end);
+                let marked = marked_range.is_some_and(|(start, end)| from >= start && from < end);
+                match segments.last_mut() {
+                    Some((_, last_to, last_selected, last_marked, last_color))
+                        if *last_to == from
+                            && *last_selected == selected
+                            && *last_marked == marked
+                            && *last_color == color =>
+                    {
+                        *last_to = to;
+                    }
+                    _ => segments.push((from, to, selected, marked, color)),
+                }
+            }
             // 行末まで選択が続く場合は改行分も色付け
-            let line_end_col = col_offset + chars.len();
             let newline_selected = reached_end
                 && selection.is_some_and(|(start, end)| {
                     Pos {
@@ -9594,20 +9662,15 @@ impl NoteApp {
                 .text_size(px(font_size))
                 .line_height(px(line_height))
                 .text_color(rgb(palette.text));
-            // インデントガイドをテキストの下に絶対配置で描く。
-            // 窓テキストは行頭から skipped_width 単位の位置から始まるので、
-            // ガイドの text_row 内 x は (x_units - skipped_width) 基準にする。
-            // これに ml（shift_px）を足すと画面上は
-            // (x_units - scroll_col) 単位の位置になり、文字と一緒に動く。
-            // skipped_width を引かないと横スクロール時に左端へ残ってしまう。
-            // 折り返し時は skipped_width=0・shift_px=0 で従来どおり。
+            // インデントガイドの位置を集める（描画はcanvasで一括）。
+            // 画面上のxは (x_units - scroll_col) 単位で、文字と一緒に動く。
+            // 折り返し時は scroll_col=0 で従来どおり。
             // 折り返しの2行目以降も同じ位置に描いて縦線を継続させる。
             if let Some(guides) = &guides {
                 let indent = guides.effective.get(&line_index).copied().unwrap_or(0.0);
                 for x_units in indent_guide_positions(indent, guides.unit) {
-                    let x_px = (x_units - skipped_width) * half_px;
-                    // クリップ領域内での画面上の x でカリングする
-                    let screen_x_px = x_px + shift_px;
+                    let scroll_units = if wrap { 0.0 } else { tab.scroll_col as f32 };
+                    let screen_x_px = (x_units - scroll_units) * half_px;
                     if screen_x_px < -1.0 {
                         continue;
                     }
@@ -9619,23 +9682,25 @@ impl NoteApp {
                             && line_index >= start
                             && line_index <= end
                     });
-                    text_row = text_row.child(
-                        div()
-                            .absolute()
-                            .left(px(x_px))
-                            .top(px(0.0))
-                            .w(px(1.0))
-                            .h(px(line_height))
-                            .bg(rgb(if is_active {
-                                palette.indent_guide_active
-                            } else {
-                                palette.indent_guide
-                            })),
-                    );
+                    guide_segments.push((screen_x_px, window_index, is_active));
                 }
             }
             if !segments.is_empty() {
-                text_row = text_row.child(styled_line_div(segments, palette));
+                text_row = text_row.child(styled_line_div(
+                    segments
+                        .iter()
+                        .map(|(from, to, selected, marked, color)| {
+                            (
+                                &window_text[byte_offsets[from - col_offset]
+                                    ..byte_offsets[to - col_offset]],
+                                *selected,
+                                *marked,
+                                *color,
+                            )
+                        })
+                        .collect(),
+                    palette,
+                ));
             }
             if newline_selected {
                 text_row = text_row.child(
@@ -9646,7 +9711,7 @@ impl NoteApp {
                         .bg(rgb(palette.selection)),
                 );
             }
-            if chars.is_empty() && reached_end && col_offset == 0 && !is_cursor_line {
+            if char_count == 0 && reached_end && col_offset == 0 && !is_cursor_line {
                 text_row = text_row.child(div().h(px(line_height)).child(" "));
             }
             // カーソルはレイアウト幅を持たないオーバーレイで描く。
@@ -9762,6 +9827,41 @@ impl NoteApp {
                         .text_sm()
                         .text_color(rgb(palette.muted))
                         .child(t("common.loading")),
+                )
+            })
+            .when(!tab.loading && !guide_segments.is_empty(), |el| {
+                let guide_color = palette.indent_guide;
+                let guide_active_color = palette.indent_guide_active;
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let origin_x = f32::from(bounds.origin.x) + gutter_width;
+                            // エディタの pt_1 分だけ行が下がる
+                            let origin_y = f32::from(bounds.origin.y) + 4.0;
+                            for (x_px, row, is_active) in &guide_segments {
+                                window.paint_quad(gpui::fill(
+                                    Bounds {
+                                        origin: point(
+                                            px(origin_x + x_px),
+                                            px(origin_y + *row as f32 * line_height),
+                                        ),
+                                        size: size(px(1.0), px(line_height)),
+                                    },
+                                    gpui::rgba(
+                                        ((if *is_active {
+                                            guide_active_color
+                                        } else {
+                                            guide_color
+                                        }) << 8)
+                                            | 0xff,
+                                    ),
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
             })
             .when(!tab.loading, |el| el.child(lines))
@@ -10030,73 +10130,98 @@ impl NoteApp {
                         let font_bits = font_size.to_bits();
                         // 行ごとに内容ハッシュでシェイプ結果を再利用する。
                         // 編集で変わった行だけ再シェイプする。
-                        let shaped_lines: Vec<Option<gpui::ShapedLine>> = {
+                        let shaped_lines: Rc<Vec<Option<gpui::ShapedLine>>> = {
                             let mut cache = shaped_cell.borrow_mut();
                             let entry = cache.get_or_insert_with(|| MinimapShaped {
                                 font_bits,
                                 text_color,
                                 lines: Vec::new(),
+                                out: None,
                             });
-                            if entry.font_bits != font_bits || entry.text_color != text_color {
-                                entry.font_bits = font_bits;
-                                entry.text_color = text_color;
-                                entry.lines.clear();
-                            }
-                            entry.lines.resize_with(data.rows.len(), || None);
-                            let font = editor_font();
-                            let mut out = Vec::with_capacity(data.rows.len());
-                            for (index, row) in data.rows.iter().enumerate() {
-                                if row.text.is_empty() {
-                                    entry.lines[index] = None;
-                                    out.push(None);
-                                    continue;
+                            // データ・フォント・色が前フレームと同じなら、
+                            // 全行のハッシュ計算とcloneをせずそのまま使う
+                            if let Some((cached_data, cached_font, cached_color, out)) = &entry.out
+                                && Rc::ptr_eq(cached_data, &data)
+                                && *cached_font == font_bits
+                                && *cached_color == text_color
+                            {
+                                out.clone()
+                            } else {
+                                if entry.font_bits != font_bits || entry.text_color != text_color {
+                                    entry.font_bits = font_bits;
+                                    entry.text_color = text_color;
+                                    entry.lines.clear();
                                 }
-                                let hash = minimap_row_hash(row);
-                                let hit = entry.lines[index]
-                                    .as_ref()
-                                    .is_some_and(|(cached, _)| *cached == hash);
-                                if !hit {
-                                    let runs: Vec<TextRun> = row
-                                        .runs
-                                        .iter()
-                                        .map(|run| TextRun {
-                                            len: run.len as usize,
-                                            font: font.clone(),
-                                            color: gpui::rgba(
-                                                (run.color << 8)
-                                                    | if run.color == text_color {
-                                                        0xa6
-                                                    } else {
-                                                        0xf2
-                                                    },
-                                            )
-                                            .into(),
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        })
-                                        .collect();
-                                    let shaped = window.text_system().shape_line(
-                                        SharedString::from(row.text.to_string()),
-                                        px(font_size),
-                                        &runs,
-                                        None,
-                                    );
-                                    entry.lines[index] = Some((hash, shaped));
-                                }
-                                out.push(
-                                    entry.lines[index]
+                                entry.lines.resize_with(data.rows.len(), || None);
+                                let font = editor_font();
+                                let mut out = Vec::with_capacity(data.rows.len());
+                                for (index, row) in data.rows.iter().enumerate() {
+                                    if row.text.is_empty() {
+                                        entry.lines[index] = None;
+                                        out.push(None);
+                                        continue;
+                                    }
+                                    let hash = minimap_row_hash(row);
+                                    let hit = entry.lines[index]
                                         .as_ref()
-                                        .map(|(_, shaped)| shaped.clone()),
-                                );
+                                        .is_some_and(|(cached, _)| *cached == hash);
+                                    if !hit {
+                                        let runs: Vec<TextRun> = row
+                                            .runs
+                                            .iter()
+                                            .map(|run| TextRun {
+                                                len: run.len as usize,
+                                                font: font.clone(),
+                                                color: gpui::rgba(
+                                                    (run.color << 8)
+                                                        | if run.color == text_color {
+                                                            0xa6
+                                                        } else {
+                                                            0xf2
+                                                        },
+                                                )
+                                                .into(),
+                                                background_color: None,
+                                                underline: None,
+                                                strikethrough: None,
+                                            })
+                                            .collect();
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(row.text.to_string()),
+                                            px(font_size),
+                                            &runs,
+                                            None,
+                                        );
+                                        entry.lines[index] = Some((hash, shaped));
+                                    }
+                                    out.push(
+                                        entry.lines[index]
+                                            .as_ref()
+                                            .map(|(_, shaped)| shaped.clone()),
+                                    );
+                                }
+                                let out = Rc::new(out);
+                                entry.out =
+                                    Some((data.clone(), font_bits, text_color, out.clone()));
+                                out
                             }
-                            out
                         };
+                        // 行間隔が2px未満のときは同じピクセル帯に重なる行を
+                        // 間引く（最大900行×2ペインのpaintが重かったため。
+                        // 見た目は帯の濃さがほぼ変わらない範囲）。
+                        let mut last_paint_bucket = i32::MIN;
                         for (row, shaped) in data.rows.iter().zip(shaped_lines.iter()) {
                             let Some(shaped) = shaped else { continue };
                             let y = origin_y + minimap::line_to_y(row.line, total, height);
                             if y > origin_y + height {
                                 break;
+                            }
+                            if row_spacing < 2.0 {
+                                let bucket = ((y - origin_y) / 2.0) as i32;
+                                if bucket == last_paint_bucket {
+                                    continue;
+                                }
+                                last_paint_bucket = bucket;
                             }
                             // グリフが行の中心に来るよう縦位置を合わせる
                             let text_y = y - (font_size - row_spacing).max(0.0) / 2.0;
@@ -10745,7 +10870,7 @@ fn token_color(kind: sagamicode_syntax::TokenKind, dark: bool, palette: Palette)
 /// セグメントごとに別要素にすると、要素幅のピクセル丸めが積み重なって
 /// 文字間隔があいて見えるため、行全体を1回でシェイプする。
 /// `segments` は (text, selected, marked, color) の並び。
-fn styled_line_div(segments: Vec<(String, bool, bool, u32)>, palette: Palette) -> impl IntoElement {
+fn styled_line_div(segments: Vec<(&str, bool, bool, u32)>, palette: Palette) -> impl IntoElement {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(segments.len());
     for (segment, selected, marked, color) in segments {
@@ -10761,7 +10886,7 @@ fn styled_line_div(segments: Vec<(String, bool, bool, u32)>, palette: Palette) -
             }),
             strikethrough: None,
         });
-        text.push_str(&segment);
+        text.push_str(segment);
     }
     div()
         .whitespace_nowrap()
