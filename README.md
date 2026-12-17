@@ -1,6 +1,6 @@
 # SagamiCode
 
-**日本語** | [English](README_en.md)
+**日本語** | [English](README.en.md)
 
 <p align="center">
   <!-- TODO: スクリーンショットを img/screenshot.png に置く -->
@@ -50,6 +50,8 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 
 - **Linux版**：`SagamiCode-vX.Y.Z-linux-x64.tar.gz` を展開して `sagami-code` を実行してください（要：Wayland または X11、Vulkan対応GPU/ドライバ）
 - **macOS版**（Apple Silicon）：`SagamiCode-vX.Y.Z-macos-arm64.dmg` を開き、SagamiCode を Applications へドラッグしてください。署名・公証はしていないため、初回起動時は右クリック→「開く」で許可が必要です
+
+- **macOS版について**：GitHub ActionsのmacOSランナーが混雑しているため、リリースによってはmacOS版（.dmg）の公開が遅れる、またはそのバージョンでは添付されない場合があります。その場合は次回リリースでまとめて公開します
 
 - 対応OS：Windows 10 / 11（64bit）、Linux（x64）、macOS 11以降（Apple Silicon）
 - git 連動機能を使う場合は git が必要です（Windows では [Git for Windows](https://gitforwindows.org/)。無くてもメモ帳としては使えます）
