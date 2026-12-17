@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.1.1
+- MacOS, Linux対応
+
 ## v0.1.0
 
 初回リリース。
