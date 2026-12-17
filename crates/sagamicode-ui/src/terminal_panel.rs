@@ -1012,6 +1012,12 @@ impl NoteApp {
             self.spawn_terminal_session(cx);
         }
         let was_terminal = self.target == FocusTarget::Terminal;
+        if !was_terminal {
+            // 他の入力欄の変換中状態を持ち込むと、on_key の
+            // marked ガードで矢印・コピー等が全部止まってしまう
+            self.marked_utf16 = None;
+            self.terminal.marked = None;
+        }
         self.target = FocusTarget::Terminal;
         self.reset_caret_blink();
         if let Some(session) = self.terminal.session_mut() {
@@ -1740,13 +1746,25 @@ impl NoteApp {
         self.reset_caret_blink();
     }
 
-    /// 選択範囲をクリップボードへコピーする。
-    fn terminal_copy(&mut self, cx: &mut Context<Self>) {
+    /// 選択範囲をクリップボードへコピーする。コピーできたら true。
+    fn terminal_copy(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.terminal.session().and_then(selection_text);
         if let Some(text) = text
             && !text.is_empty()
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.status = t("terminal.copied").to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 選択を解除する。
+    fn terminal_clear_selection(&mut self) {
+        if let Some(session) = self.terminal.session_mut() {
+            session.selection = None;
+            session.selecting = false;
         }
     }
 
@@ -1927,22 +1945,38 @@ impl NoteApp {
             return;
         }
         // コマンドパレットだけはアプリのショートカットとして残す
-        if ctrl && shift && key == "p" {
+        // （Shift併用で key が大文字になる環境もあるため大小無視）
+        if ctrl && shift && key.eq_ignore_ascii_case("p") {
             self.open_palette(crate::palette::PaletteMode::Command, cx);
             cx.notify();
             return;
         }
-        if (ctrl && shift && key == "c") || (ctrl && key == "insert") {
+        if (ctrl && shift && key.eq_ignore_ascii_case("c")) || (ctrl && key == "insert") {
             self.terminal_copy(cx);
             cx.notify();
             return;
         }
-        if (ctrl && shift && key == "v") || (shift && key == "insert") {
+        // Ctrl+C は選択があればコピー（Windows Terminal 方式）。
+        // コピー後は選択を解除し、もう一度 Ctrl+C で割り込みに戻る。
+        if ctrl
+            && !shift
+            && key.eq_ignore_ascii_case("c")
+            && self
+                .terminal
+                .session()
+                .is_some_and(|session| session.selection.is_some())
+            && self.terminal_copy(cx)
+        {
+            self.terminal_clear_selection();
+            cx.notify();
+            return;
+        }
+        if (ctrl && shift && key.eq_ignore_ascii_case("v")) || (shift && key == "insert") {
             self.terminal_paste(cx);
             cx.notify();
             return;
         }
-        if ctrl && shift && key == "a" {
+        if ctrl && shift && key.eq_ignore_ascii_case("a") {
             self.terminal_select_all();
             cx.notify();
             return;
@@ -1966,6 +2000,31 @@ impl NoteApp {
                 return;
             }
             _ => {}
+        }
+        // Shift+上下／PageUp／PageDown はスクロールバック移動
+        // （素の矢印はシェルの履歴移動としてそのまま送る）
+        if shift
+            && !ctrl
+            && matches!(key, "up" | "down" | "pageup" | "pagedown")
+            && self
+                .terminal
+                .session()
+                .is_some_and(|session| !session.term.is_alt_screen())
+        {
+            if let Some(session) = self.terminal.session_mut() {
+                let page = session.term.rows().saturating_sub(1).max(1) as isize;
+                let delta = match key {
+                    "up" => 1,
+                    "down" => -1,
+                    "pageup" => page,
+                    _ => -page,
+                };
+                let next = session.effective_scroll_offset() as isize + delta;
+                session.scroll_offset =
+                    next.clamp(0, session.term.scrollback_len() as isize) as usize;
+            }
+            cx.notify();
+            return;
         }
         let app_cursor = self
             .terminal
@@ -2101,8 +2160,11 @@ impl NoteApp {
             cx.notify();
             return;
         }
-        // マウスレポート有効時はアプリへ渡す（Shiftで通常操作へ回す）
+        // マウスレポート有効時はアプリへ渡す（Shiftで通常操作へ回す）。
+        // 右クリックだけは常に通常操作にし、TUI中でもコピーメニューへ
+        // 到達できるようにする（Windows Terminal と同じ扱い）。
         if self.mouse_reporting_active()
+            && event.button != MouseButton::Right
             && !event.modifiers.shift
             && let Some((col, row)) = self.terminal_grid_cell_for_point(event.position)
             && let Some(button) = Self::term_mouse_button(event.button)
@@ -2122,6 +2184,20 @@ impl NoteApp {
             MouseButton::Right => {
                 self.terminal.marked = None;
                 self.marked_utf16 = None;
+                // 選択がある右クリックはコピーして選択解除
+                // （Windows Terminal／コマンドプロンプトの簡易編集方式）。
+                // 選択がなければメニューを出す。
+                if self
+                    .terminal
+                    .session()
+                    .is_some_and(|session| session.selection.is_some())
+                    && self.terminal_copy(cx)
+                {
+                    self.terminal_clear_selection();
+                    self.terminal.context_menu = None;
+                    cx.notify();
+                    return;
+                }
                 // 常時ペーストはやめ、メニューを出す
                 let bounds = self.terminal.bounds.get();
                 let x = f32::from(event.position.x - bounds.origin.x).max(0.0);
@@ -2138,8 +2214,14 @@ impl NoteApp {
                 if let Some(cell) = self.terminal_cell_for_point(event.position)
                     && let Some(session) = self.terminal.session_mut()
                 {
-                    session.selection = Some((cell, cell));
-                    session.selecting = true;
+                    if event.click_count >= 2 {
+                        // ダブルクリックで単語選択
+                        session.selection = Some(word_selection(session, cell));
+                        session.selecting = false;
+                    } else {
+                        session.selection = Some((cell, cell));
+                        session.selecting = true;
+                    }
                 }
             }
             MouseButton::Middle => {
@@ -2515,6 +2597,31 @@ fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(text))
 }
 
+/// ダブルクリック位置の単語範囲（空白で区切る。空白上ならそのセルだけ）。
+fn word_selection(session: &TermSession, cell: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    let (line, col) = cell;
+    let Some(cells) = session.term.line(line) else {
+        return (cell, cell);
+    };
+    let is_word = |index: usize| {
+        cells
+            .get(index)
+            .is_some_and(|c| c.width != 0 && !c.is_blank())
+    };
+    if !is_word(col) {
+        return (cell, cell);
+    }
+    let mut start = col;
+    while start > 0 && is_word(start - 1) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < cells.len() && is_word(end + 1) {
+        end += 1;
+    }
+    ((line, start), (line, end))
+}
+
 /// 選択範囲のテキスト（行末の空白は落とし、改行でつなぐ）。
 fn selection_text(session: &TermSession) -> Option<String> {
     let (a, b) = session.selection?;
@@ -2605,10 +2712,11 @@ fn encode_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
     };
 
     match key {
-        "up" => return Some(csi(b'A')),
-        "down" => return Some(csi(b'B')),
-        "right" => return Some(csi(b'C')),
-        "left" => return Some(csi(b'D')),
+        // プラットフォームにより "arrowup" 形式で届く場合にも対応する
+        "up" | "arrowup" => return Some(csi(b'A')),
+        "down" | "arrowdown" => return Some(csi(b'B')),
+        "right" | "arrowright" => return Some(csi(b'C')),
+        "left" | "arrowleft" => return Some(csi(b'D')),
         "home" => return Some(csi(b'H')),
         "end" => return Some(csi(b'F')),
         "delete" => return Some(csi_tilde(3)),
@@ -3580,6 +3688,21 @@ impl NoteApp {
             .flex()
             .flex_col()
             .overflow_hidden()
+            // ヘッダーの空き等、パネル内どこをクリックしても
+            // ターミナルへフォーカスする（矢印・コピーがエディタ側に
+            // 食われないように。ボタン類は stop_propagation 済み）
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.target != FocusTarget::Terminal {
+                        this.marked_utf16 = None;
+                        this.terminal.marked = None;
+                        this.target = FocusTarget::Terminal;
+                        this.reset_caret_blink();
+                        cx.notify();
+                    }
+                }),
+            )
             .bg(rgb(palette.panel))
             .border_t_1()
             .border_color(rgb(palette.border))
@@ -3987,6 +4110,36 @@ mod tests {
             encode_key(&key_event("home", false, false, false), true),
             Some(b"\x1bOH".to_vec())
         );
+    }
+
+    #[test]
+    fn encode_arrow_alternative_names() {
+        for (key, expected) in [
+            ("arrowup", b"\x1b[A".as_slice()),
+            ("arrowdown", b"\x1b[B".as_slice()),
+            ("arrowright", b"\x1b[C".as_slice()),
+            ("arrowleft", b"\x1b[D".as_slice()),
+            ("home", b"\x1b[H".as_slice()),
+            ("end", b"\x1b[F".as_slice()),
+        ] {
+            assert_eq!(
+                encode_key(&key_event(key, false, false, false), false),
+                Some(expected.to_vec()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_selection_picks_word() {
+        let mut session = make_session(1, 1, "sh".to_string(), 20, 3, None, None, None, None);
+        session.term.feed(b"echo hello world");
+        let line = session.view_start_line();
+        assert_eq!(word_selection(&session, (line, 7)), ((line, 5), (line, 9)));
+        // 空白上はそのセルだけ
+        assert_eq!(word_selection(&session, (line, 4)), ((line, 4), (line, 4)));
+        session.selection = Some(word_selection(&session, (line, 12)));
+        assert_eq!(selection_text(&session).unwrap(), "world");
     }
 
     #[test]

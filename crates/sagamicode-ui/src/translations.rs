@@ -173,6 +173,7 @@ const JA: Table = &[
         "terminal.clipboard_set",
         "ターミナルがクリップボードを設定しました",
     ),
+    ("terminal.copied", "コピーしました"),
     ("settings.terminal_shell", "ターミナルのシェル"),
     (
         "settings.terminal_shell_desc",
@@ -1350,6 +1351,7 @@ const EN: Table = &[
         "Restart this running terminal? Its process will be terminated.",
     ),
     ("terminal.clipboard_set", "The terminal set the clipboard"),
+    ("terminal.copied", "Copied"),
     ("settings.terminal_shell", "Terminal shell"),
     (
         "settings.terminal_shell_desc",
@@ -2437,6 +2439,7 @@ const ZH_CN: Table = &[
         "要重新启动正在运行的终端吗？其进程也会被终止。",
     ),
     ("terminal.clipboard_set", "终端已设置剪贴板"),
+    ("terminal.copied", "已复制"),
     ("settings.terminal_shell", "终端 shell"),
     (
         "settings.terminal_shell_desc",
@@ -3368,6 +3371,7 @@ const KO: Table = &[
         "실행 중인 터미널을 다시 시작할까요? 프로세스도 종료됩니다.",
     ),
     ("terminal.clipboard_set", "터미널이 클립보드를 설정했습니다"),
+    ("terminal.copied", "복사했습니다"),
     ("settings.terminal_shell", "터미널 셸"),
     (
         "settings.terminal_shell_desc",
