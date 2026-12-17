@@ -1160,6 +1160,12 @@ struct NoteApp {
     settings_scroll: gpui::ScrollHandle,
     /// 過去版プレビューのスクロール位置（スクロールバー表示用）
     commit_preview_scroll: gpui::ScrollHandle,
+    /// ドロップダウンメニューのスクロール位置（表示メニュー等の長いメニュー用）
+    menu_scroll: gpui::ScrollHandle,
+    /// menu_scroll が属するメニュー（開閉・切替で先頭へ戻す判定用）
+    menu_scroll_kind: Option<MenuKind>,
+    /// タブ右クリックメニューのスクロール位置
+    tab_menu_scroll: gpui::ScrollHandle,
     /// スクロールバーのつまみをドラッグ中か
     scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
     /// Markdownパース結果キャッシュ（ペインごと。バッファID・版番号・パス・タイトルで判定）
@@ -1417,6 +1423,9 @@ impl NoteApp {
             history_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
             commit_preview_scroll: gpui::ScrollHandle::new(),
+            menu_scroll: gpui::ScrollHandle::new(),
+            menu_scroll_kind: None,
+            tab_menu_scroll: gpui::ScrollHandle::new(),
             scrollbar_drag: None,
             md_cache: std::cell::RefCell::new([None, None]),
             scm: None,
@@ -9093,33 +9102,45 @@ impl NoteApp {
                     .clamp(8.0, (self.viewport_width - 288.0).max(8.0))
             }
         };
-        let mut menu = div()
-            .absolute()
-            .top(px(34.0))
-            .left(px(menu_x))
-            .w(px(280.0))
-            .p_1()
-            .rounded_lg()
-            .bg(rgb(palette.menu))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .shadow_lg()
+        // 長いメニュー（表示メニュー等）はウィンドウ内に収まる高さで
+        // 打ち切り、ホイール＋薄いスクロールバーでスクロールさせる。
+        // 項目1行は固定28px、区切り線は my_1×2＋1px（高さ見積もりを実寸に合わせる）。
+        let content_height: f32 = items
+            .iter()
+            .map(|item| if item.is_some() { 28.0 } else { 9.0 })
+            .sum::<f32>()
+            + 8.0; // 外側 p_1 の上下
+        let max_height = scrollbar::menu_max_height(self.viewport_height, 34.0);
+        let menu_height = content_height.min(max_height);
+        let scrollable = content_height > max_height + 0.5;
+        // スクロール専用div > 内側flex列（子はshrink禁止）。
+        // スクロールバーの下にショートカット表示が隠れないよう、
+        // スクロールするときだけ右に余白を足す。
+        let mut list = div()
             .flex()
             .flex_col()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .when(scrollable, |el| el.pr(px(10.0)));
         for (index, item) in items.into_iter().enumerate() {
             match item {
                 None => {
-                    menu = menu.child(div().my_1().mx_2().h(px(1.0)).bg(rgb(palette.border)));
+                    list = list.child(
+                        div()
+                            .flex_shrink_0()
+                            .my_1()
+                            .mx_2()
+                            .h(px(1.0))
+                            .bg(rgb(palette.border)),
+                    );
                 }
                 Some((label, shortcut, checked, action)) => {
-                    menu = menu.child(
+                    list = list.child(
                         div()
                             .id(gpui::SharedString::from(format!("menu-{index}")))
                             .flex()
                             .flex_row()
                             .items_center()
+                            .flex_shrink_0()
+                            .h(px(28.0))
                             .gap_2()
                             .px_2()
                             .py_1()
@@ -9149,6 +9170,7 @@ impl NoteApp {
                             .child(div().flex_1().min_w_0().truncate().child(label))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(rgb(palette.muted))
                                     .child(shortcut),
@@ -9157,6 +9179,45 @@ impl NoteApp {
                 }
             }
         }
+        let menu = div()
+            .absolute()
+            .top(px(34.0))
+            .left(px(menu_x))
+            .w(px(280.0))
+            .h(px(menu_height))
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(palette.menu))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("menu-scroll")
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .track_scroll(&self.menu_scroll)
+                            .child(list),
+                    )
+                    .child(scrollbar::render_bar(
+                        self,
+                        scrollbar::ScrollTarget::Menu,
+                        scrollbar::handle_geom(&self.menu_scroll),
+                        palette,
+                        cx,
+                    )),
+            );
         div()
             .absolute()
             .inset_0()
@@ -11318,6 +11379,20 @@ impl Render for NoteApp {
         }
         self.viewport_height = f32::from(window.viewport_size().height);
         self.viewport_width = f32::from(window.viewport_size().width);
+        // メニューを開く／切り替えるたびにスクロールを先頭へ戻す
+        // （前回の表示メニューの途中から開かないように）
+        if self.open_menu != self.menu_scroll_kind {
+            self.menu_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.menu_scroll_kind = self.open_menu;
+        }
+        if self.tab_context.is_none() {
+            self.tab_menu_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        if self.explorer.context.is_none() {
+            self.explorer
+                .context_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
         self.sync_window_state(window);
         // ペイン状態を整え、複製タブ同士の編集を同期してから描く
         self.normalize_panes();

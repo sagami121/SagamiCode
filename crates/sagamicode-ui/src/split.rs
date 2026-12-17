@@ -22,7 +22,8 @@
 
 use crate::translations::t;
 use crate::{
-    DiffTabState, MdMode, NoteApp, Palette, Tab, anim, image_tab, next_tab_id, preview, ui,
+    DiffTabState, MdMode, NoteApp, Palette, Tab, anim, image_tab, next_tab_id, preview, scrollbar,
+    ui,
 };
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Styled, div,
@@ -710,27 +711,22 @@ impl NoteApp {
         let menu_x = f32::from(position.x)
             .min((self.viewport_width - 248.0).max(0.0))
             .max(0.0);
-        let menu_height = 32.0 + items.len() as f32 * 30.0;
+        // 低いウィンドウでもはみ出さないよう高さに上限を付け、
+        // 超えた分はスクロールさせる（ドロップダウンと同じ形）。
+        let content_height = 32.0 + items.len() as f32 * 28.0;
+        let menu_height = content_height.min(scrollbar::menu_max_height(self.viewport_height, 8.0));
+        let scrollable = content_height > menu_height + 0.5;
         let menu_y = f32::from(position.y)
             .min((self.viewport_height - menu_height - 8.0).max(0.0))
             .max(0.0);
-        let mut menu = div()
-            .absolute()
-            .left(px(menu_x))
-            .top(px(menu_y))
-            .w(px(240.0))
-            .p_1()
-            .rounded_lg()
-            .bg(rgb(palette.menu))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .shadow_lg()
+        let mut list = div()
             .flex()
             .flex_col()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(scrollable, |el| el.pr(px(10.0)))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .h(px(24.0))
                     .px_2()
                     .py_1()
                     .text_xs()
@@ -739,9 +735,11 @@ impl NoteApp {
                     .child(title),
             );
         for (label, action) in items {
-            menu = menu.child(
+            list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("tab-menu-{action}")))
+                    .flex_shrink_0()
+                    .h(px(28.0))
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -772,6 +770,45 @@ impl NoteApp {
                     .child(label),
             );
         }
+        let menu = div()
+            .absolute()
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(240.0))
+            .h(px(menu_height))
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(palette.menu))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("tab-menu-scroll")
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .track_scroll(&self.tab_menu_scroll)
+                            .child(list),
+                    )
+                    .child(scrollbar::render_bar(
+                        self,
+                        scrollbar::ScrollTarget::TabMenu,
+                        scrollbar::handle_geom(&self.tab_menu_scroll),
+                        palette,
+                        cx,
+                    )),
+            );
         div()
             .absolute()
             .inset_0()

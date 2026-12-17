@@ -39,6 +39,12 @@ pub enum ScrollTarget {
     Settings,
     CommitPreview,
     Terminal,
+    /// メニューバーのドロップダウン（ファイル／編集／表示／GitHub）
+    Menu,
+    /// タブ右クリックメニュー
+    TabMenu,
+    /// エクスプローラー右クリックメニュー
+    ExplorerMenu,
 }
 
 impl ScrollTarget {
@@ -53,6 +59,9 @@ impl ScrollTarget {
             ScrollTarget::Settings => "scrollbar-settings",
             ScrollTarget::CommitPreview => "scrollbar-commit-preview",
             ScrollTarget::Terminal => "scrollbar-terminal",
+            ScrollTarget::Menu => "scrollbar-menu",
+            ScrollTarget::TabMenu => "scrollbar-tab-menu",
+            ScrollTarget::ExplorerMenu => "scrollbar-explorer-menu",
         }
     }
 
@@ -285,6 +294,9 @@ impl NoteApp {
             ScrollTarget::History => Some(self.history_scroll.clone()),
             ScrollTarget::Settings => Some(self.settings_scroll.clone()),
             ScrollTarget::CommitPreview => Some(self.commit_preview_scroll.clone()),
+            ScrollTarget::Menu => Some(self.menu_scroll.clone()),
+            ScrollTarget::TabMenu => Some(self.tab_menu_scroll.clone()),
+            ScrollTarget::ExplorerMenu => Some(self.explorer.context_scroll.clone()),
         }
     }
 
@@ -404,5 +416,37 @@ impl NoteApp {
                 }
             }
         }
+    }
+}
+
+/// ドロップダウンメニューの最大高さ（px）。
+///
+/// ウィンドウ下端からはみ出さない範囲（上端 `top` から下余白8pxまで）と
+/// ウィンドウ高さの90%の小さい方。極端に低いウィンドウでも
+/// 数項目は見えるよう下限を設ける（その場合は下端に寄せる側で調整する）。
+pub fn menu_max_height(viewport_height: f32, top: f32) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 48.0;
+    }
+    let available = viewport_height - top.max(0.0) - 8.0;
+    available.min(viewport_height * 0.9).max(48.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_max_height;
+
+    #[test]
+    fn menu_max_height_fits_viewport() {
+        // 通常のウィンドウ: 高さの90%が上限（表示メニューはここでスクロール）
+        assert_eq!(menu_max_height(700.0, 34.0), 630.0);
+        // 低いウィンドウ: 下端までの残りが上限
+        assert_eq!(menu_max_height(300.0, 34.0), 258.0);
+        // メニューが下の方で開く場合も下端を超えない
+        assert_eq!(menu_max_height(700.0, 600.0), 92.0);
+        // 極端な値でも潰れない
+        assert_eq!(menu_max_height(100.0, 34.0), 58.0);
+        assert_eq!(menu_max_height(0.0, 34.0), 48.0);
+        assert_eq!(menu_max_height(f32::NAN, 34.0), 48.0);
     }
 }

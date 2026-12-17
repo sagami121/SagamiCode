@@ -83,6 +83,8 @@ pub struct ExplorerState {
     /// 削除確認中のパス
     pub delete_confirm: Option<PathBuf>,
     pub scroll: ScrollHandle,
+    /// 右クリックメニューのスクロール位置（長いメニュー用）
+    pub context_scroll: ScrollHandle,
     /// `.gitignore` 対象と判定されたパス（灰色表示）。
     ignored: HashSet<PathBuf>,
     /// ignore判定の再実行が必要か（読み込み・保存・git操作のたびに立つ）。
@@ -111,6 +113,7 @@ impl Default for ExplorerState {
             input_kind: None,
             delete_confirm: None,
             scroll: ScrollHandle::new(),
+            context_scroll: ScrollHandle::new(),
             ignored: HashSet::new(),
             ignore_dirty: false,
             ignore_loading: false,
@@ -1220,27 +1223,22 @@ pub fn render_context_menu(
     let menu_x = f32::from(position.x)
         .min((app.viewport_width - 248.0).max(0.0))
         .max(0.0);
-    let menu_height = 32.0 + items.len() as f32 * 30.0;
+    // 低いウィンドウでもはみ出さないよう高さに上限を付け、
+    // 超えた分はスクロールさせる（ドロップダウンと同じ形）。
+    let content_height = 32.0 + items.len() as f32 * 28.0;
+    let menu_height = content_height.min(scrollbar::menu_max_height(app.viewport_height, 8.0));
+    let scrollable = content_height > menu_height + 0.5;
     let menu_y = f32::from(position.y)
         .min((app.viewport_height - menu_height - 8.0).max(0.0))
         .max(0.0);
-    let mut menu = div()
-        .absolute()
-        .left(px(menu_x))
-        .top(px(menu_y))
-        .w(px(240.0))
-        .p_1()
-        .rounded_lg()
-        .bg(rgb(palette.menu))
-        .border_1()
-        .border_color(rgb(palette.border))
-        .shadow_lg()
+    let mut list = div()
         .flex()
         .flex_col()
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(scrollable, |el| el.pr(px(10.0)))
         .child(
             div()
+                .flex_shrink_0()
+                .h(px(24.0))
                 .px_2()
                 .py_1()
                 .text_xs()
@@ -1250,9 +1248,11 @@ pub fn render_context_menu(
         );
     for (index, (label, action)) in items.into_iter().enumerate() {
         let path = path.clone();
-        menu = menu.child(
+        list = list.child(
             div()
                 .id(gpui::SharedString::from(format!("explorer-menu-{index}")))
+                .flex_shrink_0()
+                .h(px(28.0))
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -1277,6 +1277,45 @@ pub fn render_context_menu(
                 .child(label),
         );
     }
+    let menu = div()
+        .absolute()
+        .left(px(menu_x))
+        .top(px(menu_y))
+        .w(px(240.0))
+        .h(px(menu_height))
+        .p_1()
+        .rounded_lg()
+        .bg(rgb(palette.menu))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("explorer-menu-scroll")
+                        .absolute()
+                        .inset_0()
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .track_scroll(&app.explorer.context_scroll)
+                        .child(list),
+                )
+                .child(scrollbar::render_bar(
+                    app,
+                    ScrollTarget::ExplorerMenu,
+                    scrollbar::handle_geom(&app.explorer.context_scroll),
+                    palette,
+                    cx,
+                )),
+        );
     div()
         .absolute()
         .inset_0()
