@@ -1,0 +1,6 @@
+[package]
+name = "sagamicode-templates"
+description = "各言語のプロジェクト雛形（外部クレート依存なし）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

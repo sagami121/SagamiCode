@@ -10,6 +10,7 @@ members = [
     "crates/sagamicode-i18n",
     "crates/sagamicode-terminal",
     "crates/sagamicode-github",
+    "crates/sagamicode-templates",
 ]
 
 [workspace.package]

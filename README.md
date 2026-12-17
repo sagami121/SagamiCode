@@ -3,6 +3,7 @@
 **日本語** | [English](README.en.md)
 
 <p align="center">
+  <!-- TODO: スクリーンショットを img/screenshot.png に置く -->
   <img src="img/screenshot.png" width="80%" alt="SagamiCode" />
 </p>
 
@@ -367,6 +368,7 @@ Cargo ワークスペースの構成は次のとおりです。
 | `crates/sagamicode-git` | git 連携（git コマンドの呼び出し。変更一覧、diff 統計、履歴グラフ、git init など） |
 | `crates/sagamicode-config` | 設定・セッション・復旧ファイル・履歴の永続化（TOML。旧 txt 形式からの移行付き） |
 | `crates/sagamicode-syntax` | シンタックスハイライトのトークナイザ（汎用。他のプロジェクトでも利用可） |
+| `crates/sagamicode-templates` | 各言語のプロジェクト雛形（汎用。他のプロジェクトでも利用可） |
 | `crates/sagamicode-i18n` | 多言語対応の汎用機構（言語検出、翻訳テーブルの参照、パラメータの埋め込み。他のプロジェクトでも利用可） |
 | `crates/sagamicode-github` | GitHub 連携（Device Flow ログイン、トークン保存、Gist、Issue / PR、アバター・画像取得） |
 | `crates/sagamicode-terminal` | ターミナルの PTY セッションと ANSI/VT エミュレーション（GPUI 非依存。他のプロジェクトでも利用可） |
