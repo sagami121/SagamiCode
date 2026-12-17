@@ -847,23 +847,21 @@ impl NoteApp {
     }
 
     /// 新規ターミナルの作業ディレクトリ:
-    /// エクスプローラーのルート → 現在ファイルのフォルダ → ホーム。
+    /// プロジェクトルート（エクスプローラーのルート、未設定なら
+    /// 保存済みルート）→ 現在ファイルのフォルダ → ホーム。
+    /// エクスプローラーを開いていない起動直後は root が未設定でも、
+    /// 保存済みルートがあればプロジェクト外ファイルのフォルダにはしない。
     fn terminal_cwd(&self) -> Option<PathBuf> {
-        if let Some(root) = &self.explorer.root
-            && root.is_dir()
-        {
-            return Some(root.clone());
-        }
-        if let Some(parent) = self.tab().path.as_ref().and_then(|p| p.parent())
-            && parent.is_dir()
-        {
-            return Some(parent.to_path_buf());
-        }
         #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE");
         #[cfg(not(windows))]
         let home = std::env::var_os("HOME");
-        home.map(PathBuf::from).filter(|p| p.is_dir())
+        choose_terminal_cwd(
+            self.explorer.root.as_deref(),
+            &self.config.explorer_root,
+            self.tab().path.as_deref().and_then(|p| p.parent()),
+            home.map(PathBuf::from),
+        )
     }
 
     /// セッションを1つ起動して追加する（失敗してもタブは作り、
@@ -2453,6 +2451,30 @@ fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 }
 
 /// OSC 7 の `file://host/path` をローカルパスへ変換する。
+/// 新規ターミナルのcwd決定（実在するディレクトリだけ採用）。
+/// プロジェクトルート最優先: エクスプローラーのルート →
+/// 保存済みルート（config）→ 現在ファイルのフォルダ → ホーム。
+fn choose_terminal_cwd(
+    explorer_root: Option<&std::path::Path>,
+    saved_root: &str,
+    file_parent: Option<&std::path::Path>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(root) = explorer_root.filter(|root| root.is_dir()) {
+        return Some(root.to_path_buf());
+    }
+    if !saved_root.is_empty() {
+        let saved = PathBuf::from(saved_root);
+        if saved.is_dir() {
+            return Some(saved);
+        }
+    }
+    if let Some(parent) = file_parent.filter(|parent| parent.is_dir()) {
+        return Some(parent.to_path_buf());
+    }
+    home.filter(|p| p.is_dir())
+}
+
 fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path = if let Some(stripped) = rest.strip_prefix("localhost") {
@@ -4094,6 +4116,46 @@ mod tests {
         session.queue_input_front(b"\x1b[I");
         let queued: Vec<u8> = session.input_queue.iter().flatten().copied().collect();
         assert_eq!(queued, b"\x1b[Ipaste");
+    }
+
+    #[test]
+    fn terminal_cwd_prefers_project_root() {
+        let base =
+            std::env::temp_dir().join(format!("sagami-code-term-cwd-test-{}", std::process::id()));
+        let root = base.join("project");
+        let outside = base.join("outside");
+        let home = base.join("home");
+        for dir in [&root, &outside, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let saved = root.to_string_lossy().into_owned();
+        // エクスプローラーのルートが最優先
+        assert_eq!(
+            choose_terminal_cwd(Some(&root), "", Some(&outside), Some(home.clone())),
+            Some(root.clone())
+        );
+        // ルート未設定（エクスプローラー未オープン）でも保存済みルート優先。
+        // プロジェクト外ファイルのフォルダにはしない
+        assert_eq!(
+            choose_terminal_cwd(None, &saved, Some(&outside), Some(home.clone())),
+            Some(root.clone())
+        );
+        // 保存済みルートが消えていればファイルのフォルダへフォールバック
+        assert_eq!(
+            choose_terminal_cwd(
+                None,
+                &base.join("missing").to_string_lossy(),
+                Some(&outside),
+                Some(home.clone())
+            ),
+            Some(outside.clone())
+        );
+        // ルートもファイルも無ければホーム
+        assert_eq!(
+            choose_terminal_cwd(None, "", None, Some(home.clone())),
+            Some(home.clone())
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
