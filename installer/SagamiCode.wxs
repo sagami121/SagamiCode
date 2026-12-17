@@ -7,7 +7,7 @@
            Version="$(var.Version)"
            UpgradeCode="B662C083-D273-41B7-8EEA-2448261304BF"
            Scope="perMachine"
-           Language="ja-JP"
+           Language="1041"
            Codepage="932"
            Compressed="yes">
 
