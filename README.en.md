@@ -4,7 +4,7 @@
 
 <p align="center">
   <!-- TODO: place a screenshot at img/screenshot.png -->
-  <img src="img/screenshot.png" width="80%" alt="SagamiCode" />
+  <img src="img/screenshot_en.png" width="80%" alt="SagamiCode" />
 </p>
 
 <p align="center">
