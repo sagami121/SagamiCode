@@ -200,7 +200,13 @@ impl Inner {
         };
         // SAFETY: 有効な master fd への TIOCSWINSZ。
         // カーネルが前景プロセスグループへ SIGWINCH を送る。
-        let rc = unsafe { libc::ioctl(self.control.as_raw_fd(), libc::TIOCSWINSZ as libc::c_ulong, &winsize) };
+        let rc = unsafe {
+            libc::ioctl(
+                self.control.as_raw_fd(),
+                libc::TIOCSWINSZ as libc::c_ulong,
+                &winsize,
+            )
+        };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
