@@ -74,7 +74,7 @@ fn process_start_time(_pid: u32) -> Option<u64> {
 }
 
 pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
-    let winsize = libc::winsize {
+    let mut winsize = libc::winsize {
         ws_row: config.rows,
         ws_col: config.cols,
         ws_xpixel: 0,
@@ -87,8 +87,8 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &winsize,
+            std::ptr::null_mut(),
+            &mut winsize,
         )
     };
     if rc != 0 {
@@ -126,7 +126,7 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) < 0 {
+            if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             // 制御端末にした後、元の fd は閉じる（0/1/2 に複製済み。
@@ -199,7 +199,7 @@ impl Inner {
         };
         // SAFETY: 有効な master fd への TIOCSWINSZ。
         // カーネルが前景プロセスグループへ SIGWINCH を送る。
-        let rc = unsafe { libc::ioctl(self.control.as_raw_fd(), libc::TIOCSWINSZ, &winsize) };
+        let rc = unsafe { libc::ioctl(self.control.as_raw_fd(), libc::TIOCSWINSZ as libc::c_ulong, &winsize) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
