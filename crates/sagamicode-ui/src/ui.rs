@@ -115,7 +115,7 @@ pub fn render_confirm(
     palette: Palette,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let (title, message, primary_label, secondary_label) = match app.confirm {
+    let (title, message, primary_label, secondary_label, show_dont_ask_again) = match app.confirm {
         Some(Confirm::CloseTab(id)) => (
             t("dialog.unsaved_title"),
             tf(
@@ -131,12 +131,14 @@ pub fn render_confirm(
             ),
             t("dialog.save"),
             Some(t("dialog.dont_save")),
+            false,
         ),
         Some(Confirm::Quit) => {
             // 未保存と実行中ターミナルの有無で文面・ボタンを出し分ける。
             // どちらか一方だけなら確認は1回で済ませる。
             let dirty = app.tabs.iter().any(|tab| tab.dirty);
-            let terminal_running = app.any_terminal_unfinished();
+            let terminal_running =
+                app.any_terminal_unfinished() && app.config.confirm_quit_with_running_terminal;
             if dirty {
                 let mut message = t("dialog.unsaved_quit").to_string();
                 if terminal_running {
@@ -148,6 +150,8 @@ pub fn render_confirm(
                     message,
                     t("dialog.save"),
                     Some(t("dialog.dont_save")),
+                    // 未保存確認はデータ損失系なので対象外
+                    false,
                 )
             } else {
                 (
@@ -155,6 +159,7 @@ pub fn render_confirm(
                     t("dialog.quit_terminal_body").to_string(),
                     t("common.quit"),
                     None,
+                    true,
                 )
             }
         }
@@ -173,6 +178,7 @@ pub fn render_confirm(
             ),
             t("dialog.reload"),
             None,
+            false,
         ),
         Some(Confirm::CommitAll(_)) => {
             let count = app
@@ -185,6 +191,7 @@ pub fn render_confirm(
                 tf("dialog.commit_all_body", &[("count", &count.to_string())]),
                 t("dialog.commit_all"),
                 None,
+                false,
             )
         }
         None => (
@@ -192,6 +199,7 @@ pub fn render_confirm(
             String::new(),
             t("dialog.save"),
             None,
+            false,
         ),
     };
     let mut buttons = div()
@@ -251,6 +259,11 @@ pub fn render_confirm(
                         }
                     }
                     if all_saved {
+                        // チェックして「終了」したときだけ次回から出さない
+                        if this.quit_terminal_dont_ask_again {
+                            this.config.confirm_quit_with_running_terminal = false;
+                            this.save_config();
+                        }
                         this.finish_quit(false);
                         window.remove_window();
                     } else {
@@ -300,13 +313,67 @@ pub fn render_confirm(
         t("common.cancel"),
         false,
         palette,
-        |this, _, _| this.confirm = None,
+        |this, _, _| {
+            this.confirm = None;
+            this.quit_terminal_dont_ask_again = false;
+        },
         cx,
     ));
+    let checked = app.quit_terminal_dont_ask_again;
+    let dont_ask_again = show_dont_ask_again.then(|| {
+        div()
+            .id("quit-terminal-dont-ask-again")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.85))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.quit_terminal_dont_ask_again = !this.quit_terminal_dont_ask_again;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if checked {
+                        palette.button
+                    } else {
+                        palette.border
+                    }))
+                    .bg(rgb(if checked {
+                        palette.button
+                    } else {
+                        palette.surface
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |el| {
+                        el.child(icon_colored("check", 0xffffff, 14.0))
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(t("dialog.dont_show_again")),
+            )
+    });
     dialog_overlay(
         "confirm",
         app.animations_enabled(),
-        overlay_backdrop(palette, cx, |this| this.confirm = None),
+        overlay_backdrop(palette, cx, |this| {
+            this.confirm = None;
+            this.quit_terminal_dont_ask_again = false;
+        }),
         div()
             .w(px(420.0))
             .max_w(relative(0.92))
@@ -327,6 +394,7 @@ pub fn render_confirm(
                     .text_color(rgb(palette.muted))
                     .child(message),
             )
+            .children(dont_ask_again)
             .child(buttons),
     )
 }
@@ -2165,6 +2233,25 @@ pub fn render_settings(
             t("settings.terminal_shell_desc"),
             "terminal",
             terminal_shell_chips,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+
+    push(
+        5,
+        t("settings.confirm_quit_terminal"),
+        t("settings.confirm_quit_terminal_desc"),
+        toggle(
+            t("settings.confirm_quit_terminal"),
+            t("settings.confirm_quit_terminal_desc"),
+            "terminal",
+            app.config.confirm_quit_with_running_terminal,
+            |this| {
+                this.config.confirm_quit_with_running_terminal =
+                    !this.config.confirm_quit_with_running_terminal
+            },
+            cx,
         )
         .into_any_element(),
         &mut items,

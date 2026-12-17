@@ -1206,6 +1206,9 @@ struct NoteApp {
     status_last: String,
     status_since: Instant,
     confirm: Option<Confirm>,
+    /// 終了確認ダイアログの「次回から表示しない」チェック状態。
+    /// 「終了」を押したときだけ設定へ保存し、キャンセルでは保存しない
+    quit_terminal_dont_ask_again: bool,
     history: Option<HistoryPanel>,
     preview: Option<CommitPreview>,
     /// 起動時に復旧ファイルがあった（復元提案中）
@@ -1440,6 +1443,7 @@ impl NoteApp {
             status_last: "SagamiCode".to_string(),
             status_since: Instant::now(),
             confirm: None,
+            quit_terminal_dont_ask_again: false,
             history: None,
             preview: None,
             recovery_offer: false,
@@ -3433,7 +3437,13 @@ impl NoteApp {
         if self.allow_close {
             return true;
         }
-        if self.tabs.iter().any(|t| t.dirty) || self.any_terminal_unfinished() {
+        let dirty = self.tabs.iter().any(|t| t.dirty);
+        // 「次回から表示しない」済みなら実行中ターミナルだけでは止めない
+        // （未保存変更がある場合はそちらの確認は出す）
+        let terminal_needs_confirm =
+            self.any_terminal_unfinished() && self.config.confirm_quit_with_running_terminal;
+        if dirty || terminal_needs_confirm {
+            self.quit_terminal_dont_ask_again = false;
             self.confirm = Some(Confirm::Quit);
             return false;
         }
@@ -6519,8 +6529,8 @@ impl NoteApp {
                 return;
             }
             match key {
-                "escape" => self.close_new_project_dialog(),
-                "enter" => self.confirm_new_project(cx),
+                "escape" => self.new_project_escape(),
+                "enter" => self.new_project_enter(cx),
                 "backspace" => {
                     if let Some(state) = &mut self.new_project {
                         state.name.pop();
@@ -6538,7 +6548,7 @@ impl NoteApp {
                 }
                 "tab" | "down" | "up" => {
                     if let Some(state) = &mut self.new_project {
-                        state.template = state.template.cycled(key == "up");
+                        state.language = state.language.cycled(key == "up");
                     }
                 }
                 _ => {}
@@ -6684,6 +6694,7 @@ impl NoteApp {
             if key == "escape" {
                 self.show_settings = false;
                 self.confirm = None;
+                self.quit_terminal_dont_ask_again = false;
                 self.preview = None;
                 self.discard_confirm = None;
                 self.explorer.delete_confirm = None;

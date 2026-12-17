@@ -177,6 +177,10 @@ pub struct Config {
     pub terminal_shell: String,
     /// ターミナルパネルの高さ（px）
     pub terminal_height: f32,
+    /// 実行中ターミナルがある状態で終了するときに確認するか。
+    /// 確認ダイアログの「次回から表示しない」で false になり、
+    /// 設定画面のトグルで戻せる。キーが無い既存設定では true
+    pub confirm_quit_with_running_terminal: bool,
     /// Windows のファイル関連付け（「プログラムから開く」候補への登録）を
     /// 有効にするか。起動時に exe の場所へ合わせて再登録する
     pub file_associations: bool,
@@ -231,6 +235,7 @@ impl Default for Config {
             language: "system".to_string(),
             terminal_shell: "auto".to_string(),
             terminal_height: TERMINAL_HEIGHT_DEFAULT,
+            confirm_quit_with_running_terminal: true,
             file_associations: false,
             recent_commands: Vec::new(),
             recent: Vec::new(),
@@ -632,6 +637,9 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "file_associations" => set_bool!(file_associations),
             "setup_completed" => set_bool!(setup_completed),
             "check_updates" => set_bool!(check_updates),
+            "confirm_quit_with_running_terminal" => {
+                set_bool!(confirm_quit_with_running_terminal)
+            }
             "accent_color" => {
                 if let Some(color) = normalize_accent_color(value) {
                     config.accent_color = color;
@@ -1211,6 +1219,7 @@ mod tests {
             language: "en".to_string(),
             terminal_shell: "pwsh".to_string(),
             terminal_height: 320.0,
+            confirm_quit_with_running_terminal: false,
             file_associations: true,
             explorer_root: r"D:\dev\sagamicode".to_string(),
             ..Config::default()
@@ -1229,6 +1238,8 @@ mod tests {
         assert_eq!(loaded.font_size, Config::default().font_size);
         // 後から追加されたキーが無い既存設定でも既定ONになる
         assert!(loaded.show_indent_guides);
+        // 終了確認キーも既存設定では既定ON
+        assert!(loaded.confirm_quit_with_running_terminal);
         // アクセント色キーが無い既存設定は既定の青
         assert_eq!(loaded.accent_color, "blue");
     }
