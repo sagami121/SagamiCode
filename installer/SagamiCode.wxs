@@ -7,6 +7,8 @@
            Version="$(var.Version)"
            UpgradeCode="B662C083-D273-41B7-8EEA-2448261304BF"
            Scope="perMachine"
+           Language="ja-JP"
+           Codepage="932"
            Compressed="yes">
 
     <SummaryInformation Description="SagamiCode - git連動メモ帳／軽量コードエディタ" />
