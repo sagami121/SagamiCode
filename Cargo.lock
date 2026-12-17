@@ -4722,6 +4722,10 @@ name = "sagamicode-syntax"
 version = "0.1.0"
 
 [[package]]
+name = "sagamicode-templates"
+version = "0.1.0"
+
+[[package]]
 name = "sagamicode-terminal"
 version = "0.1.0"
 dependencies = [
@@ -4744,6 +4748,7 @@ dependencies = [
  "sagamicode-i18n",
  "sagamicode-md",
  "sagamicode-syntax",
+ "sagamicode-templates",
  "sagamicode-terminal",
  "windows 0.59.0",
  "windows-core 0.59.0",
