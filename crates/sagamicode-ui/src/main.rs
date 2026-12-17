@@ -2384,9 +2384,9 @@ impl NoteApp {
                 // 実測値があればそれを、なければ文字種ごとの概算を使う
                 match self.tab_title_px.get(&tab.id) {
                     Some((cached, px)) if *cached == title => {
-                        tab_natural_width_from_title_px(*px, tab.dirty)
+                        tab_natural_width_from_title_px(*px, tab.dirty, tab.is_changelog())
                     }
-                    _ => tab_natural_width(&title, tab.dirty),
+                    _ => tab_natural_width(&title, tab.dirty, tab.is_changelog()),
                 }
             })
             .collect();
@@ -2452,7 +2452,7 @@ impl NoteApp {
                 Some((cached, px)) if *cached == title => *px,
                 _ => estimate_tab_title_px(&title),
             };
-            let available = tab_label_available(*width, tab.dirty);
+            let available = tab_label_available(*width, tab.dirty, tab.is_changelog());
             let label = if title_px <= available + 0.5 {
                 title
             } else if measure(window, "…") > available {
@@ -11055,22 +11055,30 @@ const TAB_MAX_WIDTH: f32 = 220.0;
 /// タブラベルのフォントサイズ（text_sm = 0.875rem = 14px）。
 const TAB_LABEL_FONT_PX: f32 = 14.0;
 
+/// タブ先頭アイコン（Changelogタブ）の占有幅（px）。
+/// アイコン14 + ラベルとの間隔4（render_tabと一致）。
+const TAB_ICON_WIDTH: f32 = 18.0;
+
 /// タブの文字以外の部分の幅（px）。
 /// 左右パディング24 + 間隔4 + 閉じるボタン16（アイコン12+パディング4）+
-/// 余裕2。未保存ドットは間隔4 + 直径7。
-fn tab_chrome_width(dirty: bool) -> f32 {
-    24.0 + 4.0 + 16.0 + 2.0 + if dirty { 11.0 } else { 0.0 }
+/// 余裕2。未保存ドットは間隔4 + 直径7、先頭アイコンは18。
+fn tab_chrome_width(dirty: bool, has_icon: bool) -> f32 {
+    24.0 + 4.0
+        + 16.0
+        + 2.0
+        + if dirty { 11.0 } else { 0.0 }
+        + if has_icon { TAB_ICON_WIDTH } else { 0.0 }
 }
 
 /// タブの自然な幅（タイトルの描画幅から、90〜220px）。
 /// 描画前に幅を確定させることで、ドラッグ判定のジオメトリを正確にする。
-fn tab_natural_width_from_title_px(title_px: f32, dirty: bool) -> f32 {
-    (tab_chrome_width(dirty) + title_px).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+fn tab_natural_width_from_title_px(title_px: f32, dirty: bool, has_icon: bool) -> f32 {
+    (tab_chrome_width(dirty, has_icon) + title_px).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
 }
 
 /// タブの自然な幅（タイトル長から概算）。実測値がある場合はそちらを使う。
-fn tab_natural_width(title: &str, dirty: bool) -> f32 {
-    tab_natural_width_from_title_px(estimate_tab_title_px(title), dirty)
+fn tab_natural_width(title: &str, dirty: bool, has_icon: bool) -> f32 {
+    tab_natural_width_from_title_px(estimate_tab_title_px(title), dirty, has_icon)
 }
 
 /// タブタイトルの描画幅の概算（px、14pxプロポーショナルUIフォント想定）。
@@ -11102,9 +11110,10 @@ fn estimate_tab_title_px(title: &str) -> f32 {
 /// タブ幅の中でラベルに使える幅（px）。閉じるボタンと未保存ドットの
 /// 領域を確保した上で、残りをラベルに割り当てる。
 /// 狭いタブ（64px未満）は左右パディングが6pxずつになる（render_tabと一致）。
-fn tab_label_available(tab_width: f32, dirty: bool) -> f32 {
+fn tab_label_available(tab_width: f32, dirty: bool, has_icon: bool) -> f32 {
     let padding = if tab_width < 64.0 { 12.0 } else { 24.0 };
-    let rest = 4.0 + 16.0 + if dirty { 11.0 } else { 0.0 };
+    let rest =
+        4.0 + 16.0 + if dirty { 11.0 } else { 0.0 } + if has_icon { TAB_ICON_WIDTH } else { 0.0 };
     (tab_width - padding - rest).max(0.0)
 }
 
@@ -11569,8 +11578,8 @@ fn main() {
 mod tests {
     use super::{
         AssetSource, Encoding, ICONS, IconAssets, MAX_RENDER_LINE_CHARS, Newline, PathBuf, Pos,
-        SessionTab, estimate_tab_title_px, fit_tab_widths, line_window, parse_session,
-        remap_tab_index, serialize_session, tab_drag_target, tab_drag_visual_left,
+        SessionTab, TAB_ICON_WIDTH, estimate_tab_title_px, fit_tab_widths, line_window,
+        parse_session, remap_tab_index, serialize_session, tab_drag_target, tab_drag_visual_left,
         tab_label_available, tab_lefts, tab_natural_width,
     };
 
@@ -11692,9 +11701,12 @@ mod tests {
     #[test]
     fn tab_width_geometry() {
         // 自然幅は90〜220に収まり、未保存ドット分だけ広い
-        assert_eq!(tab_natural_width("a.txt", false), 90.0);
-        assert!(tab_natural_width("README.md", true) > tab_natural_width("README.md", false));
-        assert_eq!(tab_natural_width(&"あ".repeat(100), false), 220.0);
+        assert_eq!(tab_natural_width("a.txt", false, false), 90.0);
+        assert!(
+            tab_natural_width("README.md", true, false)
+                > tab_natural_width("README.md", false, false)
+        );
+        assert_eq!(tab_natural_width(&"あ".repeat(100), false, false), 220.0);
         // 大文字混じりのタイトルは半角7px概算より広く見積もる
         // （「README.md」が「README.m」で見切れた問題の回帰テスト）。
         // 自然幅から文字以外の部分を引いたラベル領域に、概算幅が収まること
@@ -11705,23 +11717,44 @@ mod tests {
             "main.rs",
             "あいうえお.txt",
         ] {
-            let width = tab_natural_width(title, false);
+            let width = tab_natural_width(title, false, false);
             assert!(
-                estimate_tab_title_px(title) <= tab_label_available(width, false) + 0.5,
+                estimate_tab_title_px(title) <= tab_label_available(width, false, false) + 0.5,
                 "{title}: estimate={} available={}",
                 estimate_tab_title_px(title),
-                tab_label_available(width, false)
+                tab_label_available(width, false, false)
             );
         }
         assert!(estimate_tab_title_px("README.md") > 9.0 * 7.0);
         // ラベル領域は閉じるボタン分を確保する（狭いタブはパディング小）
-        assert_eq!(tab_label_available(120.0, false), 120.0 - 24.0 - 4.0 - 16.0);
         assert_eq!(
-            tab_label_available(120.0, true),
+            tab_label_available(120.0, false, false),
+            120.0 - 24.0 - 4.0 - 16.0
+        );
+        assert_eq!(
+            tab_label_available(120.0, true, false),
             120.0 - 24.0 - 4.0 - 16.0 - 11.0
         );
-        assert_eq!(tab_label_available(50.0, false), 50.0 - 12.0 - 4.0 - 16.0);
-        assert_eq!(tab_label_available(10.0, false), 0.0);
+        assert_eq!(
+            tab_label_available(50.0, false, false),
+            50.0 - 12.0 - 4.0 - 16.0
+        );
+        assert_eq!(tab_label_available(10.0, false, false), 0.0);
+        // Changelogタブは先頭アイコン分（14+間隔4）だけ広く取り、
+        // 「Changelog 0.1.2」が見切れずラベル領域に収まること
+        let changelog_width = tab_natural_width("Changelog 0.1.2", false, true);
+        assert_eq!(
+            changelog_width,
+            tab_natural_width("Changelog 0.1.2", false, false) + TAB_ICON_WIDTH
+        );
+        assert!(
+            estimate_tab_title_px("Changelog 0.1.2")
+                <= tab_label_available(changelog_width, false, true) + 0.5
+        );
+        assert_eq!(
+            tab_label_available(160.0, false, true),
+            160.0 - 24.0 - 4.0 - 16.0 - TAB_ICON_WIDTH
+        );
         // 左位置は左パディング8 + 幅 + 間隔4
         assert_eq!(tab_lefts(&[100.0, 120.0, 90.0]), vec![8.0, 112.0, 236.0]);
         // 収まる場合はそのまま、はみ出す場合は比例縮小して収める
