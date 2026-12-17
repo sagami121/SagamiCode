@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// OAuth App の Client ID（公開情報）。
 pub const CLIENT_ID: &str = "Ov23liymG7NSmh7Ctdag";
 /// 要求するスコープ（リポジトリ・Gist・ユーザー情報）。
-pub const SCOPES: &str = "repo gist read:user user:email";
+pub const SCOPES: &str = "repo workflow gist read:user user:email";
 const USER_AGENT: &str = "SagamiCode";
 /// Windows 資格情報マネージャーのターゲット名。
 #[cfg(windows)]
