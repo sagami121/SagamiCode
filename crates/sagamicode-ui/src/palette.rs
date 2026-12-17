@@ -25,6 +25,7 @@ pub enum CommandAction {
     NextTab,
     ReloadFile,
     CollapseExplorer,
+    CheckUpdates,
     GithubGist,
     GithubIssues,
     BranchSwitch,
@@ -383,6 +384,12 @@ pub const COMMANDS: &[CommandDef] = &[
         "cmd.close_split",
         "",
         CommandAction::CloseSplit,
+    ),
+    cmd(
+        "check-updates",
+        "cmd.check_updates",
+        "",
+        CommandAction::CheckUpdates,
     ),
     cmd(
         "github-gist",

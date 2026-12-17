@@ -679,7 +679,7 @@ impl NoteApp {
 }
 
 /// OSのファイルマネージャーで表示する。
-fn reveal_in_file_manager(path: &Path) {
+pub(crate) fn reveal_in_file_manager(path: &Path) {
     #[cfg(windows)]
     {
         let arg = format!("/select,{}", path.display());

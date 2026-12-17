@@ -1566,12 +1566,97 @@ pub fn render_settings(
         };
         card
     };
+    // アップデート確認カード（現在のバージョン・直近結果・手動確認）
+    let update_card = {
+        let detail = app.update.message.clone().unwrap_or_else(|| {
+            tf(
+                "update.current_version",
+                &[("version", crate::update_ui::CURRENT_VERSION)],
+            )
+        });
+        let has_update = app.update.release().is_some();
+        div()
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(palette.button))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_colored("south", 0xffffff, 18.0)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(t("update.title")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .text_color(rgb(palette.muted))
+                            .child(detail),
+                    ),
+            )
+            .child(if has_update {
+                github_button(
+                    t("update.button"),
+                    true,
+                    |this, cx| {
+                        this.show_settings = false;
+                        this.open_update_dialog();
+                        cx.notify();
+                    },
+                    cx,
+                )
+            } else {
+                github_button(
+                    t("update.check_now"),
+                    false,
+                    |this, cx| {
+                        this.update_check(true, cx);
+                        cx.notify();
+                    },
+                    cx,
+                )
+            })
+    };
     let content = match tab {
         0 => div()
             .flex()
             .flex_col()
             .gap_2()
             .child(github_card)
+            .child(toggle(
+                t("update.settings_check"),
+                t("update.settings_check_desc"),
+                "refresh",
+                app.config.check_updates,
+                |this| this.config.check_updates = !this.config.check_updates,
+                cx,
+            ))
+            .child(update_card)
             .child(chip_card(
                 t("settings.language"),
                 t("settings.language_desc"),
@@ -4040,6 +4125,306 @@ pub fn render_external_confirm(
                     )),
             ),
     )
+}
+
+/// アップデートダイアログ（新バージョン・リリースノート・進捗・失敗）。
+pub fn render_update_dialog(
+    app: &NoteApp,
+    palette: Palette,
+    light: bool,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    use crate::update_ui::UpdateState;
+    let backdrop = overlay_backdrop(palette, cx, |this| {
+        this.close_update_dialog();
+    });
+    let release = app.update.release().cloned();
+    let mut card = div()
+        .w(px(520.0))
+        .max_w(gpui::relative(0.92))
+        .max_h(px(600.0))
+        .p_5()
+        .rounded_xl()
+        .bg(rgb(palette.card))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette.button))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_colored("south", 0xffffff, 18.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text))
+                        .child(t("update.title")),
+                )
+                .child(
+                    div()
+                        .id("update-dialog-close")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(palette.hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_update_dialog();
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon("close", light, 14.0)),
+                ),
+        );
+    if let Some(release) = &release {
+        card = card.child(
+            div()
+                .text_sm()
+                .whitespace_normal()
+                .text_color(rgb(palette.text))
+                .child(tf(
+                    "update.available_body",
+                    &[
+                        ("version", release.version()),
+                        ("current", crate::update_ui::CURRENT_VERSION),
+                    ],
+                )),
+        );
+        // リリースノート要約（長すぎる場合は切り詰めてスクロール表示）
+        let notes = release.body.clone().unwrap_or_default();
+        if !notes.trim().is_empty() {
+            let mut lines = div().flex().flex_col().gap_1();
+            let mut shown = 0usize;
+            for line in notes.lines() {
+                if shown >= 120 {
+                    lines = lines.child(div().text_xs().text_color(rgb(palette.muted)).child("…"));
+                    break;
+                }
+                shown += 1;
+                if line.trim().is_empty() {
+                    lines = lines.child(div().h(px(6.0)));
+                } else {
+                    lines = lines.child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .text_color(rgb(palette.muted))
+                            .child(line.chars().take(300).collect::<String>()),
+                    );
+                }
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.muted))
+                            .child(t("update.release_notes")),
+                    )
+                    .child(
+                        div()
+                            .id("update-notes-scroll")
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(palette.surface))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .child(lines),
+                    ),
+            );
+        }
+    }
+    // 状態ごとの追加表示とボタン
+    let mut buttons = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .pt_1();
+    match &app.update.state {
+        UpdateState::Downloading {
+            downloaded, total, ..
+        } => {
+            let percent = if *total > 0 {
+                downloaded * 100 / total
+            } else {
+                0
+            };
+            let fraction = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(palette.text)).child(tf(
+                        "update.downloading",
+                        &[("percent", &percent.to_string())],
+                    )))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(palette.hover))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction))
+                                    .rounded_full()
+                                    .bg(rgb(palette.button)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!(
+                                "{:.1} MB / {:.1} MB",
+                                *downloaded as f64 / 1_048_576.0,
+                                *total as f64 / 1_048_576.0
+                            )),
+                    ),
+            );
+            buttons = buttons
+                .child(dialog_button(
+                    app,
+                    t("common.close"),
+                    false,
+                    palette,
+                    |this, _window, _cx| this.close_update_dialog(),
+                    cx,
+                ))
+                .child(dialog_button(
+                    app,
+                    t("common.cancel"),
+                    true,
+                    palette,
+                    |this, _window, _cx| this.update_cancel_download(),
+                    cx,
+                ));
+        }
+        UpdateState::Failed { error, .. } => {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .whitespace_normal()
+                    .text_color(rgb(if light { 0xc42b1c } else { 0xff8a80 }))
+                    .child(error.clone()),
+            );
+            buttons = buttons
+                .child(dialog_button(
+                    app,
+                    t("update.later"),
+                    false,
+                    palette,
+                    |this, _window, _cx| this.close_update_dialog(),
+                    cx,
+                ))
+                .child(dialog_button(
+                    app,
+                    t("update.open_release"),
+                    false,
+                    palette,
+                    |this, _window, cx| this.update_open_release_page(cx),
+                    cx,
+                ));
+            buttons = buttons.child(dialog_button(
+                app,
+                if cfg!(windows) {
+                    t("update.update_now")
+                } else {
+                    t("update.open_release")
+                },
+                true,
+                palette,
+                |this, _window, cx| this.update_start(cx),
+                cx,
+            ));
+        }
+        _ => {
+            buttons = buttons.child(dialog_button(
+                app,
+                t("update.later"),
+                false,
+                palette,
+                |this, _window, _cx| this.close_update_dialog(),
+                cx,
+            ));
+            #[cfg(windows)]
+            {
+                buttons = buttons
+                    .child(dialog_button(
+                        app,
+                        t("update.open_release"),
+                        false,
+                        palette,
+                        |this, _window, cx| this.update_open_release_page(cx),
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        app,
+                        t("update.update_now"),
+                        true,
+                        palette,
+                        |this, _window, cx| this.update_start(cx),
+                        cx,
+                    ));
+            }
+            #[cfg(not(windows))]
+            {
+                // 非 Windows は Release ページを開く案内のみ
+                // （update_start が Release ページを開く）
+                buttons = buttons.child(dialog_button(
+                    app,
+                    t("update.open_release"),
+                    true,
+                    palette,
+                    |this, _window, cx| this.update_start(cx),
+                    cx,
+                ));
+            }
+        }
+    }
+    card = card.child(buttons);
+    dialog_overlay("update-dialog", app.config.animations, backdrop, card)
 }
 
 /// GitHubログインの認証コード専用ダイアログ。

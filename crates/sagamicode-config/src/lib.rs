@@ -151,6 +151,16 @@ pub struct Config {
     /// false のままファイルに残り、次回起動でもう一度表示される
     /// （完了・スキップ・閉じる操作で true にして保存する）。
     pub setup_completed: bool,
+    /// 起動時と定期（数時間おき）に GitHub Releases で
+    /// アップデートを確認するか
+    pub check_updates: bool,
+    /// アップデート後の再起動で Changelog を表示する対象バージョン。
+    /// 空なら表示しない。インストーラー起動直前に書き込み、
+    /// 次回起動時に表示してから空に戻す
+    pub pending_changelog_version: String,
+    /// 上記の表示に使うリリースノート本文（Markdown）。
+    /// 同梱の CHANGELOG.md が見つからない場合のフォールバック
+    pub pending_changelog_notes: String,
 }
 
 impl Default for Config {
@@ -181,6 +191,9 @@ impl Default for Config {
             recent_commands: Vec::new(),
             recent: Vec::new(),
             setup_completed: false,
+            check_updates: true,
+            pending_changelog_version: String::new(),
+            pending_changelog_notes: String::new(),
         }
     }
 }
@@ -266,6 +279,20 @@ fn normalize(mut config: Config) -> Config {
     // アクセント色はプリセットIDか #rrggbb にそろえ、不正値は既定の青に戻す
     config.accent_color = normalize_accent_color(&config.accent_color)
         .unwrap_or_else(|| ACCENT_COLOR_DEFAULT.to_string());
+    config.pending_changelog_version = config.pending_changelog_version.trim().to_string();
+    // リリースノートは表示用フォールバックなので上限を設ける
+    // （手編集や異常に長い本文で設定ファイルが膨らまないように）
+    const PENDING_NOTES_MAX: usize = 64 * 1024;
+    if config.pending_changelog_notes.len() > PENDING_NOTES_MAX {
+        let mut end = PENDING_NOTES_MAX;
+        while !config.pending_changelog_notes.is_char_boundary(end) {
+            end -= 1;
+        }
+        config.pending_changelog_notes.truncate(end);
+    }
+    if config.pending_changelog_version.is_empty() {
+        config.pending_changelog_notes.clear();
+    }
     config.recent_commands.retain(|c| !c.is_empty());
     config.recent_commands.truncate(RECENT_MAX);
     config.recent.retain(|r| !r.is_empty());
@@ -538,6 +565,7 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "show_indent_guides" => set_bool!(show_indent_guides),
             "file_associations" => set_bool!(file_associations),
             "setup_completed" => set_bool!(setup_completed),
+            "check_updates" => set_bool!(check_updates),
             "accent_color" => {
                 if let Some(color) = normalize_accent_color(value) {
                     config.accent_color = color;
@@ -1030,6 +1058,33 @@ fn clear_recovery_in(dir: &std::path::Path, legacy_dir: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_fields_round_trip_and_normalize() {
+        // 既定は更新確認ON・Changelog表示待ちなし
+        let default = Config::default();
+        assert!(default.check_updates);
+        assert!(default.pending_changelog_version.is_empty());
+        // キーが無い既存設定でも既定値になる
+        let loaded: Config = toml::from_str("dark = true\n").unwrap();
+        assert!(loaded.check_updates);
+        // 表示待ちフラグとノートは保存・復元できる
+        let config = Config {
+            check_updates: false,
+            pending_changelog_version: "0.2.0".to_string(),
+            pending_changelog_notes: "## v0.2.0\n- 変更点".to_string(),
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(normalize(loaded), config);
+        // バージョンが空ならノートも消える（表示待ちでないのに残さない）
+        let orphan = Config {
+            pending_changelog_notes: "notes".to_string(),
+            ..Config::default()
+        };
+        assert!(normalize(orphan).pending_changelog_notes.is_empty());
+    }
 
     #[test]
     fn toml_round_trip() {

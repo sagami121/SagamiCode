@@ -27,6 +27,7 @@ A notepad and lightweight code editor with git integration. Built with Rust + GP
 - UI in 4 languages: Japanese, English, Simplified Chinese, and Korean. Follows the system language by default, and can be switched instantly from Settings or the command palette
 - A "lightweight code editor you can open like a notepad", with syntax highlighting, a minimap, diff tabs, a command palette, a file explorer, and a terminal
 - GitHub integration (login, avatar display, pull/push authentication, Gist sharing, Issue/PR list)
+- Update checks (checks GitHub Releases on startup and periodically; an update button appears in the top bar when a new version is available. On Windows it downloads the MSI and updates in place, then shows the Changelog in a tab after restarting)
 
 ## Table of Contents
 
@@ -44,7 +45,7 @@ A notepad and lightweight code editor with git integration. Built with Rust + GP
 
 Download from [GitHub Releases](https://github.com/sagami121/SagamiCode/releases/latest).
 
-- **MSI installer** (recommended): run `SagamiCode-vX.Y.Z-windows-x64.msi` to install to `C:\Program Files\SagamiCode` and create a Start menu shortcut. Installing a newer version automatically replaces the old one
+- **MSI installer** (recommended): run `SagamiCode-X.Y.Z-Windows-Setup.msi` to install to `C:\Program Files\SagamiCode` and create a Start menu shortcut. Installing a newer version automatically replaces the old one
 - **zip**: extract `SagamiCode-vX.Y.Z-windows-x64.zip` and run `sagami-code.exe`. No installation needed
 
 - Supported OS: Windows 10 / 11 (64-bit). Linux and macOS can be built from source (see "Development" below)
