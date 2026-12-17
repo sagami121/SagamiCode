@@ -4734,7 +4734,9 @@ name = "sagamicode-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "image",
  "raw-window-handle",
+ "resvg",
  "sagamicode-config",
  "sagamicode-core",
  "sagamicode-git",

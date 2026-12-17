@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  WIX_VERSION: 5.0.2
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and binary name
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$tag' must look like v1.2.3 or v1.2.3-rc.1"
+          }
+          $msiVersion = $Matches['version']
+
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $pkg = $meta.packages | Where-Object { $_.name -eq 'sagamicode-ui' } | Select-Object -First 1
+          if (-not $pkg) { throw "Package sagamicode-ui not found in workspace" }
+          $bin = $pkg.targets | Where-Object { $_.name -eq 'sagami-code' -and $_.kind -contains 'bin' } | Select-Object -First 1
+          if (-not $bin) { throw "Main application binary target not found in Cargo.toml" }
+
+          $cargoVersion = $pkg.version -replace '[-+].*$', ''
+          if ($cargoVersion -ne $msiVersion) {
+            throw "Tag version ($msiVersion) does not match Cargo.toml version ($cargoVersion). Update Cargo.toml before tagging."
+          }
+
+          $exeName = "$($bin.name).exe"
+          $exePath = Join-Path $meta.target_directory "release\$exeName"
+          $isPre = if ($tag -match '^v\d+\.\d+\.\d+-') { 'true' } else { 'false' }
+
+          "tag=$tag"             >> $env:GITHUB_OUTPUT
+          "version=$msiVersion"  >> $env:GITHUB_OUTPUT
+          "exe_name=$exeName"    >> $env:GITHUB_OUTPUT
+          "exe_path=$exePath"    >> $env:GITHUB_OUTPUT
+          "prerelease=$isPre"    >> $env:GITHUB_OUTPUT
+
+      - name: Build (release)
+        run: cargo build --release --locked -p sagamicode-ui
+
+      - name: Package zip
+        id: zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dir = "SagamiCode-${{ steps.meta.outputs.tag }}-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "${{ steps.meta.outputs.exe_path }}" $dir/
+          Copy-Item README.md, LICENSE, CHANGELOG.md $dir/
+          $zip = "dist/$dir.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $zip -Leaf)" | Out-File -Encoding ascii "$zip.sha256"
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global "WixToolset.UI.wixext/$env:WIX_VERSION"
+
+      - name: Build MSI installer
+        id: msi
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $msi = "dist/SagamiCode-${{ steps.meta.outputs.version }}-Windows-Setup.msi"
+          if (-not (Test-Path -LiteralPath "${{ steps.meta.outputs.exe_path }}")) { throw "Main application executable not found" }
+          wix build installer/SagamiCode.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d Version=${{ steps.meta.outputs.version }} `
+            -d "ExePath=${{ steps.meta.outputs.exe_path }}" `
+            -o $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $msi -Leaf)" | Out-File -Encoding ascii "$msi.sha256"
+          "msi=$msi" >> $env:GITHUB_OUTPUT
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SagamiCode-windows
+          path: dist/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SagamiCode ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.msi
+            dist/*.zip
+            dist/*.sha256
