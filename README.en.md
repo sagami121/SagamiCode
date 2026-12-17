@@ -325,10 +325,6 @@ Open or close the panel with any of:
 
 The folder is `%APPDATA%/SagamiCode/` on Windows and `~/.config/SagamiCode/` on other platforms. All files are TOML. Legacy `config.txt` / `session.txt` / `recovery.txt` files are migrated automatically.
 
-### Migrating from the old SagamiNote folder
-
-This app was renamed from SagamiNote. If these files don't exist in the new folder but exist in the old `SagamiNote` folder, they are copied over automatically on first launch. The old folder is not deleted, except that the recovery file is removed from both folders once it is recovered or discarded.
-
 ## Development
 
 Rust (with edition 2024 support) is required.
