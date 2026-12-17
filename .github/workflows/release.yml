@@ -14,6 +14,10 @@ env:
 jobs:
   release-windows:
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -105,14 +109,159 @@ jobs:
           name: SagamiCode-windows
           path: dist/*
 
+  release-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-x11-dev libssl-dev libzstd-dev \
+            libvulkan1 mesa-vulkan-drivers
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print([p["version"] for p in d["packages"] if p["name"]=="sagamicode-ui"][0].split("-")[0].split("+")[0])')"
+          if [ "v${version}" != "${tag%%-*}" ]; then
+            echo "Tag version does not match Cargo.toml version ($version)" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (release)
+        run: cargo build --release --locked -p sagamicode-ui
+
+      - name: Package tar.gz
+        shell: bash
+        run: |
+          dir="SagamiCode-${{ steps.meta.outputs.tag }}-linux-x64"
+          mkdir -p "dist" "$dir"
+          cp target/release/sagami-code "$dir/"
+          cp README.md README_en.md LICENSE CHANGELOG.md "$dir/"
+          tar -czf "dist/${dir}.tar.gz" "$dir"
+          (cd dist && sha256sum "${dir}.tar.gz" > "${dir}.tar.gz.sha256")
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SagamiCode-linux
+          path: dist/*
+
+  release-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print([p["version"] for p in d["packages"] if p["name"]=="sagamicode-ui"][0].split("-")[0].split("+")[0])')"
+          if [ "v${version}" != "${tag%%-*}" ]; then
+            echo "Tag version does not match Cargo.toml version ($version)" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (release)
+        run: cargo build --release --locked -p sagamicode-ui
+
+      - name: Create .app bundle and .dmg
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          app="SagamiCode.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          cp target/release/sagami-code "$app/Contents/MacOS/sagami-code"
+          cp README.md README_en.md LICENSE CHANGELOG.md "$app/Contents/Resources/"
+
+          # アイコン（PNG群から .icns を生成）
+          iconset="SagamiCode.iconset"
+          mkdir -p "$iconset"
+          src="crates/sagamicode-ui/assets/icon"
+          cp "$src/icon-16.png"   "$iconset/icon_16x16.png"
+          cp "$src/icon-32.png"   "$iconset/icon_16x16@2x.png"
+          cp "$src/icon-32.png"   "$iconset/icon_32x32.png"
+          cp "$src/icon-64.png"   "$iconset/icon_32x32@2x.png"
+          cp "$src/icon-128.png"  "$iconset/icon_128x128.png"
+          cp "$src/icon-256.png"  "$iconset/icon_128x128@2x.png"
+          cp "$src/icon-256.png"  "$iconset/icon_256x256.png"
+          cp "$src/icon-512.png"  "$iconset/icon_256x256@2x.png"
+          cp "$src/icon-512.png"  "$iconset/icon_512x512.png"
+          cp "$src/icon-1024.png" "$iconset/icon_512x512@2x.png"
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/SagamiCode.icns"
+
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>SagamiCode</string>
+            <key>CFBundleDisplayName</key><string>SagamiCode</string>
+            <key>CFBundleIdentifier</key><string>io.github.sagami121.SagamiCode</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleExecutable</key><string>sagami-code</string>
+            <key>CFBundleIconFile</key><string>SagamiCode</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          dmg="SagamiCode-${tag}-macos-arm64.dmg"
+          staging="dmg-staging"
+          mkdir -p "$staging"
+          cp -R "$app" "$staging/"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create -volname "SagamiCode" -srcfolder "$staging" -ov -format UDZO "dist/${dmg}"
+          (cd dist && shasum -a 256 "${dmg}" > "${dmg}.sha256")
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SagamiCode-macos
+          path: dist/*
+
+  release:
+    needs: [release-windows, release-linux, release-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: SagamiCode ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.release-windows.outputs.tag }}
+          name: SagamiCode ${{ needs.release-windows.outputs.tag }}
           generate_release_notes: true
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          files: |
-            dist/*.msi
-            dist/*.zip
-            dist/*.sha256
+          prerelease: ${{ needs.release-windows.outputs.prerelease == 'true' }}
+          files: dist/*
