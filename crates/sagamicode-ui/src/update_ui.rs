@@ -48,8 +48,6 @@ pub enum UpdateState {
         release: github::Release,
         downloaded: u64,
         total: u64,
-        /// 自動更新によるダウンロードか（完了後に自動実行する）
-        auto: bool,
     },
     Failed {
         release: Option<github::Release>,
@@ -437,7 +435,6 @@ impl NoteApp {
                 release: release.clone(),
                 downloaded: 0,
                 total: asset.size,
-                auto,
             };
             // 進捗はチャネル経由でポーリングして表示する
             let (sender, receiver) = std::sync::mpsc::channel::<(u64, u64)>();
