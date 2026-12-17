@@ -74,7 +74,7 @@ fn process_start_time(_pid: u32) -> Option<u64> {
 }
 
 pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
-    let mut winsize = libc::winsize {
+    let winsize = libc::winsize {
         ws_row: config.rows,
         ws_col: config.cols,
         ws_xpixel: 0,
@@ -88,7 +88,8 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut winsize,
+            // macOSでは *mut winsize、Linuxでは *const winsize が期待される。
+            &winsize as *const libc::winsize as *mut libc::winsize,
         )
     };
     if rc != 0 {
