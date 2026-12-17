@@ -188,6 +188,12 @@ pub(crate) struct TerminalPanelState {
     ticker_heartbeat: Option<Instant>,
     /// ホイールの端数（ピクセルデルタの蓄積）。
     wheel_frac: f32,
+    /// ドラッグ選択中のマウス位置（ウィンドウ座標px）。
+    /// 端で止めたまま自動スクロールさせるために保持する。
+    selection_drag_pos: Option<(f32, f32)>,
+    /// 選択自動スクロールの端数（行）と前回適用時刻。
+    selection_autoscroll_frac: f32,
+    selection_autoscroll_at: Option<Instant>,
     /// 確認待ちの貼り付け。
     pending_paste: Option<PendingPaste>,
     /// 確認待ちのクローズ／再起動。
@@ -219,6 +225,9 @@ impl Default for TerminalPanelState {
             ticker_generation: 0,
             ticker_heartbeat: None,
             wheel_frac: 0.0,
+            selection_drag_pos: None,
+            selection_autoscroll_frac: 0.0,
+            selection_autoscroll_at: None,
             pending_paste: None,
             confirm: None,
             context_menu: None,
@@ -919,6 +928,9 @@ impl NoteApp {
         self.terminal.pending_paste = None;
         self.terminal.confirm = None;
         self.terminal.wheel_frac = 0.0;
+        self.terminal.selection_drag_pos = None;
+        self.terminal.selection_autoscroll_frac = 0.0;
+        self.terminal.selection_autoscroll_at = None;
     }
 
     /// フォーカスレポート（?1004）を有効化したアプリへ通知する。
@@ -1246,7 +1258,9 @@ impl NoteApp {
                     this.terminal.ticker_heartbeat = Some(Instant::now());
                     let sessions = &this.terminal.sessions;
                     let open = this.terminal.open && !this.terminal.closing;
-                    let interval = if sessions.iter().any(|s| s.input_bytes > 0) {
+                    let interval = if open && sessions.iter().any(|s| s.selecting) {
+                        16
+                    } else if sessions.iter().any(|s| s.input_bytes > 0) {
                         if open { 8 } else { 50 }
                     } else if sessions.iter().any(|s| s.pending_bytes > 0) {
                         if open { 16 } else { 100 }
@@ -1692,6 +1706,10 @@ impl NoteApp {
         if let Some(message) = status_message {
             self.status = message;
         }
+        // ドラッグ選択を端で止めたままの自動スクロール
+        if panel_open && self.terminal_selection_autoscroll() {
+            visible_changed = true;
+        }
         // 閉じている間の出力で全体を再描画しない。
         // ステータスバーに出るものだけは知らせる
         if status_changed || (panel_open && (visible_changed || tab_changed)) {
@@ -1701,7 +1719,8 @@ impl NoteApp {
         // ベルフラッシュのいずれかがあれば続ける。全終了後は止める
         // （パネルを開く／タブ切替／キー入力で再起動する）
         self.terminal.sessions.iter().any(|session| {
-            !session.exited
+            session.selecting
+                || !session.exited
                 || session.pending_bytes > 0
                 || session.input_bytes > 0
                 || session.pending_pty_size.is_some()
@@ -2221,6 +2240,10 @@ impl NoteApp {
                     } else {
                         session.selection = Some((cell, cell));
                         session.selecting = true;
+                        self.terminal.selection_drag_pos =
+                            Some((f32::from(event.position.x), f32::from(event.position.y)));
+                        self.terminal.selection_autoscroll_frac = 0.0;
+                        self.terminal.selection_autoscroll_at = None;
                     }
                 }
             }
@@ -2330,9 +2353,15 @@ impl NoteApp {
                     session.selection = None;
                 }
             }
+            self.terminal.selection_drag_pos = None;
+            self.terminal.selection_autoscroll_frac = 0.0;
+            self.terminal.selection_autoscroll_at = None;
             cx.notify();
             return;
         }
+        self.terminal.selection_drag_pos =
+            Some((f32::from(event.position.x), f32::from(event.position.y)));
+        self.ensure_terminal_ticker(cx);
         if let Some(cell) = self.terminal_cell_for_point(event.position)
             && let Some(session) = self.terminal.session_mut()
             && let Some((start, _)) = session.selection
@@ -2368,6 +2397,9 @@ impl NoteApp {
             cx.notify();
             return;
         }
+        self.terminal.selection_drag_pos = None;
+        self.terminal.selection_autoscroll_frac = 0.0;
+        self.terminal.selection_autoscroll_at = None;
         if let Some(session) = self.terminal.session_mut()
             && session.selecting
         {
@@ -2379,6 +2411,70 @@ impl NoteApp {
             }
             cx.notify();
         }
+    }
+
+    /// ドラッグ選択中にマウスが上端／下端付近・外にある間、
+    /// スクロールバックを自動スクロールして選択を伸ばす。
+    /// ティッカーから呼ばれるので、マウスを止めたままでも進む。
+    /// 戻り値は表示が変わったか。
+    fn terminal_selection_autoscroll(&mut self) -> bool {
+        let Some((pos_x, pos_y)) = self.terminal.selection_drag_pos else {
+            return false;
+        };
+        let selecting = self
+            .terminal
+            .session()
+            .is_some_and(|s| s.selecting && !s.term.is_alt_screen());
+        if !selecting {
+            return false;
+        }
+        let bounds = self.terminal.bounds.get();
+        let height = f32::from(bounds.size.height);
+        if height <= 0.0 {
+            return false;
+        }
+        let (_, cell_h) = self.terminal_cell_metrics();
+        let y_rel = pos_y - f32::from(bounds.origin.y);
+        let speed = selection_autoscroll_speed(y_rel, height, cell_h);
+        if speed == 0.0 {
+            self.terminal.selection_autoscroll_frac = 0.0;
+            self.terminal.selection_autoscroll_at = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self
+            .terminal
+            .selection_autoscroll_at
+            .map(|at| now.duration_since(at).as_secs_f32())
+            .unwrap_or(1.0 / 30.0)
+            .clamp(0.0, 0.1);
+        self.terminal.selection_autoscroll_at = Some(now);
+        self.terminal.selection_autoscroll_frac += speed * dt;
+        let lines = self.terminal.selection_autoscroll_frac.trunc() as isize;
+        if lines == 0 {
+            return false;
+        }
+        self.terminal.selection_autoscroll_frac -= lines as f32;
+        let Some(session) = self.terminal.session_mut() else {
+            return false;
+        };
+        let next = session.effective_scroll_offset() as isize + lines;
+        let clamped = next.clamp(0, session.term.scrollback_len() as isize) as usize;
+        if clamped == session.effective_scroll_offset() {
+            // 端まで来たら端数を捨てて無駄な再描画をしない
+            self.terminal.selection_autoscroll_frac = 0.0;
+            return false;
+        }
+        session.scroll_offset = clamped;
+        // スクロール後の表示範囲で選択の終端を端のセルへ伸ばす
+        let point = gpui::point(px(pos_x), px(pos_y));
+        if let Some(cell) = self.terminal_cell_for_point(point)
+            && let Some(session) = self.terminal.session_mut()
+            && let Some((start, _)) = session.selection
+        {
+            session.selection = Some((start, cell));
+        }
+        true
     }
 
     fn on_terminal_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
@@ -2598,6 +2694,25 @@ fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
 }
 
 /// ダブルクリック位置の単語範囲（空白で区切る。空白上ならそのセルだけ）。
+/// 選択ドラッグの自動スクロール速度（行/秒、scroll_offset の増減）。
+/// 上端付近・外では正（過去へ遡る）、下端付近・外では負。
+/// 端から離れるほど速く、上限で頭打ちにする。
+fn selection_autoscroll_speed(y_rel: f32, height: f32, cell_h: f32) -> f32 {
+    if !y_rel.is_finite() || height <= 0.0 || cell_h <= 0.0 {
+        return 0.0;
+    }
+    let zone = cell_h;
+    let distance = if y_rel < zone {
+        zone - y_rel
+    } else if y_rel > height - zone {
+        -(y_rel - (height - zone))
+    } else {
+        return 0.0;
+    };
+    let speed = (3.0 + distance.abs() / cell_h * 20.0).min(60.0);
+    speed.copysign(distance)
+}
+
 fn word_selection(session: &TermSession, cell: (usize, usize)) -> ((usize, usize), (usize, usize)) {
     let (line, col) = cell;
     let Some(cells) = session.term.line(line) else {
@@ -4356,5 +4471,21 @@ mod tests {
         let text = selection_text(&session).unwrap();
         assert!(text.contains("e\u{301} alt"), "{text:?}");
         assert!(!text.contains("main"), "{text:?}");
+    }
+
+    #[test]
+    fn selection_autoscroll_speed_directions() {
+        // 中央付近は動かない
+        assert_eq!(selection_autoscroll_speed(100.0, 200.0, 20.0), 0.0);
+        // 上端付近・外は過去へ（正）、離れるほど速い
+        let near = selection_autoscroll_speed(10.0, 200.0, 20.0);
+        let far = selection_autoscroll_speed(-100.0, 200.0, 20.0);
+        assert!(near > 0.0 && far > near);
+        // 下端付近・外は現在へ（負）
+        assert!(selection_autoscroll_speed(195.0, 200.0, 20.0) < 0.0);
+        assert!(selection_autoscroll_speed(300.0, 200.0, 20.0) < 0.0);
+        // 上限
+        assert_eq!(selection_autoscroll_speed(-10000.0, 200.0, 20.0), 60.0);
+        assert_eq!(selection_autoscroll_speed(10000.0, 200.0, 20.0), -60.0);
     }
 }
