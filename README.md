@@ -325,10 +325,6 @@ git コマンドを呼び出す方式です（libgit2 は使いません）。�
 
 保存先のフォルダは、Windows では `%APPDATA%/SagamiCode/`、Windows 以外では `~/.config/SagamiCode/` です。形式はいずれも TOML です。旧形式の `config.txt` / `session.txt` / `recovery.txt` は、自動で移行されます。
 
-### 旧 SagamiNote フォルダからの引き継ぎ
-
-このアプリは SagamiNote から改名されました。新しいフォルダにこれらのファイルがなく、旧 `SagamiNote` フォルダにある場合は、初回起動時に新しいフォルダへ自動でコピーして引き継ぎます。旧フォルダは削除されません。ただし、復旧ファイルだけは、復旧または破棄したときに新旧両方のフォルダから削除されます。
-
 ## 開発
 
 Rust（edition 2024 対応）が必要です。
