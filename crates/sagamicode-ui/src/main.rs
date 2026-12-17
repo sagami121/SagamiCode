@@ -10,6 +10,7 @@ mod file_assoc;
 mod file_dialog;
 mod github_ui;
 mod image_tab;
+mod line_input;
 mod minimap;
 mod palette;
 mod preview;
@@ -742,6 +743,22 @@ enum Confirm {
     CommitAll(u8),
 }
 
+/// エラーダイアログ（git/GitHub等の失敗を明確に表示する）。
+/// ステータスバーは6秒で消えるため、失敗はここに残してコピーできる
+/// ようにする。複数同時に起きた場合はキューに積んで順に表示する。
+struct ErrorDialog {
+    title: String,
+    message: String,
+    copied: bool,
+}
+
+/// git操作の結果。コミット成功＋push失敗のような部分失敗を
+/// 成功扱いで握りつぶさないための区別。
+enum GitOpOutcome {
+    Done(String),
+    Partial { done: String, error: String },
+}
+
 /// コミット履歴パネル。
 struct HistoryPanel {
     commits: Vec<git::Commit>,
@@ -766,6 +783,42 @@ struct CommitPreview {
 /// ウィンドウだけを持つ（10 万行でも数百件）。遠くへスクロールしたら
 /// 最寄りのチェックポイント（またはウィンドウ末尾）から再計算し、
 /// 途中のチェックポイントを埋める。
+/// ハイライト行ランキャッシュ。キーは（行番号, 行テキストのハッシュ,
+/// 開始状態のハッシュ, 長大行の窓開始列）。
+type LineRunsCache = std::collections::HashMap<
+    (usize, u64, u64, usize),
+    Rc<Vec<(usize, usize, sagamicode_syntax::TokenKind)>>,
+>;
+
+/// ミニマップ描画用シェイプ済み行列のキャッシュ値
+/// （データ, フォントビット, 文字色, 行列）。
+type MinimapShapedOut = (
+    Rc<minimap::MinimapData>,
+    u32,
+    u32,
+    Rc<Vec<Option<gpui::ShapedLine>>>,
+);
+
+/// Markdownパース結果キャッシュの1件（キー, ブロック列, 取得時刻）。
+type MdCacheEntry = (
+    (u64, u64, String, String),
+    std::rc::Rc<Vec<markdown::Block>>,
+    Instant,
+);
+
+/// インデント走査キャッシュの1件（キー, 行ごとのガイド位置）。
+type IndentScanCacheEntry = ((u64, u64, usize, usize), Rc<Vec<Option<f32>>>);
+
+/// アクティブインデントガイドキャッシュの1件（キー, ガイド情報）。
+type IndentActiveCacheEntry = ((u64, u64, usize, u32), Option<(f32, usize, usize)>);
+
+/// ミニマップの描画データとマーカー（データ, 検索行, diff行）。
+type MinimapRenderData = (
+    Rc<minimap::MinimapData>,
+    Rc<Vec<usize>>,
+    Rc<Vec<(usize, DiffKind)>>,
+);
+
 struct HighlightCache {
     /// （バッファ ID, 言語）。再読込・タブ切替で作り直す。
     key: (u64, sagamicode_syntax::Language),
@@ -780,10 +833,7 @@ struct HighlightCache {
     /// 長大行の窓開始列）。編集で変わっていない行は、点滅・ホバー・
     /// スクロール等の再描画で再トークン化しない。色は描画時に
     /// 種別から引くのでテーマ／アクセント変更でも捨てなくてよい。
-    line_runs: std::collections::HashMap<
-        (usize, u64, u64, usize),
-        Rc<Vec<(usize, usize, sagamicode_syntax::TokenKind)>>,
-    >,
+    line_runs: LineRunsCache,
 }
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 256;
@@ -823,12 +873,7 @@ struct MinimapShaped {
     /// 直近の描画用シェイプ済み行列（データRc・フォント・色が同じ間は
     /// ハッシュ計算と868行分のcloneをせずRcをそのまま使う）。
     /// データRc自体を保持してポインタ再利用による誤判定を防ぐ。
-    out: Option<(
-        Rc<minimap::MinimapData>,
-        u32,
-        u32,
-        Rc<Vec<Option<gpui::ShapedLine>>>,
-    )>,
+    out: Option<MinimapShapedOut>,
 }
 
 /// ミニマップ1行分の内容ハッシュ（テキスト＋色ラン）。
@@ -973,7 +1018,7 @@ impl HighlightCache {
     }
 
     fn store_checkpoint(&mut self, line: usize, state: &sagamicode_syntax::State) {
-        if line % HIGHLIGHT_CHECKPOINT_LINES != 0 {
+        if !line.is_multiple_of(HIGHLIGHT_CHECKPOINT_LINES) {
             return;
         }
         let index = line / HIGHLIGHT_CHECKPOINT_LINES;
@@ -1111,13 +1156,7 @@ struct NoteApp {
     /// スクロールバーのつまみをドラッグ中か
     scrollbar_drag: Option<scrollbar::ScrollbarDrag>,
     /// Markdownパース結果キャッシュ（ペインごと。バッファID・版番号・パス・タイトルで判定）
-    md_cache: std::cell::RefCell<
-        [Option<(
-            (u64, u64, String, String),
-            std::rc::Rc<Vec<markdown::Block>>,
-            Instant,
-        )>; 2],
-    >,
+    md_cache: std::cell::RefCell<[Option<MdCacheEntry>; 2]>,
     /// ソース管理パネルのスナップショット（None=リポジトリなし／未取得）
     scm: Option<ScmState>,
     scm_loading: bool,
@@ -1223,12 +1262,10 @@ struct NoteApp {
     minimap_cache: std::cell::RefCell<[Option<MinimapCache>; 2]>,
     /// インデント走査のキャッシュ（ペインごと）。
     /// キー: （バッファID, 版番号, 走査開始行, 走査終了行）
-    indent_scan_cache:
-        std::cell::RefCell<[Option<((u64, u64, usize, usize), Rc<Vec<Option<f32>>>)>; 2]>,
+    indent_scan_cache: std::cell::RefCell<[Option<IndentScanCacheEntry>; 2]>,
     /// アクティブインデントガイドのキャッシュ（ペインごと）。
     /// キー: （バッファID, 版番号, カーソル行, 単位ビット）
-    indent_active_cache:
-        std::cell::RefCell<[Option<((u64, u64, usize, u32), Option<(f32, usize, usize)>)>; 2]>,
+    indent_active_cache: std::cell::RefCell<[Option<IndentActiveCacheEntry>; 2]>,
     /// 折り返しレイアウトのキャッシュ（ペインごと、編集は差分更新）
     wrap_layout_cache: std::cell::RefCell<[Option<WrapLayoutCache>; 2]>,
     /// ミニマップ領域のbounds（ペインごと。クリック位置→行変換用、canvasで更新）
@@ -1306,6 +1343,12 @@ struct NoteApp {
     md_image_cache: std::cell::RefCell<std::collections::HashMap<String, preview::MdImageState>>,
     /// ソフトのアップデート確認・ダウンロード状態
     update: update_ui::UpdateUi,
+    /// 単一行入力欄のカーソル・選択状態（全欄共通）
+    line_input: line_input::LineInput,
+    /// 表示中のエラーダイアログ（先頭が表示中、残りはキュー）
+    error_dialogs: std::collections::VecDeque<ErrorDialog>,
+    /// ソース管理の状態取得エラー（パネル内に常時表示する）
+    scm_error: Option<String>,
 }
 
 impl NoteApp {
@@ -1475,6 +1518,9 @@ impl NoteApp {
             github_avatar_cache: std::collections::HashMap::new(),
             md_image_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             update: update_ui::UpdateUi::default(),
+            line_input: line_input::LineInput::default(),
+            error_dialogs: std::collections::VecDeque::new(),
+            scm_error: None,
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
@@ -3028,6 +3074,39 @@ impl NoteApp {
         self.caret_blink_on || self.marked_utf16.is_some()
     }
 
+    /// 失敗をエラーダイアログで明確に表示する（コピー可能、消えない）。
+    /// ステータスバーにも1行目を出す。同じ内容が既に表示／キューに
+    /// あれば重複させない（定期取得の失敗で積み上がらないように）。
+    fn show_error(&mut self, title: String, message: String) {
+        let message = message.trim().to_string();
+        let message = if message.is_empty() {
+            t("msg.unknown_error").to_string()
+        } else {
+            message
+        };
+        self.status = format!("{title}: {}", message.lines().next().unwrap_or_default());
+        if self
+            .error_dialogs
+            .iter()
+            .any(|dialog| dialog.title == title && dialog.message == message)
+        {
+            return;
+        }
+        // キューが際限なく伸びないよう上限を付ける
+        if self.error_dialogs.len() >= 5 {
+            self.error_dialogs.pop_back();
+        }
+        self.error_dialogs.push_back(ErrorDialog {
+            title,
+            message,
+            copied: false,
+        });
+    }
+
+    fn close_error_dialog(&mut self) {
+        self.error_dialogs.pop_front();
+    }
+
     /// 自動保存と復旧ファイル書き出しの定期処理。
     fn start_background_loop(&self, cx: &mut Context<Self>) {
         // カーソル点滅（約500ms周期）。フェーズが変わったときだけ再描画する。
@@ -3080,18 +3159,18 @@ impl NoteApp {
         }
         self.check_external_changes(cx);
         // エクスプローラーの外部変更（作成・削除・改名）を反映する
-        if self.show_explorer {
-            if let Some(root) = self.explorer.root.clone() {
-                if root.is_dir() {
-                    self.explorer_root_missing_notified = false;
-                    if self.explorer.refresh_changed_dirs() {
-                        cx.notify();
-                    }
-                } else if !self.explorer_root_missing_notified {
-                    self.explorer_root_missing_notified = true;
-                    self.status = tf("msg.file_deleted", &[("path", &root.display().to_string())]);
+        if self.show_explorer
+            && let Some(root) = self.explorer.root.clone()
+        {
+            if root.is_dir() {
+                self.explorer_root_missing_notified = false;
+                if self.explorer.refresh_changed_dirs() {
                     cx.notify();
                 }
+            } else if !self.explorer_root_missing_notified {
+                self.explorer_root_missing_notified = true;
+                self.status = tf("msg.file_deleted", &[("path", &root.display().to_string())]);
+                cx.notify();
             }
         }
         // SCM表示中は作業ツリーの外部編集も拾う（.gitスタンプでは
@@ -3166,7 +3245,8 @@ impl NoteApp {
 
     /// モーダルダイアログ表示中か（背後の編集・IMEを止める）。
     fn modal_open(&self) -> bool {
-        self.confirm.is_some()
+        !self.error_dialogs.is_empty()
+            || self.confirm.is_some()
             || self.discard_confirm.is_some()
             || self.external_confirm.is_some()
             || self.explorer.delete_confirm.is_some()
@@ -3819,9 +3899,9 @@ impl NoteApp {
                         );
                     }
                     Err(e) => {
-                        this.status = tf(
-                            "msg.saved_commit_failed",
-                            &[("error", &localize_git_message(&e))],
+                        this.show_error(
+                            t("error.auto_commit_failed").to_string(),
+                            localize_git_message(&e),
                         );
                     }
                 }
@@ -4163,7 +4243,7 @@ impl NoteApp {
         let mut state = palette::PaletteState::new(mode, generation);
         state.prev_terminal = self.target == FocusTarget::Terminal;
         self.palette_state = Some(state);
-        self.target = FocusTarget::Palette;
+        self.focus_field_end(FocusTarget::Palette);
         self.marked_utf16 = None;
         self.open_menu = None;
         self.show_recent = false;
@@ -4200,15 +4280,14 @@ impl NoteApp {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(state) = &mut this.palette_state {
-                        if state.generation == generation
-                            && state.mode == palette::PaletteMode::File
-                        {
-                            state.files = files;
-                            state.files_truncated = truncated;
-                            state.files_loading = false;
-                            cx.notify();
-                        }
+                    if let Some(state) = &mut this.palette_state
+                        && state.generation == generation
+                        && state.mode == palette::PaletteMode::File
+                    {
+                        state.files = files;
+                        state.files_truncated = truncated;
+                        state.files_loading = false;
+                        cx.notify();
                     }
                 });
             })
@@ -4593,12 +4672,12 @@ impl NoteApp {
         if self.tab().loading || self.tab().is_readonly() || self.modal_open() {
             return;
         }
-        if let Some(item) = cx.read_from_clipboard() {
-            if let Some(text) = item.text() {
-                let text = text.to_string();
-                self.tab_mut().buffer.insert_text(&text);
-                self.mark_dirty();
-            }
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let text = text.to_string();
+            self.tab_mut().buffer.insert_text(&text);
+            self.mark_dirty();
         }
     }
 
@@ -4737,9 +4816,9 @@ impl NoteApp {
                         }
                     }
                     Err(e) => {
-                        this.status = tf(
-                            "msg.history_failed",
-                            &[("error", &localize_git_message(&e))],
+                        this.show_error(
+                            t("error.history_failed").to_string(),
+                            localize_git_message(&e),
                         );
                     }
                 }
@@ -4818,9 +4897,9 @@ impl NoteApp {
                         this.status = "SagamiCode".to_string();
                     }
                     Err(e) => {
-                        this.status = tf(
-                            "msg.old_version_failed",
-                            &[("error", &localize_git_message(&e))],
+                        this.show_error(
+                            t("error.old_version_failed").to_string(),
+                            localize_git_message(&e),
                         );
                     }
                 }
@@ -4867,6 +4946,7 @@ impl NoteApp {
         self.scm_stale = false;
         let Some(path) = self.active_repo_path() else {
             self.scm = None;
+            self.scm_error = None;
             self.scm_loading = false;
             self.scm_loading_path = None;
             self.selected_commit = None;
@@ -4892,7 +4972,13 @@ impl NoteApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = git::repo_status(&path)?;
+                    // リポジトリはあるのにstatusが失敗したら理由を返す
+                    // （「リポジトリなし」と区別してパネルに表示する）
+                    let status = match git::repo_status_result(&path) {
+                        Ok(Some(status)) => status,
+                        Ok(None) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
                     // スタッシュの作成・削除はstatusに現れないことがある
                     // （最新以外の削除等）ため、毎回取得して比較する
                     let (stashes, stash_list_error) = match git::list_stashes(&path) {
@@ -4905,30 +4991,42 @@ impl NoteApp {
                     {
                         if cached.stashes == stashes && cached.stash_list_error == stash_list_error
                         {
-                            return Some(cached);
+                            return Ok(Some(cached));
                         }
-                        return Some(ScmState {
+                        return Ok(Some(ScmState {
                             stashes,
                             stash_list_error,
                             ..cached
-                        });
+                        }));
                     }
                     let (log, log_error) = match git::repo_log(&path, 30) {
                         Ok(log) => (log, None),
                         Err(e) => (Vec::new(), Some(e)),
                     };
-                    Some(ScmState {
+                    Ok(Some(ScmState {
                         status,
                         log,
                         log_error,
                         stashes,
                         stash_list_error,
-                    })
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // 取得中にタブが切り替わっていたら古い結果を捨てる
                 if this.scm_generation == generation {
+                    let result = match result {
+                        Ok(state) => {
+                            this.scm_error = None;
+                            state
+                        }
+                        Err(error) => {
+                            // 定期取得でも失敗理由をパネル内に残す
+                            // （ダイアログだとポーリングで繰り返し出るため）
+                            this.scm_error = Some(localize_git_message(&error));
+                            None
+                        }
+                    };
                     // リポジトリが変わったらグラフ選択を外す
                     let root_changed = match (&this.scm, &result) {
                         (Some(old), Some(new)) => old.status.root != new.status.root,
@@ -4986,10 +5084,10 @@ impl NoteApp {
         label: &'static str,
         after: AfterGitOp,
         cx: &mut Context<Self>,
-        op: impl FnOnce(&std::path::Path) -> Result<String, String> + Send + 'static,
+        op: impl FnOnce(&std::path::Path) -> Result<GitOpOutcome, String> + Send + 'static,
     ) {
-        if self.git_busy.is_some() {
-            self.status = tf("msg.running", &[("label", self.git_busy.unwrap())]);
+        if let Some(busy) = self.git_busy {
+            self.status = tf("msg.running", &[("label", busy)]);
             return;
         }
         let Some(path) = self.active_repo_path() else {
@@ -5005,33 +5103,43 @@ impl NoteApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.git_busy = None;
+                // 成功・部分失敗では後始末（メッセージ消去・再読込）を行う
+                let apply_after = |this: &mut Self, cx: &mut Context<Self>| match after {
+                    AfterGitOp::ClearCommitMessage => {
+                        this.commit_message.clear();
+                        this.line_input.reset_to_end(FocusTarget::Commit, "");
+                    }
+                    // pull/sync後はファイル内容が変わっている可能性がある
+                    AfterGitOp::ReloadActive => this.reload_active(cx),
+                    AfterGitOp::None => {}
+                };
                 match result {
-                    Ok(message) => {
+                    Ok(GitOpOutcome::Done(message)) => {
                         let first = message.lines().next().unwrap_or(t("msg.done"));
                         this.status = if first.is_empty() {
                             tf("msg.label_done", &[("label", label)])
                         } else {
                             format!("{label}: {}", localize_git_message(first))
                         };
-                        match after {
-                            AfterGitOp::ClearCommitMessage => this.commit_message.clear(),
-                            // pull/sync後はファイル内容が変わっている可能性がある
-                            AfterGitOp::ReloadActive => this.reload_active(cx),
-                            AfterGitOp::None => {}
-                        }
+                        apply_after(this, cx);
+                    }
+                    Ok(GitOpOutcome::Partial { done, error }) => {
+                        // コミット成功＋push失敗等。成功分は反映しつつ、
+                        // 失敗はダイアログで明確に表示する
+                        apply_after(this, cx);
+                        this.show_error(
+                            tf("error.failed", &[("label", label)]),
+                            format!(
+                                "{}\n{}",
+                                localize_git_message(&done),
+                                localize_git_message(&error)
+                            ),
+                        );
                     }
                     Err(e) => {
-                        this.status = tf(
-                            "msg.label_failed",
-                            &[
-                                ("label", label),
-                                (
-                                    "error",
-                                    &localize_git_message(
-                                        e.lines().next().unwrap_or(t("msg.unknown_error")),
-                                    ),
-                                ),
-                            ],
+                        this.show_error(
+                            tf("error.failed", &[("label", label)]),
+                            localize_git_message(&e),
                         );
                     }
                 }
@@ -5059,17 +5167,19 @@ impl NoteApp {
 
     fn git_push_pull(&mut self, push: bool, cx: &mut Context<Self>) {
         if push {
-            self.run_git_op("git push", AfterGitOp::None, cx, |path| git::push(path));
+            self.run_git_op("git push", AfterGitOp::None, cx, |path| {
+                git::push(path).map(GitOpOutcome::Done)
+            });
         } else {
             self.run_git_op("git pull", AfterGitOp::ReloadActive, cx, |path| {
-                git::pull(path)
+                git::pull(path).map(GitOpOutcome::Done)
             });
         }
     }
 
     fn git_sync(&mut self, cx: &mut Context<Self>) {
         self.run_git_op(t("common.sync"), AfterGitOp::ReloadActive, cx, |path| {
-            git::sync(path)
+            git::sync(path).map(GitOpOutcome::Done)
         });
     }
 
@@ -5085,7 +5195,7 @@ impl NoteApp {
         let message = self.commit_message.trim().to_string();
         if message.is_empty() {
             self.status = t("msg.enter_commit_message").to_string();
-            self.target = FocusTarget::Commit;
+            self.focus_field_end(FocusTarget::Commit);
             return;
         }
         let Some(scm) = &self.scm else {
@@ -5099,7 +5209,10 @@ impl NoteApp {
             return;
         }
         if scm.status.changes.iter().any(|change| change.status == 'C') {
-            self.status = t("gitmsg.resolve_conflicts_first").to_string();
+            self.show_error(
+                tf("error.failed", &[("label", t("common.commit"))]),
+                t("gitmsg.resolve_conflicts_first").to_string(),
+            );
             return;
         }
         let has_staged = scm.status.changes.iter().any(|change| change.staged);
@@ -5121,36 +5234,36 @@ impl NoteApp {
                 };
                 match mode {
                     1 => match git::push(path) {
-                        Ok(pushed) => Ok(format!(
+                        Ok(pushed) => Ok(GitOpOutcome::Done(format!(
                             "{} / push: {}",
                             localize_git_message(&committed),
                             localize_git_message(&pushed)
-                        )),
-                        Err(e) => Ok(tf(
-                            "msg.committed_push_failed",
-                            &[
-                                ("committed", &localize_git_message(&committed)),
-                                ("error", &localize_git_message(&e)),
-                            ],
-                        )),
+                        ))),
+                        Err(e) => Ok(GitOpOutcome::Partial {
+                            done: tf(
+                                "error.committed_push_failed",
+                                &[("committed", &localize_git_message(&committed))],
+                            ),
+                            error: e,
+                        }),
                     },
                     2 => match git::sync(path) {
-                        Ok(synced) => Ok(tf(
+                        Ok(synced) => Ok(GitOpOutcome::Done(tf(
                             "msg.committed_synced",
                             &[
                                 ("committed", &localize_git_message(&committed)),
                                 ("synced", &localize_git_message(&synced)),
                             ],
-                        )),
-                        Err(e) => Ok(tf(
-                            "msg.committed_sync_failed",
-                            &[
-                                ("committed", &localize_git_message(&committed)),
-                                ("error", &localize_git_message(&e)),
-                            ],
-                        )),
+                        ))),
+                        Err(e) => Ok(GitOpOutcome::Partial {
+                            done: tf(
+                                "error.committed_sync_failed",
+                                &[("committed", &localize_git_message(&committed))],
+                            ),
+                            error: e,
+                        }),
                     },
-                    _ => Ok(committed),
+                    _ => Ok(GitOpOutcome::Done(committed)),
                 }
             },
         );
@@ -5159,11 +5272,11 @@ impl NoteApp {
     fn git_stage(&mut self, rel_path: String, stage: bool, cx: &mut Context<Self>) {
         if stage {
             self.run_git_op(t("msg.stage"), AfterGitOp::None, cx, move |path| {
-                git::stage_file(path, &rel_path)
+                git::stage_file(path, &rel_path).map(GitOpOutcome::Done)
             });
         } else {
             self.run_git_op(t("msg.unstage"), AfterGitOp::None, cx, move |path| {
-                git::unstage_file(path, &rel_path)
+                git::unstage_file(path, &rel_path).map(GitOpOutcome::Done)
             });
         }
     }
@@ -5190,7 +5303,7 @@ impl NoteApp {
             t("msg.discard_changes"),
             AfterGitOp::ReloadActive,
             cx,
-            move |path| git::discard_file_scoped(path, &rel_path, scope),
+            move |path| git::discard_file_scoped(path, &rel_path, scope).map(GitOpOutcome::Done),
         );
     }
 
@@ -5413,8 +5526,10 @@ impl NoteApp {
                         this.compute_diff_states(tab_id, root, rel_path, staged, seq, lines, cx);
                     }
                     Err(e) => {
-                        this.status =
-                            tf("msg.diff_failed", &[("error", &localize_git_message(&e))]);
+                        this.show_error(
+                            t("error.diff_failed").to_string(),
+                            localize_git_message(&e),
+                        );
                     }
                 }
                 cx.notify();
@@ -5425,6 +5540,8 @@ impl NoteApp {
 
     /// diffタブのハイライト開始状態をバックグラウンドで計算する。
     /// 完了までは表示範囲内だけ状態を辿る近似描画になる。
+    // 描画・計算に必要な値が多く、構造体にまとめるより引数の方が読みやすいため許容する。
+    #[allow(clippy::too_many_arguments)]
     fn compute_diff_states(
         &mut self,
         tab_id: u64,
@@ -5553,7 +5670,7 @@ impl NoteApp {
         if path.is_file() {
             self.open_path(path, cx);
         } else {
-            self.status = tf("msg.file_missing_deleted", &[("path", &rel_path)]);
+            self.status = tf("msg.file_missing_deleted", &[("path", rel_path)]);
         }
     }
 
@@ -6181,17 +6298,18 @@ impl NoteApp {
             }
             MenuAction::Find => {
                 self.find_open = true;
-                self.target = FocusTarget::Search;
-                if let Some(text) = self.tab().buffer.selected_text() {
-                    if !text.contains('\n') {
-                        self.search_query = text;
-                    }
+                if self.target == FocusTarget::Editor
+                    && let Some(text) = self.tab().buffer.selected_text()
+                    && !text.contains('\n')
+                {
+                    self.search_query = text;
                 }
+                self.focus_field_end(FocusTarget::Search);
             }
             MenuAction::Replace => {
                 self.find_open = true;
                 self.replace_open = true;
-                self.target = FocusTarget::Search;
+                self.focus_field_end(FocusTarget::Search);
             }
             MenuAction::ToggleLineNumbers => {
                 self.config.show_line_numbers = !self.config.show_line_numbers;
@@ -6308,6 +6426,23 @@ impl NoteApp {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
+
+        // エラーダイアログ表示中はEsc／Enterで閉じるだけ
+        // （背後のダイアログや編集より優先する）
+        if !self.error_dialogs.is_empty() {
+            if matches!(key, "escape" | "enter") {
+                self.close_error_dialog();
+            }
+            cx.notify();
+            return;
+        }
+
+        // 単一行入力欄の編集キー（矢印・Home/End・選択・コピペ等）。
+        // 欄ごとの確定操作（Enter/Esc/Tab）やグローバルショートカット
+        // （Ctrl+F等）は消費せず後段へ流す。
+        if self.handle_line_input_key(key, ctrl, shift, alt, cx) {
+            return;
+        }
 
         // 「新しいプロジェクトを作成」ダイアログ（名前入力はIME経由）
         if self.new_project.is_some() {
@@ -6670,17 +6805,22 @@ impl NoteApp {
                 }
                 "f" => {
                     self.find_open = true;
-                    self.target = FocusTarget::Search;
-                    if let Some(text) = self.tab().buffer.selected_text() {
-                        if !text.contains('\n') {
+                    if self.target != FocusTarget::Search {
+                        if self.target == FocusTarget::Editor
+                            && let Some(text) = self.tab().buffer.selected_text()
+                            && !text.contains('\n')
+                        {
                             self.search_query = text;
                         }
+                        self.focus_field_end(FocusTarget::Search);
                     }
                 }
                 "h" => {
                     self.find_open = true;
                     self.replace_open = true;
-                    self.target = FocusTarget::Search;
+                    if self.target != FocusTarget::Search {
+                        self.focus_field_end(FocusTarget::Search);
+                    }
                 }
                 "a" if self.target == FocusTarget::Editor => {
                     self.tab_mut().buffer.select_all();
@@ -6736,39 +6876,39 @@ impl NoteApp {
                 "-" => self.set_zoom(self.config.font_size - 1.0),
                 "0" => self.set_zoom(14.0),
                 "v" if self.target == FocusTarget::Commit => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let text = text.replace(['\n', '\r'], " ");
-                            self.commit_message.push_str(&text);
-                        }
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let text = text.replace(['\n', '\r'], " ");
+                        self.commit_message.push_str(&text);
                     }
                 }
                 "v" if self.target == FocusTarget::StashMessage => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let text = text.replace(['\n', '\r'], " ");
-                            self.stash_message.push_str(&text);
-                            self.stash_error = None;
-                        }
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let text = text.replace(['\n', '\r'], " ");
+                        self.stash_message.push_str(&text);
+                        self.stash_error = None;
                     }
                 }
                 "v" if self.target == FocusTarget::ExplorerInput => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let text = text.replace(['\n', '\r', '/', '\\'], "");
-                            self.explorer.input.push_str(&text);
-                        }
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let text = text.replace(['\n', '\r', '/', '\\'], "");
+                        self.explorer.input.push_str(&text);
                     }
                 }
                 "v" if matches!(self.target, FocusTarget::Search | FocusTarget::Replace) => {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(text) = item.text() {
-                            let text = text.replace(['\n', '\r'], " ");
-                            if self.target == FocusTarget::Search {
-                                self.search_query.push_str(&text);
-                            } else {
-                                self.replace_query.push_str(&text);
-                            }
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let text = text.replace(['\n', '\r'], " ");
+                        if self.target == FocusTarget::Search {
+                            self.search_query.push_str(&text);
+                        } else {
+                            self.replace_query.push_str(&text);
                         }
                     }
                 }
@@ -7150,28 +7290,7 @@ impl NoteApp {
                 let tab = self.tab();
                 pos_to_utf16_offset(&tab.buffer, tab.buffer.cursor())
             }
-            FocusTarget::Search => utf16_len(&self.search_query),
-            FocusTarget::Replace => utf16_len(&self.replace_query),
-            FocusTarget::Commit => utf16_len(&self.commit_message),
-            FocusTarget::StashMessage => utf16_len(&self.stash_message),
-            FocusTarget::ExplorerInput => utf16_len(&self.explorer.input),
-            FocusTarget::NewProject => self
-                .new_project
-                .as_ref()
-                .map(|state| utf16_len(&state.name))
-                .unwrap_or(0),
-            FocusTarget::Palette => self
-                .palette_state
-                .as_ref()
-                .map(|state| utf16_len(&state.query))
-                .unwrap_or(0),
-            FocusTarget::BranchName => self
-                .branch_dialog
-                .as_ref()
-                .map(|dialog| utf16_len(&dialog.new_name))
-                .unwrap_or(0),
-            FocusTarget::AccentColor if self.accent_input_active() => utf16_len(&self.accent_input),
-            FocusTarget::AccentColor => {
+            FocusTarget::AccentColor if !self.accent_input_active() => {
                 let tab = self.tab();
                 pos_to_utf16_offset(&tab.buffer, tab.buffer.cursor())
             }
@@ -7181,6 +7300,11 @@ impl NoteApp {
                 .as_ref()
                 .map(|text| utf16_len(text))
                 .unwrap_or(0),
+            target => {
+                let text = self.field_text(target);
+                let caret = self.line_input.caret_for(target, &text);
+                utf16_len(&text[..caret])
+            }
         }
     }
 
@@ -7237,66 +7361,15 @@ impl NoteApp {
                 if self.target == FocusTarget::BranchName && self.branch_dialog.is_none() {
                     return;
                 }
-                let mut palette_query = String::new();
-                let mut project_name = String::new();
-                let mut branch_name = String::new();
-                let field = match self.target {
-                    FocusTarget::AccentColor => &mut self.accent_input,
-                    FocusTarget::Search => &mut self.search_query,
-                    FocusTarget::Replace => &mut self.replace_query,
-                    FocusTarget::StashMessage => &mut self.stash_message,
-                    FocusTarget::ExplorerInput => &mut self.explorer.input,
-                    FocusTarget::NewProject => {
-                        project_name = self
-                            .new_project
-                            .as_ref()
-                            .map(|state| state.name.clone())
-                            .unwrap_or_default();
-                        &mut project_name
-                    }
-                    FocusTarget::BranchName => {
-                        branch_name = self
-                            .branch_dialog
-                            .as_ref()
-                            .map(|dialog| dialog.new_name.clone())
-                            .unwrap_or_default();
-                        &mut branch_name
-                    }
-                    FocusTarget::Palette => {
-                        palette_query = self
-                            .palette_state
-                            .as_ref()
-                            .map(|state| state.query.clone())
-                            .unwrap_or_default();
-                        &mut palette_query
-                    }
-                    _ => &mut self.commit_message,
-                };
-                let len = utf16_len(field);
-                let start = utf16_to_byte(field, range.start.min(len));
-                let end = utf16_to_byte(field, range.end.min(len)).max(start);
+                let target = self.target;
+                let mut field = self.field_text(target);
+                let len = utf16_len(&field);
+                let start = utf16_to_byte(&field, range.start.min(len));
+                let end = utf16_to_byte(&field, range.end.min(len)).max(start);
                 field.replace_range(start..end, text);
-                if self.target == FocusTarget::AccentColor {
-                    self.accent_input_error = false;
-                }
-                if self.target == FocusTarget::Palette {
-                    if let Some(state) = &mut self.palette_state {
-                        state.query = palette_query;
-                        state.selected = 0;
-                    }
-                }
-                if self.target == FocusTarget::NewProject
-                    && let Some(state) = &mut self.new_project
-                {
-                    state.name = project_name;
-                    state.error = None;
-                }
-                if self.target == FocusTarget::BranchName
-                    && let Some(dialog) = &mut self.branch_dialog
-                {
-                    dialog.new_name = branch_name;
-                    dialog.error = None;
-                }
+                self.set_field_text(target, field);
+                // カーソルは挿入文字列の末尾（変換中は変換範囲の末尾）
+                self.line_input.set_caret(target, start + text.len(), None);
             }
         }
     }
@@ -7374,12 +7447,23 @@ impl EntityInputHandler for NoteApp {
                 reversed: false,
             });
         }
-        if self.target == FocusTarget::Editor {
-            if let Some((start, end)) = self.tab().buffer.selection_range() {
-                let buffer = &self.tab().buffer;
+        if self.target == FocusTarget::Editor
+            && let Some((start, end)) = self.tab().buffer.selection_range()
+        {
+            let buffer = &self.tab().buffer;
+            return Some(UTF16Selection {
+                range: pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end),
+                reversed: false,
+            });
+        }
+        if line_input::field_index(self.target).is_some()
+            && !(self.target == FocusTarget::AccentColor && !self.accent_input_active())
+        {
+            let text = self.field_text(self.target);
+            if let Some((start, end)) = self.line_input.selection_for(self.target, &text) {
                 return Some(UTF16Selection {
-                    range: pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end),
-                    reversed: false,
+                    range: utf16_len(&text[..start])..utf16_len(&text[..end]),
+                    reversed: self.line_input.caret_for(self.target, &text) == start,
                 });
             }
         }
@@ -7412,6 +7496,10 @@ impl EntityInputHandler for NoteApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // エラーダイアログ表示中は背後へ入力しない
+        if !self.error_dialogs.is_empty() {
+            return;
+        }
         if self.target == FocusTarget::Terminal {
             if self.show_settings
                 || self.modal_open()
@@ -7438,10 +7526,18 @@ impl EntityInputHandler for NoteApp {
         let already_recorded = self.marked_undo_recorded;
         self.marked_undo_recorded = false;
         let range = range.or(marked).unwrap_or_else(|| {
-            if self.target == FocusTarget::Editor {
-                if let Some((start, end)) = self.tab().buffer.selection_range() {
-                    let buffer = &self.tab().buffer;
-                    return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+            if self.target == FocusTarget::Editor
+                && let Some((start, end)) = self.tab().buffer.selection_range()
+            {
+                let buffer = &self.tab().buffer;
+                return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+            }
+            if line_input::field_index(self.target).is_some()
+                && !(self.target == FocusTarget::AccentColor && !self.accent_input_active())
+            {
+                let text = self.field_text(self.target);
+                if let Some((start, end)) = self.line_input.selection_for(self.target, &text) {
+                    return utf16_len(&text[..start])..utf16_len(&text[..end]);
                 }
             }
             let caret = self.ime_caret();
@@ -7461,6 +7557,10 @@ impl EntityInputHandler for NoteApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // エラーダイアログ表示中は背後へ入力しない
+        if !self.error_dialogs.is_empty() {
+            return;
+        }
         if self.target == FocusTarget::Terminal {
             if self.show_settings
                 || self.modal_open()
@@ -7488,10 +7588,18 @@ impl EntityInputHandler for NoteApp {
         }
         let marked = self.marked_utf16.take();
         let range = range.or(marked).unwrap_or_else(|| {
-            if self.target == FocusTarget::Editor {
-                if let Some((start, end)) = self.tab().buffer.selection_range() {
-                    let buffer = &self.tab().buffer;
-                    return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+            if self.target == FocusTarget::Editor
+                && let Some((start, end)) = self.tab().buffer.selection_range()
+            {
+                let buffer = &self.tab().buffer;
+                return pos_to_utf16_offset(buffer, start)..pos_to_utf16_offset(buffer, end);
+            }
+            if line_input::field_index(self.target).is_some()
+                && !(self.target == FocusTarget::AccentColor && !self.accent_input_active())
+            {
+                let text = self.field_text(self.target);
+                if let Some((start, end)) = self.line_input.selection_for(self.target, &text) {
+                    return utf16_len(&text[..start])..utf16_len(&text[..end]);
                 }
             }
             let caret = self.ime_caret();
@@ -7617,9 +7725,9 @@ impl EntityInputHandler for NoteApp {
 // ---------- 描画 ----------
 
 impl NoteApp {
-    /// 上段：アプリマーク＋メニューバー＋タイトルバー一体。
-    /// 空き領域ドラッグでウィンドウ移動、ダブルクリックで最大化。
-    /// ドロップダウンは render_menu_overlay で最前面に描く。
+    // 上段：アプリマーク＋メニューバー＋タイトルバー一体。
+    // 空き領域ドラッグでウィンドウ移動、ダブルクリックで最大化。
+    // ドロップダウンは render_menu_overlay で最前面に描く。
 
     /// 上部バーの更新ボタン（更新があるときだけアカウント表示の左に出す）。
     /// ダウンロード中は進捗%を表示し、クリックでダイアログを再表示する。
@@ -7872,10 +7980,8 @@ impl NoteApp {
                         match area {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => {
-                                if this.request_quit(window) {
-                                    window.remove_window();
-                                }
+                            WindowControlArea::Close if this.request_quit(window) => {
+                                window.remove_window();
                             }
                             _ => {}
                         }
@@ -8985,103 +9091,43 @@ impl NoteApp {
         light: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let field = |label: &'static str,
-                     value: &str,
-                     target: FocusTarget,
-                     cx: &mut Context<NoteApp>| {
-            let active = self.target == target;
-            // IME変換中はその範囲に下線
-            let (before, marked, after) = if active {
-                if let Some(range) = &self.marked_utf16 {
-                    let start = utf16_to_byte(value, range.start);
-                    let end = utf16_to_byte(value, range.end);
-                    (
-                        value[..start].to_string(),
-                        value[start..end].to_string(),
-                        value[end..].to_string(),
+        let field =
+            |label: &'static str, value: &str, target: FocusTarget, cx: &mut Context<NoteApp>| {
+                let active = self.target == target;
+                div()
+                    .id(label)
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .h(px(30.0))
+                    .w(px(220.0))
+                    .rounded_md()
+                    .bg(rgb(palette.input))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    }))
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(rgb(palette.text))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .line_height(px(20.0))
+                            .text_color(rgb(palette.muted))
+                            .child(label),
                     )
-                } else {
-                    (value.to_string(), String::new(), String::new())
-                }
-            } else {
-                (value.to_string(), String::new(), String::new())
+                    .child(line_input::render_line_input(
+                        self, target, value, None, palette, cx,
+                    ))
             };
-            // 入力対象のときだけIME登録用canvasを重ねる（コミット欄と同じ方式）
-            let ime = if active {
-                Some(self.ime_canvas(cx, false, true))
-            } else {
-                None
-            };
-            div()
-                .id(label)
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .h(px(30.0))
-                .w(px(220.0))
-                .rounded_md()
-                .bg(rgb(palette.input))
-                .border_1()
-                .border_color(rgb(if active {
-                    palette.accent
-                } else {
-                    palette.border
-                }))
-                .text_sm()
-                .line_height(px(20.0))
-                .text_color(rgb(palette.text))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.reset_caret_blink();
-                        if this.target != target {
-                            // 別欄の変換中範囲を持ち越さない
-                            this.marked_utf16 = None;
-                            this.marked_undo_recorded = false;
-                        }
-                        this.target = target;
-                        cx.notify();
-                    }),
-                )
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .line_height(px(20.0))
-                        .text_color(rgb(palette.muted))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(20.0))
-                        .line_height(px(20.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(before)
-                        .when(!marked.is_empty(), |el| {
-                            el.child(div().underline().child(marked))
-                        })
-                        .child(after)
-                        .when(active, |el| {
-                            el.child(
-                                div()
-                                    .w(px(2.0))
-                                    .h(px(16.0))
-                                    .flex_shrink_0()
-                                    .when(self.caret_visible(), |el| el.bg(rgb(palette.accent))),
-                            )
-                        }),
-                )
-                .when_some(ime, |el, ime| el.child(ime))
-        };
         let small_button = |label: &'static str,
                             tip: &'static str,
                             action: fn(&mut NoteApp),
@@ -9341,7 +9387,7 @@ impl NoteApp {
         let Some(language) = tab
             .path
             .as_ref()
-            .and_then(|path| sagamicode_syntax::language_for_path(path))
+            .and_then(sagamicode_syntax::language_for_path)
         else {
             return vec![empty; windows.len()];
         };
@@ -10000,20 +10046,13 @@ impl NoteApp {
     }
 
     /// ミニマップの描画データとマーカー（キャッシュ付き）。
-    fn minimap_render_data(
-        &self,
-        palette: Palette,
-    ) -> (
-        Rc<minimap::MinimapData>,
-        Rc<Vec<usize>>,
-        Rc<Vec<(usize, DiffKind)>>,
-    ) {
+    fn minimap_render_data(&self, palette: Palette) -> MinimapRenderData {
         let tab = self.tab();
         let dark = self.config.dark;
         let language = if self.config.syntax_highlight {
             tab.path
                 .as_ref()
-                .and_then(|path| sagamicode_syntax::language_for_path(path))
+                .and_then(sagamicode_syntax::language_for_path)
                 .filter(|lang| *lang != sagamicode_syntax::Language::PlainText)
         } else {
             None
@@ -10790,9 +10829,10 @@ fn replace_file(temp: &std::path::Path, target: &std::path::Path) -> std::io::Re
             )
         };
         if ok != 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        return Err(std::io::Error::last_os_error());
     }
     #[cfg(not(windows))]
     {
@@ -10819,9 +10859,7 @@ fn acquire_instance_lock() -> Option<std::fs::File> {
 
 /// テキストファイルを安全に読む（サイズ上限・バイナリ/UTF-16拒否）。
 /// 戻り値: (バッファ, 文字コード, 改行, stamp, 内容ハッシュ, BOM有無)
-fn read_text_file(
-    path: &std::path::Path,
-) -> Result<
+type ReadTextFileResult = Result<
     (
         Buffer,
         Encoding,
@@ -10831,7 +10869,9 @@ fn read_text_file(
         bool,
     ),
     String,
-> {
+>;
+
+fn read_text_file(path: &std::path::Path) -> ReadTextFileResult {
     let meta = std::fs::metadata(path).map_err(|e| {
         tf(
             "msg.open_failed",
@@ -10846,7 +10886,7 @@ fn read_text_file(
             "msg.open_failed",
             &[
                 ("path", &path.display().to_string()),
-                ("error", &t("msg.dialog_failed")),
+                ("error", t("msg.dialog_failed")),
             ],
         ));
     }
@@ -11176,6 +11216,7 @@ impl Render for NoteApp {
         self.normalize_panes();
         self.measure_editor_font(window);
         self.measure_tab_titles(window);
+        self.measure_line_inputs(window);
         // アニメーション状態の更新（開閉の確定・切替検知・ティッカー開始）
         self.update_anim_state(cx);
         // ターミナルのグリッド／PTYサイズをパネルサイズに合わせる
@@ -11245,6 +11286,7 @@ impl Render for NoteApp {
                 this.on_tab_drag_move(event, cx);
                 this.on_terminal_mouse_move(event, cx);
                 this.on_terminal_height_drag_move(event, cx);
+                this.on_line_input_drag_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -11256,6 +11298,7 @@ impl Render for NoteApp {
                     this.on_tab_drag_end(cx);
                     this.on_terminal_mouse_up(cx);
                     this.on_terminal_height_drag_end(cx);
+                    this.on_line_input_drag_end();
                 }),
             )
             // 上段：アプリマーク＋メニューバー＋タイトルバー一体
@@ -11435,6 +11478,10 @@ impl Render for NoteApp {
             // 認証コードダイアログは設定／セットアップより前面
             .when(self.github_login_dialog, |el| {
                 el.child(ui::render_github_login_dialog(self, palette, light, cx))
+            })
+            // エラーダイアログは最前面
+            .when(!self.error_dialogs.is_empty(), |el| {
+                el.child(ui::render_error_dialog(self, palette, cx))
             })
     }
 }

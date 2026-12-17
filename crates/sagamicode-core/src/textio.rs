@@ -257,7 +257,7 @@ fn finish_decoded(
 /// 置換文字にして `lossy` を立てる。
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> (String, bool) {
     let mut lossy = bytes.len() % 2 == 1;
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
         if little_endian {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {
@@ -279,9 +279,9 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> (String, bool) {
 
 /// UTF-32 バイト列をデコードする（保存時は UTF-8 化される前提）。
 fn decode_utf32(bytes: &[u8], little_endian: bool) -> (String, bool) {
-    let mut lossy = bytes.len() % 4 != 0;
+    let mut lossy = !bytes.len().is_multiple_of(4);
     let mut text = String::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let value = if little_endian {
             u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
         } else {
@@ -322,7 +322,7 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Encoding> {
     let mut be_ascii = 0usize;
     let mut nul_pairs = 0usize;
     // 先頭 512 ペア（1KB）だけ見る。
-    for pair in bytes.chunks_exact(2).take(512) {
+    for pair in bytes.as_chunks::<2>().0.iter().take(512) {
         match (pair[0], pair[1]) {
             (b, 0) if is_ascii_text(b) => {
                 le_ascii += 1;

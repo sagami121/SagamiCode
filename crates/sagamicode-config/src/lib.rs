@@ -527,11 +527,12 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
         match key.trim() {
             "dark" => set_bool!(dark),
             "font_size" => {
-                if let Ok(size) = value.parse::<f32>() {
-                    if size.is_finite() && size > 0.0 {
-                        config.font_size = size;
-                        recognized += 1;
-                    }
+                if let Ok(size) = value.parse::<f32>()
+                    && size.is_finite()
+                    && size > 0.0
+                {
+                    config.font_size = size;
+                    recognized += 1;
                 }
             }
             "show_line_numbers" => set_bool!(show_line_numbers),
@@ -551,11 +552,11 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
                 recognized += 1;
             }
             "panel_width" => {
-                if let Ok(width) = value.parse::<f32>() {
-                    if width.is_finite() {
-                        config.panel_width = width.clamp(PANEL_WIDTH_MIN, PANEL_WIDTH_MAX);
-                        recognized += 1;
-                    }
+                if let Ok(width) = value.parse::<f32>()
+                    && width.is_finite()
+                {
+                    config.panel_width = width.clamp(PANEL_WIDTH_MIN, PANEL_WIDTH_MAX);
+                    recognized += 1;
                 }
             }
             "restore_session" => set_bool!(restore_session),
@@ -588,12 +589,11 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
                 }
             }
             "terminal_height" => {
-                if let Ok(height) = value.parse::<f32>() {
-                    if height.is_finite() {
-                        config.terminal_height =
-                            height.clamp(TERMINAL_HEIGHT_MIN, TERMINAL_HEIGHT_MAX);
-                        recognized += 1;
-                    }
+                if let Ok(height) = value.parse::<f32>()
+                    && height.is_finite()
+                {
+                    config.terminal_height = height.clamp(TERMINAL_HEIGHT_MIN, TERMINAL_HEIGHT_MAX);
+                    recognized += 1;
                 }
             }
             "recent_command" if !value.is_empty() => {
@@ -764,10 +764,10 @@ fn load_with_migration<T>(
             Some(value) => {
                 // 移行先への書き込みが成功した場合だけマーカーを残す。
                 // シリアライズ失敗時は書かず、値はメモリ上でのみ使う。
-                if let Some(serialized) = to_toml(&value) {
-                    if write_text_atomic(&new_toml, &serialized) {
-                        write_migration_marker(dir, name);
-                    }
+                if let Some(serialized) = to_toml(&value)
+                    && write_text_atomic(&new_toml, &serialized)
+                {
+                    write_migration_marker(dir, name);
                 }
                 return Some(value);
             }

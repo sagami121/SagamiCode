@@ -161,6 +161,9 @@ pub(crate) struct TerminalHeightDrag {
     start_height: f32,
 }
 
+/// 描画スナップショットのキャッシュ（キー, スナップショット）。
+type SnapshotCache = Rc<std::cell::RefCell<Option<(u64, Rc<TermSnapshot>)>>>;
+
 /// ターミナルパネル全体の状態（NoteAppが保持する）。
 pub(crate) struct TerminalPanelState {
     /// パネルを開いているか（閉じるアニメーション中も true のまま
@@ -196,7 +199,7 @@ pub(crate) struct TerminalPanelState {
     /// シェイプ済みランのキャッシュ（キー: テキスト＋スタイルのハッシュ）。
     shaped_cache: Rc<std::cell::RefCell<HashMap<u64, gpui::ShapedLine>>>,
     /// 描画スナップショットのキャッシュ（キー, スナップショット）。
-    snapshot_cache: Rc<std::cell::RefCell<Option<(u64, Rc<TermSnapshot>)>>>,
+    snapshot_cache: SnapshotCache,
 }
 
 impl Default for TerminalPanelState {
@@ -1243,9 +1246,10 @@ impl NoteApp {
                         if open { 8 } else { 50 }
                     } else if sessions.iter().any(|s| s.pending_bytes > 0) {
                         if open { 16 } else { 100 }
-                    } else if sessions.iter().any(|s| s.process_exited && !s.exited) {
-                        50
-                    } else if sessions.iter().any(|s| s.bell_flash_until.is_some()) {
+                    } else if sessions
+                        .iter()
+                        .any(|s| (s.process_exited && !s.exited) || s.bell_flash_until.is_some())
+                    {
                         50
                     } else if sessions.iter().any(|s| !s.exited) {
                         if open { 33 } else { 250 }
@@ -1740,10 +1744,7 @@ impl NoteApp {
 
     /// 選択範囲をクリップボードへコピーする。
     fn terminal_copy(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .terminal
-            .session()
-            .and_then(|session| selection_text(session));
+        let text = self.terminal.session().and_then(selection_text);
         if let Some(text) = text
             && !text.is_empty()
         {
@@ -2103,21 +2104,21 @@ impl NoteApp {
             return;
         }
         // マウスレポート有効時はアプリへ渡す（Shiftで通常操作へ回す）
-        if self.mouse_reporting_active() && !event.modifiers.shift {
-            if let Some((col, row)) = self.terminal_grid_cell_for_point(event.position) {
-                if let Some(button) = Self::term_mouse_button(event.button) {
-                    self.terminal.context_menu = None;
-                    if let Some(session) = self.terminal.session_mut() {
-                        session.reported_button = Some(event.button);
-                        session.reported_cell = (col, row);
-                        session.selection = None;
-                        session.selecting = false;
-                    }
-                    self.send_mouse_report(button, col, row, true, false, event.modifiers);
-                    cx.notify();
-                    return;
-                }
+        if self.mouse_reporting_active()
+            && !event.modifiers.shift
+            && let Some((col, row)) = self.terminal_grid_cell_for_point(event.position)
+            && let Some(button) = Self::term_mouse_button(event.button)
+        {
+            self.terminal.context_menu = None;
+            if let Some(session) = self.terminal.session_mut() {
+                session.reported_button = Some(event.button);
+                session.reported_cell = (col, row);
+                session.selection = None;
+                session.selecting = false;
             }
+            self.send_mouse_report(button, col, row, true, false, event.modifiers);
+            cx.notify();
+            return;
         }
         match event.button {
             MouseButton::Right => {
@@ -3871,6 +3872,18 @@ fn paint_terminal_snapshot(
     }
 }
 
+impl NoteApp {
+    /// カーソルの表示位置（列, 表示行）。スクロールバック表示中は
+    /// 表示範囲の下端に寄せる（IME候補ウィンドウ位置用）。
+    pub(crate) fn terminal_cursor_cell(&self) -> Option<(usize, usize)> {
+        let session = self.terminal.session()?;
+        let (col, row) = session.term.cursor();
+        let view_row =
+            (row + session.effective_scroll_offset()).min(session.term.rows().saturating_sub(1));
+        Some((col, view_row))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4128,17 +4141,5 @@ mod tests {
         let text = selection_text(&session).unwrap();
         assert!(text.contains("e\u{301} alt"), "{text:?}");
         assert!(!text.contains("main"), "{text:?}");
-    }
-}
-
-impl NoteApp {
-    /// カーソルの表示位置（列, 表示行）。スクロールバック表示中は
-    /// 表示範囲の下端に寄せる（IME候補ウィンドウ位置用）。
-    pub(crate) fn terminal_cursor_cell(&self) -> Option<(usize, usize)> {
-        let session = self.terminal.session()?;
-        let (col, row) = session.term.cursor();
-        let view_row =
-            (row + session.effective_scroll_offset()).min(session.term.rows().saturating_sub(1));
-        Some((col, view_row))
     }
 }

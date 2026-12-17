@@ -67,13 +67,12 @@ impl NoteApp {
                 .spawn(async move {
                     let dir = config::config_dir();
                     let mut tokens = github::load_tokens(&dir)?;
-                    if tokens.expiring_soon() {
-                        if let Some(refresh) = tokens.refresh_token.clone() {
-                            if let Ok(refreshed) = github::refresh_tokens(&refresh) {
-                                tokens = refreshed;
-                                let _ = github::save_tokens(&dir, &tokens);
-                            }
-                        }
+                    if tokens.expiring_soon()
+                        && let Some(refresh) = tokens.refresh_token.clone()
+                        && let Ok(refreshed) = github::refresh_tokens(&refresh)
+                    {
+                        tokens = refreshed;
+                        let _ = github::save_tokens(&dir, &tokens);
                     }
                     crate::git::set_github_token(Some(tokens.access_token.clone()));
                     fetch_user_and_avatar(&tokens).ok()
@@ -401,14 +400,13 @@ impl NoteApp {
     fn load_fresh_token() -> Option<String> {
         let dir = config::config_dir();
         let mut tokens = github::load_tokens(&dir)?;
-        if tokens.expiring_soon() {
-            if let Some(refresh) = tokens.refresh_token.clone() {
-                if let Ok(refreshed) = github::refresh_tokens(&refresh) {
-                    tokens = refreshed;
-                    let _ = github::save_tokens(&dir, &tokens);
-                    crate::git::set_github_token(Some(tokens.access_token.clone()));
-                }
-            }
+        if tokens.expiring_soon()
+            && let Some(refresh) = tokens.refresh_token.clone()
+            && let Ok(refreshed) = github::refresh_tokens(&refresh)
+        {
+            tokens = refreshed;
+            let _ = github::save_tokens(&dir, &tokens);
+            crate::git::set_github_token(Some(tokens.access_token.clone()));
         }
         Some(tokens.access_token)
     }
@@ -462,7 +460,7 @@ impl NoteApp {
                         this.status = tf("github.gist_created", &[("url", &url)]);
                     }
                     Err(error) => {
-                        this.status = tf("github.gist_failed", &[("error", &error)]);
+                        this.show_error(t("error.gist_failed").to_string(), error);
                     }
                 }
                 cx.notify();

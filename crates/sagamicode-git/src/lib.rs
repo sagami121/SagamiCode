@@ -270,10 +270,11 @@ pub fn auto_commit(path: &Path, message: &str) -> Result<String, String> {
     let needs_rename_search = involved
         .iter()
         .any(|e| (e.x == '?' && e.y == '?') || e.x == 'D' || e.y == 'D' || e.x == 'A');
-    if needs_rename_search && specs.len() == 1 {
-        if let Some(counterpart) = detect_rename_counterpart(&repo.root, &target, &entries)? {
-            specs.push(counterpart);
-        }
+    if needs_rename_search
+        && specs.len() == 1
+        && let Some(counterpart) = detect_rename_counterpart(&repo.root, &target, &entries)?
+    {
+        specs.push(counterpart);
     }
 
     let dirty = entries.iter().any(|e| {
@@ -1006,9 +1007,17 @@ pub const MAX_STATUS_ENTRIES: usize = 5000;
 /// [`RepoStatus::truncated`] が `true` になる。
 /// リポジトリ外・git 未インストールの場合は `None`。
 pub fn repo_status(path: &Path) -> Option<RepoStatus> {
-    let repo = locate(path)?;
+    repo_status_result(path).ok().flatten()
+}
+
+/// [`repo_status`] のエラー付き版。リポジトリはあるのに `git status` が
+/// 失敗した場合は理由を返す（「リポジトリなし」と区別して表示するため）。
+pub fn repo_status_result(path: &Path) -> Result<Option<RepoStatus>, String> {
+    let Some(repo) = locate(path) else {
+        return Ok(None);
+    };
     let (branch_line, entries, status_truncated) =
-        status_entries_limited(&repo.root, None, MAX_STATUS_ENTRIES).ok()?;
+        status_entries_limited(&repo.root, None, MAX_STATUS_ENTRIES)?;
     // 追加/削除行数は numstat をステージ済み・未ステージで各1回だけ取る
     // （ファイルごとに git を呼ばない）。その側に変更がなければ省略し、
     // 両方必要なときは並列に実行する。失敗しても一覧自体は返す。
@@ -1110,7 +1119,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
             }
         }
     }
-    Some(RepoStatus {
+    Ok(Some(RepoStatus {
         branch: branch_line
             .as_deref()
             .and_then(parse_branch_name)
@@ -1122,7 +1131,7 @@ pub fn repo_status(path: &Path) -> Option<RepoStatus> {
         ahead,
         behind,
         truncated: status_truncated,
-    })
+    }))
 }
 
 /// リポジトリのgit状態スタンプを、gitプロセスなしで取得する。
@@ -2229,10 +2238,10 @@ pub fn discard_file(path: &Path, rel_path: &str) -> Result<String, String> {
 
 /// 範囲を指定してファイルの変更を破棄する。
 ///
-/// - [`DiscardScope::Worktree`]: 作業ツリーだけをインデックスに戻す。
+/// - [`DiscardScope::Worktree`]： 作業ツリーだけをインデックスに戻す。
 ///   未追跡ファイルは削除する（削除先がリポジトリ内であることを検証する）。
-/// - [`DiscardScope::Staged`]: ステージだけを解除し、作業ツリーは残す。
-/// - [`DiscardScope::All`]: 両方を HEAD に戻す。ステージ済み削除後に
+/// - [`DiscardScope::Staged`]： ステージだけを解除し、作業ツリーは残す。
+/// - [`DiscardScope::All`]： 両方を HEAD に戻す。ステージ済み削除後に
 ///   再作成されたファイルも含めて HEAD の内容に戻る
 ///   （再作成分だけ消えて削除が残ることはない）。リネームは新旧両パスを戻す。
 ///
@@ -3020,9 +3029,12 @@ fn parse_truncation_totals(line: &str) -> Option<(usize, usize)> {
     Some((number_after("追加 ")?, number_after("削除 ")?))
 }
 
+/// combined diff のハンクヘッダーの分解結果（各親の(開始,行数), 新開始, 新行数）。
+type CombinedHunkHeader = (Vec<(usize, usize)>, usize, usize);
+
 /// combined diff のハンクヘッダー
-/// `@@@ -a,b -c,d +e,f @@@` を (各親の(開始,行数), 新開始, 新行数) に分解する。
-fn parse_combined_hunk_header(line: &str) -> Option<(Vec<(usize, usize)>, usize, usize)> {
+/// `@@@ -a,b -c,d +e,f @@@` を [`CombinedHunkHeader`] に分解する。
+fn parse_combined_hunk_header(line: &str) -> Option<CombinedHunkHeader> {
     let rest = line.strip_prefix("@@@")?;
     // 親の数だけ '@' が続く（2親なら @@@、3親なら @@@@）。
     let extra_at = rest.chars().take_while(|c| *c == '@').count();
@@ -3534,10 +3546,10 @@ fn relative_slash_path(root: &Path, abs_path: &Path) -> Option<String> {
         return Some(".".to_string());
     }
     let prefix = format!("{root_text}/");
-    if let Some(rest) = strip_path_prefix(&abs_text, &prefix) {
-        if !rest.is_empty() {
-            return Some(rest.to_string());
-        }
+    if let Some(rest) = strip_path_prefix(&abs_text, &prefix)
+        && !rest.is_empty()
+    {
+        return Some(rest.to_string());
     }
     None
 }

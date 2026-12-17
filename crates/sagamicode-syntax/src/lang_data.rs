@@ -434,17 +434,15 @@ pub(crate) fn yaml(line: &str, state: &State) -> (Vec<Token>, State) {
             s.pos = start;
         }
         // キー判定（スカラー開始位置のみ）
-        if scalar_start {
-            if let Some(key_end) = yaml_key_end(&s) {
-                // クォートキーはクォートごとキー色
-                s.emit_to(TokenKind::Key, key_end);
-                s.consume_whitespace();
-                if s.peek_byte() == Some(b':') {
-                    s.emit_len(TokenKind::Punctuation, 1);
-                }
-                scalar_start = true;
-                continue;
+        if scalar_start && let Some(key_end) = yaml_key_end(&s) {
+            // クォートキーはクォートごとキー色
+            s.emit_to(TokenKind::Key, key_end);
+            s.consume_whitespace();
+            if s.peek_byte() == Some(b':') {
+                s.emit_len(TokenKind::Punctuation, 1);
             }
+            scalar_start = true;
+            continue;
         }
         // 文字列
         if c == b'"' {
@@ -633,10 +631,10 @@ enum HtmlMode {
 pub(crate) fn html(line: &str, state: &State) -> (Vec<Token>, State) {
     let mut s = Scanner::new(line);
     // コメントの続きは共通処理で
-    if matches!(state.mode, Mode::BlockComment { .. }) {
-        if let Some(next) = continuation(&mut s, Language::Html, state) {
-            return finish(s, Some(next));
-        }
+    if matches!(state.mode, Mode::BlockComment { .. })
+        && let Some(next) = continuation(&mut s, Language::Html, state)
+    {
+        return finish(s, Some(next));
     }
     let mut mode = match &state.mode {
         Mode::HtmlTag { quote, raw_text } => HtmlMode::Tag {
@@ -818,11 +816,11 @@ pub(crate) fn html(line: &str, state: &State) -> (Vec<Token>, State) {
                     s.emit_len(TokenKind::Plain, 1);
                     continue;
                 }
-                if s.peek_byte() == Some(b'&') {
-                    if let Some(len) = html_entity_len(s.remaining()) {
-                        s.emit_len(TokenKind::Constant, len);
-                        continue;
-                    }
+                if s.peek_byte() == Some(b'&')
+                    && let Some(len) = html_entity_len(s.remaining())
+                {
+                    s.emit_len(TokenKind::Constant, len);
+                    continue;
                 }
                 // テキスト（次の < か & まで）
                 let start = s.pos;
@@ -1096,10 +1094,11 @@ pub(crate) fn css(line: &str, state: &State) -> (Vec<Token>, State) {
             s.pos += 1;
             s.consume_whitespace();
             // 空白トークンを取り除いて !important として統合する
-            if let Some(last) = s.tokens.last() {
-                if last.kind == TokenKind::Plain && last.range.start == start + 1 {
-                    s.tokens.pop();
-                }
+            if let Some(last) = s.tokens.last()
+                && last.kind == TokenKind::Plain
+                && last.range.start == start + 1
+            {
+                s.tokens.pop();
             }
             if let Some((_, end, _)) = css_ident(&s) {
                 s.pos = end;

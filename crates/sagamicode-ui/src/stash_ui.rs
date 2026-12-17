@@ -36,7 +36,7 @@ impl NoteApp {
         }
         self.stash_form_open = true;
         self.stash_error = None;
-        self.target = FocusTarget::StashMessage;
+        self.focus_field_end(FocusTarget::StashMessage);
         self.marked_utf16 = None;
         cx.notify();
     }

@@ -557,10 +557,10 @@ pub fn ranked_commands(query: &str, recent: &[String]) -> Vec<&'static CommandDe
     if query.trim().is_empty() {
         let mut out: Vec<&CommandDef> = Vec::new();
         for id in recent {
-            if let Some(def) = COMMANDS.iter().find(|c| c.id == id) {
-                if !out.iter().any(|c| c.id == def.id) {
-                    out.push(def);
-                }
+            if let Some(def) = COMMANDS.iter().find(|c| c.id == id)
+                && !out.iter().any(|c| c.id == def.id)
+            {
+                out.push(def);
             }
         }
         for def in COMMANDS {
@@ -699,7 +699,6 @@ pub fn render_palette(
     let start = selected
         .saturating_sub(MAX_ROWS - 1)
         .min(total.saturating_sub(MAX_ROWS.min(total)));
-    let caret = app.target == FocusTarget::Palette && app.caret_visible();
 
     let mut list = div().flex().flex_col().py_1();
     if total == 0 {
@@ -744,11 +743,11 @@ pub fn render_palette(
                 .when(is_selected, |el| el.bg(rgb(palette.selection)))
                 .hover(|s| s.bg(rgb(palette.hover)))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if let Some(state) = &mut this.palette_state {
-                        if state.selected != row {
-                            state.selected = row;
-                            cx.notify();
-                        }
+                    if let Some(state) = &mut this.palette_state
+                        && state.selected != row
+                    {
+                        state.selected = row;
+                        cx.notify();
                     }
                 }))
                 .on_mouse_down(
@@ -837,39 +836,21 @@ pub fn render_palette(
                                 palette.muted,
                                 18.0,
                             ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .text_sm()
-                                    .line_height(px(20.0))
-                                    .text_color(rgb(palette.text))
-                                    .when(state.query.is_empty(), |el| {
-                                        el.child(div().text_color(rgb(palette.muted)).child(
-                                            if is_command {
-                                                t("palette.type_command")
-                                            } else {
-                                                t("palette.type_file_name")
-                                            },
-                                        ))
-                                    })
-                                    .when(!state.query.is_empty(), |el| {
-                                        el.child(state.query.clone())
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(2.0))
-                                            .h(px(18.0))
-                                            .flex_shrink_0()
-                                            .when(caret, |el| el.bg(rgb(palette.accent))),
-                                    ),
-                            )
-                            .when(app.target == FocusTarget::Palette, |el| {
-                                el.child(app.ime_canvas(cx, false, true))
-                            }),
+                            .text_sm()
+                            .line_height(px(20.0))
+                            .text_color(rgb(palette.text))
+                            .child(crate::line_input::render_line_input(
+                                app,
+                                FocusTarget::Palette,
+                                &state.query,
+                                Some(if is_command {
+                                    t("palette.type_command")
+                                } else {
+                                    t("palette.type_file_name")
+                                }),
+                                palette,
+                                cx,
+                            )),
                     )
                     .child(list),
                 "palette-card-anim",

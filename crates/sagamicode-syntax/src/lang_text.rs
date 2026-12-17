@@ -161,25 +161,26 @@ pub(crate) fn markdown(line: &str, state: &State) -> (Vec<Token>, State) {
     }
 
     // リンク参照定義 [id]: url "title"
-    if indent <= 3 && trimmed.starts_with('[') {
-        if let Some(close) = trimmed.find("]:") {
-            s.consume_whitespace();
-            s.emit_len(TokenKind::Punctuation, 1);
-            let id_end = s.pos + close - 1;
-            s.emit_to(TokenKind::Link, id_end);
-            s.emit_len(TokenKind::Punctuation, 2);
-            s.consume_whitespace();
-            // URL
-            let start = s.pos;
-            while !s.eof() && !matches!(s.peek_byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                s.pos += 1;
-            }
-            if s.pos > start {
-                s.push(TokenKind::Link, start, s.pos);
-            }
-            markdown_inline(&mut s);
-            return finish(s, None);
+    if indent <= 3
+        && trimmed.starts_with('[')
+        && let Some(close) = trimmed.find("]:")
+    {
+        s.consume_whitespace();
+        s.emit_len(TokenKind::Punctuation, 1);
+        let id_end = s.pos + close - 1;
+        s.emit_to(TokenKind::Link, id_end);
+        s.emit_len(TokenKind::Punctuation, 2);
+        s.consume_whitespace();
+        // URL
+        let start = s.pos;
+        while !s.eof() && !matches!(s.peek_byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            s.pos += 1;
         }
+        if s.pos > start {
+            s.push(TokenKind::Link, start, s.pos);
+        }
+        markdown_inline(&mut s);
+        return finish(s, None);
     }
 
     markdown_inline(&mut s);
@@ -499,21 +500,21 @@ fn markdown_emphasis(s: &mut Scanner, marker: u8, dead_emphasis: &mut Vec<(u8, u
 pub(crate) fn shell(line: &str, state: &State) -> (Vec<Token>, State) {
     let mut s = Scanner::new(line);
     // ヒアドキュメントの続き
-    if let Mode::ShellHeredoc { delimiters } = &state.mode {
-        if let Some(first) = delimiters.first() {
-            if line.trim() == first {
-                s.emit_rest(TokenKind::String);
-                let rest: Vec<String> = delimiters[1..].to_vec();
-                let next = if rest.is_empty() {
-                    None
-                } else {
-                    Some(State::from_mode(Mode::ShellHeredoc { delimiters: rest }))
-                };
-                return finish(s, next);
-            }
+    if let Mode::ShellHeredoc { delimiters } = &state.mode
+        && let Some(first) = delimiters.first()
+    {
+        if line.trim() == first {
             s.emit_rest(TokenKind::String);
-            return finish(s, Some(state.clone()));
+            let rest: Vec<String> = delimiters[1..].to_vec();
+            let next = if rest.is_empty() {
+                None
+            } else {
+                Some(State::from_mode(Mode::ShellHeredoc { delimiters: rest }))
+            };
+            return finish(s, next);
         }
+        s.emit_rest(TokenKind::String);
+        return finish(s, Some(state.clone()));
     }
     if let Some(next) = continuation(&mut s, Language::Shell, state) {
         return finish(s, Some(next));
@@ -584,12 +585,10 @@ pub(crate) fn shell(line: &str, state: &State) -> (Vec<Token>, State) {
             continue;
         }
         // 変数展開・コマンド置換
-        if c == b'$' {
-            if shell_dollar(&mut s) {
-                command_pos = false;
-                word_start = false;
-                continue;
-            }
+        if c == b'$' && shell_dollar(&mut s) {
+            command_pos = false;
+            word_start = false;
+            continue;
         }
         if c == b'`' {
             let start = s.pos;
@@ -651,9 +650,7 @@ pub(crate) fn shell(line: &str, state: &State) -> (Vec<Token>, State) {
             let is_keyword = contains(SHELL_KEYWORDS, word)
                 && (command_pos
                     || matches!(word, "then" | "do" | "else" | "fi" | "done" | "esac" | "in"));
-            let kind = if is_keyword {
-                TokenKind::Keyword
-            } else if word == "[[" || word == "]]" || word == "[" || word == "]" {
+            let kind = if is_keyword || matches!(word, "[[" | "]]" | "[" | "]") {
                 TokenKind::Keyword
             } else if word.starts_with('-') && word.len() > 1 && !command_pos {
                 TokenKind::Attribute
@@ -1003,31 +1000,30 @@ fn powershell_rest(mut s: Scanner, mut command_pos: bool) -> (Vec<Token>, State)
             continue;
         }
         // 変数 $name / $env:PATH / ${name} / スプラッティング @name
-        if c == b'$'
+        if (c == b'$'
             || (c == b'@'
                 && s.byte_at(1)
-                    .is_some_and(|d| d == b'_' || d.is_ascii_alphabetic()))
+                    .is_some_and(|d| d == b'_' || d.is_ascii_alphabetic())))
+            && powershell_variable(&mut s)
         {
-            if powershell_variable(&mut s) {
-                command_pos = false;
-                continue;
-            }
+            command_pos = false;
+            continue;
         }
         // 型リテラル [string] / [System.IO.File] / 属性 [Parameter(...)]
-        if c == b'[' {
-            if let Some(end) = powershell_type_literal_end(&mut s) {
-                let inner = &s.line[s.pos + 1..end - 1];
-                let kind = if inner.chars().next().is_some_and(|ch| ch.is_uppercase())
-                    && s.bytes.get(end) == Some(&b'(')
-                {
-                    TokenKind::Attribute
-                } else {
-                    TokenKind::Type
-                };
-                s.emit_to(kind, end);
-                command_pos = false;
-                continue;
-            }
+        if c == b'['
+            && let Some(end) = powershell_type_literal_end(&mut s)
+        {
+            let inner = &s.line[s.pos + 1..end - 1];
+            let kind = if inner.chars().next().is_some_and(|ch| ch.is_uppercase())
+                && s.bytes.get(end) == Some(&b'(')
+            {
+                TokenKind::Attribute
+            } else {
+                TokenKind::Type
+            };
+            s.emit_to(kind, end);
+            command_pos = false;
+            continue;
         }
         // パラメータ -Name / 演算子 -eq / 負数
         if c == b'-' {
@@ -1068,9 +1064,7 @@ fn powershell_rest(mut s: Scanner, mut command_pos: bool) -> (Vec<Token>, State)
         if let Some((_, end, word)) = powershell_ident(&s) {
             let kind = if contains_ci(POWERSHELL_KEYWORDS, word) {
                 TokenKind::Keyword
-            } else if command_pos {
-                TokenKind::Function
-            } else if s.bytes.get(end) == Some(&b'(') {
+            } else if command_pos || s.bytes.get(end) == Some(&b'(') {
                 TokenKind::Function
             } else {
                 TokenKind::Plain
@@ -1314,22 +1308,18 @@ pub(crate) fn batch(line: &str, _state: &State) -> (Vec<Token>, State) {
             continue;
         }
         // REM コメント
-        if command_pos {
-            if let Some((_, end, word)) = s.peek_ident(false) {
-                if word.eq_ignore_ascii_case("rem")
-                    && matches!(s.bytes.get(end), None | Some(b' ' | b'\t'))
-                {
-                    line_comment(&mut s);
-                    break;
-                }
-            }
+        if command_pos
+            && let Some((_, end, word)) = s.peek_ident(false)
+            && word.eq_ignore_ascii_case("rem")
+            && matches!(s.bytes.get(end), None | Some(b' ' | b'\t'))
+        {
+            line_comment(&mut s);
+            break;
         }
         // 変数 %VAR% / %1 / %~dp0 / %%i / !VAR!
-        if c == b'%' || c == b'!' {
-            if batch_variable(&mut s, c) {
-                command_pos = false;
-                continue;
-            }
+        if (c == b'%' || c == b'!') && batch_variable(&mut s, c) {
+            command_pos = false;
+            continue;
         }
         if c == b'"' {
             quoted(&mut s, b'"', false, false);
@@ -1456,11 +1446,12 @@ fn batch_variable(s: &mut Scanner, marker: u8) -> bool {
     }
     // %VAR% / !VAR!（置換構文 %VAR:~0,3% 含む）
     let rest = &s.remaining()[1..];
-    if let Some(close) = rest.find(marker as char) {
-        if close > 0 && !rest[..close].contains([' ', '\t', '"']) {
-            s.emit_len(TokenKind::Variable, close + 2);
-            return true;
-        }
+    if let Some(close) = rest.find(marker as char)
+        && close > 0
+        && !rest[..close].contains([' ', '\t', '"'])
+    {
+        s.emit_len(TokenKind::Variable, close + 2);
+        return true;
     }
     let _ = start;
     false

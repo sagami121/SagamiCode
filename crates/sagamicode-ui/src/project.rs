@@ -9,7 +9,7 @@ use crate::anim;
 use crate::file_dialog;
 use crate::tooltip::text_tooltip;
 use crate::translations::{t, tf};
-use crate::{FocusTarget, NoteApp, Palette, cursor_bar, git, icon, utf16_to_byte};
+use crate::{FocusTarget, NoteApp, Palette, git, icon};
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, div, prelude::*, px, relative, rgb,
 };
@@ -319,10 +319,10 @@ pub fn create_project(
     };
 
     let mut warning = None;
-    if template.is_git() {
-        if let Err(error) = git::init_repo(&root) {
-            warning = Some(tf("project.git_init_failed", &[("error", &error)]));
-        }
+    if template.is_git()
+        && let Err(error) = git::init_repo(&root)
+    {
+        warning = Some(tf("project.git_init_failed", &[("error", &error)]));
     }
 
     Ok(CreatedProject {
@@ -355,7 +355,7 @@ impl NoteApp {
         });
         self.open_menu = None;
         self.show_recent = false;
-        self.target = FocusTarget::NewProject;
+        self.focus_field_end(FocusTarget::NewProject);
         self.marked_utf16 = None;
     }
 
@@ -422,17 +422,17 @@ impl NoteApp {
                 prompt: Some(t("project.choose_location").into()),
             });
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(paths))) = receiver.await {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = this.update(cx, |this, cx| {
-                            if let Some(state) = &mut this.new_project {
-                                state.location = path;
-                                state.error = None;
-                            }
-                            this.target = FocusTarget::NewProject;
-                            cx.notify();
-                        });
-                    }
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(state) = &mut this.new_project {
+                            state.location = path;
+                            state.error = None;
+                        }
+                        this.target = FocusTarget::NewProject;
+                        cx.notify();
+                    });
                 }
             })
             .detach();
@@ -520,22 +520,6 @@ pub fn render_new_project(
         return div().into_any_element();
     };
     let name = state.name.clone();
-    let active = app.target == FocusTarget::NewProject;
-    let (before, marked, after) = if active {
-        if let Some(range) = &app.marked_utf16 {
-            let start = utf16_to_byte(&name, range.start);
-            let end = utf16_to_byte(&name, range.end);
-            (
-                name[..start].to_string(),
-                name[start..end].to_string(),
-                name[end..].to_string(),
-            )
-        } else {
-            (name.clone(), String::new(), String::new())
-        }
-    } else {
-        (name.clone(), String::new(), String::new())
-    };
     let location_text = state.location.to_string_lossy().into_owned();
     let target_text = state
         .location
@@ -693,28 +677,14 @@ pub fn render_new_project(
                         .text_sm()
                         .text_color(rgb(palette.text))
                         .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.target = FocusTarget::NewProject;
-                                cx.notify();
-                            }),
-                        )
-                        .when(name.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(palette.muted))
-                                    .child(t("project.name_placeholder")),
-                            )
-                        })
-                        .child(div().whitespace_nowrap().child(before))
-                        .when(!marked.is_empty(), |el| {
-                            el.child(div().whitespace_nowrap().underline().child(marked))
-                        })
-                        .child(div().whitespace_nowrap().child(after))
-                        .child(cursor_bar(20.0, palette, active && app.caret_visible()))
-                        .when(active, |el| el.child(app.ime_canvas(cx, false, true))),
+                        .child(crate::line_input::render_line_input(
+                            app,
+                            FocusTarget::NewProject,
+                            &name,
+                            Some(t("project.name_placeholder")),
+                            palette,
+                            cx,
+                        )),
                 ),
         )
         // 場所

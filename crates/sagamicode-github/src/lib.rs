@@ -383,13 +383,9 @@ pub fn parse_github_remote(url: &str) -> Option<(String, String)> {
         rest
     } else if let Some(rest) = url.strip_prefix("ssh://git@github.com/") {
         rest
-    } else if let Some(rest) = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-    {
-        rest
     } else {
-        return None;
+        url.strip_prefix("https://github.com/")
+            .or_else(|| url.strip_prefix("http://github.com/"))?
     };
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);

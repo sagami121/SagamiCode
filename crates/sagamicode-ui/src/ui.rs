@@ -8,7 +8,7 @@ use crate::tooltip::{CommitCard, commit_tooltip, text_tooltip};
 use crate::translations::{format_commit_date, localize_git_message, t, tf};
 use crate::{
     Confirm, FocusTarget, LONG_LINE_CHARS, MAX_DIFF_LINES, NoteApp, Palette, accent, editor_font,
-    icon, icon_colored, line_window, styled_line_div, token_color, utf16_to_byte,
+    icon, icon_colored, line_window, styled_line_div, token_color,
 };
 use gpui::{
     Context, Div, IntoElement, MouseButton, ParentElement, ScrollWheelEvent, Stateful, Styled,
@@ -328,6 +328,129 @@ pub fn render_confirm(
                     .child(message),
             )
             .child(buttons),
+    )
+}
+
+/// エラーダイアログ（git/GitHub等の失敗）。何が失敗したかと
+/// エラー文全体を表示し、コピーできる。閉じるまで消えない。
+pub fn render_error_dialog(
+    app: &NoteApp,
+    palette: Palette,
+    cx: &mut Context<NoteApp>,
+) -> impl IntoElement {
+    let Some(dialog) = app.error_dialogs.front() else {
+        return dialog_overlay(
+            "error-dialog",
+            app.animations_enabled(),
+            overlay_backdrop(palette, cx, |_| {}),
+            div(),
+        );
+    };
+    let title = dialog.title.clone();
+    let message = dialog.message.clone();
+    let copied = dialog.copied;
+    let remaining = app.error_dialogs.len() - 1;
+    let mut body = div()
+        .id("error-dialog-body")
+        .max_h(px(300.0))
+        .overflow_y_scroll()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(palette.input))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .flex()
+        .flex_col()
+        .gap_1();
+    for line in message.lines() {
+        body = body.child(
+            div()
+                .whitespace_normal()
+                .text_sm()
+                .text_color(rgb(palette.text))
+                .child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                }),
+        );
+    }
+    dialog_overlay(
+        "error-dialog",
+        app.animations_enabled(),
+        overlay_backdrop(palette, cx, |this| this.close_error_dialog()),
+        div()
+            .w(px(540.0))
+            .max_w(relative(0.94))
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(palette.surface))
+            .border_1()
+            .border_color(rgb(0xf85149))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon_colored("warning", 0xf85149, 20.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(title),
+                    ),
+            )
+            .child(body)
+            .when(remaining > 0, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(tf("error.more", &[("count", &remaining.to_string())])),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(dialog_button(
+                        app,
+                        if copied {
+                            t("error.copied")
+                        } else {
+                            t("common.copy")
+                        },
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            if let Some(dialog) = this.error_dialogs.front_mut() {
+                                let text = format!("{}\n{}", dialog.title, dialog.message);
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                dialog.copied = true;
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(dialog_button(
+                        app,
+                        t("common.close"),
+                        true,
+                        palette,
+                        |this, _, _| this.close_error_dialog(),
+                        cx,
+                    )),
+            ),
     )
 }
 
@@ -877,21 +1000,6 @@ fn accent_card(
     // カスタム色入力（#RRGGBB、Enter／適用ボタンで反映）
     let focused = app.target == FocusTarget::AccentColor;
     let input_text = app.accent_input.clone();
-    let (before, marked, after) = if focused {
-        if let Some(range) = &app.marked_utf16 {
-            let start = utf16_to_byte(&input_text, range.start);
-            let end = utf16_to_byte(&input_text, range.end);
-            (
-                input_text[..start].to_string(),
-                input_text[start..end].to_string(),
-                input_text[end..].to_string(),
-            )
-        } else {
-            (input_text.clone(), String::new(), String::new())
-        }
-    } else {
-        (input_text.clone(), String::new(), String::new())
-    };
     // 入力中の色のプレビュー（不正なら現在のカスタム色、それも無ければ枠色）
     let preview = sagamicode_config::normalize_accent_color(&input_text)
         .filter(|value| value.starts_with('#'))
@@ -953,51 +1061,15 @@ fn accent_card(
                 }))
                 .text_sm()
                 .line_height(px(20.0))
-                .cursor_text()
                 .overflow_hidden()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.reset_caret_blink();
-                        this.target = FocusTarget::AccentColor;
-                        cx.notify();
-                    }),
-                )
-                .child(if input_text.is_empty() && marked.is_empty() {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .line_height(px(20.0))
-                        .text_color(rgb(palette.muted))
-                        .truncate()
-                        .child("#RRGGBB")
-                } else {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(20.0))
-                        .line_height(px(20.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(rgb(palette.text))
-                        .child(before)
-                        .when(!marked.is_empty(), |el| {
-                            el.child(div().underline().child(marked))
-                        })
-                        .child(after)
-                        .when(focused, |el| {
-                            el.child(
-                                div()
-                                    .w(px(2.0))
-                                    .h(px(16.0))
-                                    .flex_shrink_0()
-                                    .when(app.caret_visible(), |el| el.bg(rgb(palette.accent))),
-                            )
-                        })
-                })
-                .when(focused, |el| el.child(app.ime_canvas(cx, false, true))),
+                .child(crate::line_input::render_line_input(
+                    app,
+                    FocusTarget::AccentColor,
+                    &input_text,
+                    Some("#RRGGBB"),
+                    palette,
+                    cx,
+                )),
         )
         .child(
             div()
@@ -2123,6 +2195,8 @@ pub fn render_settings(
 // ---------- ソース管理パネル（カード型・Fluent寄り） ----------
 
 /// パネル内の小さいアイコンボタン。
+// 描画・計算に必要な値が多く、構造体にまとめるより引数の方が読みやすいため許容する。
+#[allow(clippy::too_many_arguments)]
 fn scm_icon_button(
     app: &NoteApp,
     id: String,
@@ -2531,21 +2605,6 @@ fn render_stash_section(
     if app.stash_form_open {
         let focused = app.target == FocusTarget::StashMessage;
         let message = app.stash_message.clone();
-        let (before, marked, after) = if focused {
-            if let Some(range) = &app.marked_utf16 {
-                let start = utf16_to_byte(&message, range.start);
-                let end = utf16_to_byte(&message, range.end);
-                (
-                    message[..start].to_string(),
-                    message[start..end].to_string(),
-                    message[end..].to_string(),
-                )
-            } else {
-                (message.clone(), String::new(), String::new())
-            }
-        } else {
-            (message.clone(), String::new(), String::new())
-        };
         let include_untracked = app.stash_include_untracked;
         section = section.child(
             div()
@@ -2578,38 +2637,15 @@ fn render_stash_section(
                         }))
                         .text_sm()
                         .line_height(px(20.0))
-                        .cursor_text()
                         .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.reset_caret_blink();
-                                this.target = FocusTarget::StashMessage;
-                                cx.notify();
-                            }),
-                        )
-                        .when(message.is_empty() && marked.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(rgb(palette.muted))
-                                    .child(t("stash.message_placeholder")),
-                            )
-                        })
-                        .child(div().whitespace_nowrap().child(before))
-                        .when(!marked.is_empty(), |el| {
-                            el.child(div().whitespace_nowrap().underline().child(marked))
-                        })
-                        .child(div().whitespace_nowrap().child(after))
-                        .child(crate::cursor_bar(
-                            16.0,
+                        .child(crate::line_input::render_line_input(
+                            app,
+                            FocusTarget::StashMessage,
+                            &message,
+                            Some(t("stash.message_placeholder")),
                             palette,
-                            focused && app.caret_visible(),
-                        ))
-                        .when(focused, |el| el.child(app.ime_canvas(cx, false, true))),
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -2695,15 +2731,14 @@ fn render_stash_section(
     // 一覧
     if let Some(error) = &scm.stash_list_error {
         let localized = localize_git_message(error);
-        let first = localized.lines().next().unwrap_or("").to_string();
         section = section.child(
             div()
                 .px_4()
                 .py_1()
                 .whitespace_normal()
                 .text_xs()
-                .text_color(rgb(palette.muted))
-                .child(tf("stash.list_failed", &[("error", &first)])),
+                .text_color(rgb(0xf85149))
+                .child(tf("stash.list_failed", &[("error", &localized)])),
         );
     } else if scm.stashes.is_empty() {
         section = section.child(
@@ -2932,6 +2967,36 @@ pub fn render_scm_panel(
         );
 
     let Some(scm) = &app.scm else {
+        // 状態取得エラーは「リポジトリなし」と区別して理由を表示する
+        if let Some(error) = &app.scm_error {
+            let mut error_box = div()
+                .mx_3()
+                .my_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(0xf85149))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf85149))
+                        .child(t("error.scm_failed")),
+                );
+            for line in error.lines() {
+                error_box = error_box.child(
+                    div()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(palette.text))
+                        .child(line.to_string()),
+                );
+            }
+            return panel.child(error_box);
+        }
         // リポジトリなし／無題タブ
         let message = if app.scm_loading {
             t("common.loading")
@@ -3002,21 +3067,6 @@ pub fn render_scm_panel(
     // コミットメッセージ欄（IME対応、プレースホルダにブランチ名）
     let commit_focused = app.target == FocusTarget::Commit;
     let message = app.commit_message.clone();
-    let (before, marked, after) = if commit_focused {
-        if let Some(range) = &app.marked_utf16 {
-            let start = utf16_to_byte(&message, range.start);
-            let end = utf16_to_byte(&message, range.end);
-            (
-                message[..start].to_string(),
-                message[start..end].to_string(),
-                message[end..].to_string(),
-            )
-        } else {
-            (message.clone(), String::new(), String::new())
-        }
-    } else {
-        (message.clone(), String::new(), String::new())
-    };
     let placeholder = tf("scm.commit_placeholder", &[("branch", &branch)]);
     let commit_input = div()
         .id("commit-input")
@@ -3036,53 +3086,15 @@ pub fn render_scm_panel(
         }))
         .text_sm()
         .line_height(px(20.0))
-        .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.reset_caret_blink();
-                this.target = FocusTarget::Commit;
-                cx.notify();
-            }),
-        )
         .overflow_hidden()
-        .child(if message.is_empty() && marked.is_empty() {
-            div()
-                .flex_1()
-                .min_w_0()
-                .line_height(px(20.0))
-                .text_color(rgb(palette.muted))
-                .truncate()
-                .child(placeholder)
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .h(px(20.0))
-                .line_height(px(20.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_color(rgb(palette.text))
-                .child(before)
-                .when(!marked.is_empty(), |el| {
-                    el.child(div().underline().child(marked))
-                })
-                .child(after)
-                .when(commit_focused, |el| {
-                    el.child(
-                        div()
-                            .w(px(2.0))
-                            .h(px(16.0))
-                            .flex_shrink_0()
-                            .when(app.caret_visible(), |el| el.bg(rgb(palette.accent))),
-                    )
-                })
-        })
-        .when(commit_focused, |el| {
-            el.child(app.ime_canvas(cx, false, true))
-        });
+        .child(crate::line_input::render_line_input(
+            app,
+            FocusTarget::Commit,
+            &message,
+            Some(&placeholder),
+            palette,
+            cx,
+        ));
 
     let has_staged = scm.status.changes.iter().any(|change| change.staged);
     let commit_tip = if has_staged || scm.status.changes.is_empty() {
@@ -3417,8 +3429,9 @@ pub fn render_scm_panel(
                 .overflow_hidden()
                 .px_3()
                 .py_1()
+                .whitespace_normal()
                 .text_xs()
-                .text_color(rgb(palette.muted))
+                .text_color(rgb(0xf85149))
                 .child(tf("msg.history_failed", &[("error", &summary)])),
         );
     }
@@ -3768,7 +3781,7 @@ pub fn render_diff_tab(
         200.0
     };
     let language = if app.config.syntax_highlight {
-        sagamicode_syntax::language_for_path(&diff.root.join(&diff.rel_path))
+        sagamicode_syntax::language_for_path(diff.root.join(&diff.rel_path))
             .filter(|l| *l != sagamicode_syntax::Language::PlainText)
     } else {
         None
@@ -4220,13 +4233,11 @@ pub fn render_update_dialog(
         let notes = release.body.clone().unwrap_or_default();
         if !notes.trim().is_empty() {
             let mut lines = div().flex().flex_col().gap_1();
-            let mut shown = 0usize;
-            for line in notes.lines() {
+            for (shown, line) in notes.lines().enumerate() {
                 if shown >= 120 {
                     lines = lines.child(div().text_xs().text_color(rgb(palette.muted)).child("…"));
                     break;
                 }
-                shown += 1;
                 if line.trim().is_empty() {
                     lines = lines.child(div().h(px(6.0)));
                 } else {
@@ -4807,7 +4818,7 @@ pub fn render_github_dialog(
                         div()
                             .whitespace_normal()
                             .text_xs()
-                            .text_color(rgb(palette.muted))
+                            .text_color(rgb(0xf85149))
                             .child(tf("github.issues_failed", &[("error", error)])),
                     );
                 }
@@ -4905,21 +4916,6 @@ pub fn render_branch_dialog(
     };
     let name = dialog.new_name.clone();
     let active = app.target == FocusTarget::BranchName;
-    let (before, marked, after) = if active {
-        if let Some(range) = &app.marked_utf16 {
-            let start = utf16_to_byte(&name, range.start);
-            let end = utf16_to_byte(&name, range.end);
-            (
-                name[..start].to_string(),
-                name[start..end].to_string(),
-                name[end..].to_string(),
-            )
-        } else {
-            (name.clone(), String::new(), String::new())
-        }
-    } else {
-        (name.clone(), String::new(), String::new())
-    };
 
     let mut card = div()
         .w(px(480.0))
@@ -4985,7 +4981,7 @@ pub fn render_branch_dialog(
                 div()
                     .whitespace_normal()
                     .text_xs()
-                    .text_color(rgb(palette.muted))
+                    .text_color(rgb(0xf85149))
                     .child(tf("branch.list_failed", &[("error", error)])),
             );
         }
@@ -5118,32 +5114,14 @@ pub fn render_branch_dialog(
                     .text_sm()
                     .text_color(rgb(palette.text))
                     .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.target = FocusTarget::BranchName;
-                            cx.notify();
-                        }),
-                    )
-                    .when(name.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .whitespace_nowrap()
-                                .text_color(rgb(palette.muted))
-                                .child(t("branch.new_placeholder")),
-                        )
-                    })
-                    .child(div().whitespace_nowrap().child(before))
-                    .when(!marked.is_empty(), |el| {
-                        el.child(div().whitespace_nowrap().underline().child(marked))
-                    })
-                    .child(div().whitespace_nowrap().child(after))
-                    .child(crate::cursor_bar(
-                        20.0,
+                    .child(crate::line_input::render_line_input(
+                        app,
+                        FocusTarget::BranchName,
+                        &name,
+                        Some(t("branch.new_placeholder")),
                         palette,
-                        active && app.caret_visible(),
-                    ))
-                    .when(active, |el| el.child(app.ime_canvas(cx, false, true))),
+                        cx,
+                    )),
             )
             .child(dialog_button(
                 app,

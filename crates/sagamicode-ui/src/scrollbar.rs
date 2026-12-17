@@ -82,6 +82,8 @@ pub struct BarGeom {
 impl BarGeom {
     /// 内容量・可視量・現在位置からつまみを計算する。
     /// スクロール不要（内容が収まる）なら `None`（非表示）。
+    // 描画・計算に必要な値が多く、構造体にまとめるより引数の方が読みやすいため許容する。
+    #[allow(clippy::too_many_arguments)]
     pub fn from_content(
         track_start: f32,
         track_len: f32,

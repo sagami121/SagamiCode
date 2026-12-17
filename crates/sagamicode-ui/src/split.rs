@@ -98,11 +98,10 @@ fn normalize_panes_state(
     let active_tab = &tabs[*active];
     *focused_pane = active_tab.pane;
     pane_active[active_tab.pane] = Some(active_tab.id);
-    for pane in 0..2 {
-        let valid = pane_active[pane]
-            .is_some_and(|id| tabs.iter().any(|tab| tab.id == id && tab.pane == pane));
+    for (pane, slot) in pane_active.iter_mut().enumerate() {
+        let valid = slot.is_some_and(|id| tabs.iter().any(|tab| tab.id == id && tab.pane == pane));
         if !valid {
-            pane_active[pane] = tabs.iter().find(|tab| tab.pane == pane).map(|tab| tab.id);
+            *slot = tabs.iter().find(|tab| tab.pane == pane).map(|tab| tab.id);
         }
     }
 }

@@ -1423,18 +1423,18 @@ impl Terminal {
                 let fields: Vec<&str> = rest.split(';').collect();
                 let mut i = 0;
                 while i + 1 < fields.len() {
-                    if let Ok(n) = fields[i].parse::<usize>() {
-                        if n < 256 {
-                            if fields[i + 1] == "?" {
-                                let (r, g, b) =
-                                    self.palette[n].unwrap_or_else(|| indexed_to_rgb(n as u8));
-                                let resp = format!(
-                                    "\x1b]4;{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07"
-                                );
-                                self.push_response(resp.as_bytes());
-                            } else if let Some(rgb) = parse_color_spec(fields[i + 1]) {
-                                self.palette[n] = Some(rgb);
-                            }
+                    if let Ok(n) = fields[i].parse::<usize>()
+                        && n < 256
+                    {
+                        if fields[i + 1] == "?" {
+                            let (r, g, b) =
+                                self.palette[n].unwrap_or_else(|| indexed_to_rgb(n as u8));
+                            let resp = format!(
+                                "\x1b]4;{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07"
+                            );
+                            self.push_response(resp.as_bytes());
+                        } else if let Some(rgb) = parse_color_spec(fields[i + 1]) {
+                            self.palette[n] = Some(rgb);
                         }
                     }
                     i += 2;
@@ -1647,16 +1647,14 @@ impl Terminal {
                 ([], b'l') => self.set_private_modes(&params, false),
                 // DECRQM: モード問い合わせ（?2026 同期出力の検出等）
                 ([b'$'], b'p') => {
-                    for param in &params {
-                        if let Some(mode) = param {
-                            let value = match self.private_mode_state(*mode) {
-                                Some(true) => 1,
-                                Some(false) => 2,
-                                None => 0,
-                            };
-                            let resp = format!("\x1b[?{mode};{value}$y");
-                            self.push_response(resp.as_bytes());
-                        }
+                    for mode in params.iter().flatten() {
+                        let value = match self.private_mode_state(*mode) {
+                            Some(true) => 1,
+                            Some(false) => 2,
+                            None => 0,
+                        };
+                        let resp = format!("\x1b[?{mode};{value}$y");
+                        self.push_response(resp.as_bytes());
                     }
                 }
                 // 私用DSR
@@ -1686,10 +1684,8 @@ impl Terminal {
                 b'c' => self.push_response(b"\x1b[>0;0;0c"), // DA2
                 b'q' => self.push_response(b"\x1bP>|SagamiCode\x1b\\"), // XTVERSION
                 // Kittyキーボード: フラグをpush
-                b'u' => {
-                    if self.keyboard_flags.len() < 16 {
-                        self.keyboard_flags.push(p0(0) as u32);
-                    }
+                b'u' if self.keyboard_flags.len() < 16 => {
+                    self.keyboard_flags.push(p0(0) as u32);
                 }
                 _ => {}
             }
@@ -1743,22 +1739,20 @@ impl Terminal {
                 }
                 // DECRQM（ANSIモード）
                 ([b'$'], b'p') => {
-                    for param in &params {
-                        if let Some(mode) = param {
-                            let value = match mode {
-                                4 => {
-                                    if self.insert_mode {
-                                        1
-                                    } else {
-                                        2
-                                    }
+                    for mode in params.iter().flatten() {
+                        let value = match mode {
+                            4 => {
+                                if self.insert_mode {
+                                    1
+                                } else {
+                                    2
                                 }
-                                20 => 2,
-                                _ => 0,
-                            };
-                            let resp = format!("\x1b[{mode};{value}$y");
-                            self.push_response(resp.as_bytes());
-                        }
+                            }
+                            20 => 2,
+                            _ => 0,
+                        };
+                        let resp = format!("\x1b[{mode};{value}$y");
+                        self.push_response(resp.as_bytes());
                     }
                 }
                 _ => {}
@@ -2583,8 +2577,8 @@ impl Terminal {
         if end < self.cols && end > start {
             self.clear_wide_at(end - 1, row);
         }
-        for col in start..end {
-            self.grid[row][col] = blank;
+        if start < end {
+            self.grid[row][start..end].fill(blank);
         }
         if mode == 2 {
             self.wrapped[row] = false;

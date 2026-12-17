@@ -394,9 +394,9 @@ pub fn spawn(config: &PtyConfig) -> io::Result<(Inner, Receiver<Vec<u8>>)> {
 
     // 親側の端を File として引き取る
     // SAFETY: パイプハンドルの所有権を File へ移す（二重クローズしない）。
-    let writer_file = unsafe { File::from_raw_handle(input_write.0 as *mut std::ffi::c_void) };
+    let writer_file = unsafe { File::from_raw_handle(input_write.0) };
     std::mem::forget(input_write);
-    let reader_file = unsafe { File::from_raw_handle(output_read.0 as *mut std::ffi::c_void) };
+    let reader_file = unsafe { File::from_raw_handle(output_read.0) };
     std::mem::forget(output_read);
 
     // ここから先の失敗時は、ジョブを落としてツリーごと終了させる。
@@ -523,12 +523,12 @@ impl Inner {
         if matches!(self.try_wait(), Ok(Some(_))) {
             // 終了済みでも疑似コンソールは閉じて読み取りを終わらせる。
             // ジョブも落として、残った孫プロセスを終了させる。
-            if let Ok(mut job) = self.job.lock() {
-                if let Some(job) = job.take() {
-                    // SAFETY: ジョブ内の残存プロセスを終了させる。
-                    unsafe { TerminateJobObject(job.raw(), 1) };
-                    drop(job);
-                }
+            if let Ok(mut job) = self.job.lock()
+                && let Some(job) = job.take()
+            {
+                // SAFETY: ジョブ内の残存プロセスを終了させる。
+                unsafe { TerminateJobObject(job.raw(), 1) };
+                drop(job);
             }
             close_pseudo_console_async(&self.hpc);
             return Ok(());

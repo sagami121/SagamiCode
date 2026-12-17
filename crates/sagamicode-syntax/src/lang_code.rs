@@ -155,19 +155,18 @@ fn rust_prefixed_string(s: &mut Scanner) -> Option<Option<State>> {
         }
     }
     // 生識別子 r#fn
-    if rest.starts_with("r#") {
-        if let Some(c) = rest[2..].chars().next() {
-            if c == '_' || c.is_alphabetic() {
-                let start = s.pos;
-                s.pos += 2;
-                if let Some((_, end, _)) = s.peek_ident(false) {
-                    s.emit_to(TokenKind::Plain, end);
-                } else {
-                    s.push(TokenKind::Plain, start, s.pos);
-                }
-                return Some(None);
-            }
+    if rest.starts_with("r#")
+        && let Some(c) = rest[2..].chars().next()
+        && (c == '_' || c.is_alphabetic())
+    {
+        let start = s.pos;
+        s.pos += 2;
+        if let Some((_, end, _)) = s.peek_ident(false) {
+            s.emit_to(TokenKind::Plain, end);
+        } else {
+            s.push(TokenKind::Plain, start, s.pos);
         }
+        return Some(None);
     }
     // バイト文字列 b"..." / バイト文字 b'x'
     if rest.starts_with("b\"") {
@@ -280,12 +279,12 @@ pub(crate) fn python(line: &str, state: &State) -> (Vec<Token>, State) {
             continue;
         }
         // self / cls は変数として
-        if let Some((_, end, word)) = s.peek_ident(false) {
-            if word == "self" || word == "cls" {
-                s.emit_to(TokenKind::Variable, end);
-                prev = Prev::Other;
-                continue;
-            }
+        if let Some((_, end, word)) = s.peek_ident(false)
+            && (word == "self" || word == "cls")
+        {
+            s.emit_to(TokenKind::Variable, end);
+            prev = Prev::Other;
+            continue;
         }
         if let Some(p) = emit_ident(&mut s, false, prev, &opts) {
             prev = p;
@@ -524,13 +523,13 @@ pub(crate) fn c_family(line: &str, state: &State, cpp: bool) -> (Vec<Token>, Sta
                 // #include <...> の山括弧ヘッダ
                 if word == "include" || word == "import" {
                     let after_ws = s.lookahead_non_ws(s.pos);
-                    if s.bytes.get(after_ws) == Some(&b'<') {
-                        if let Some(close) = s.line[after_ws..].find('>') {
-                            s.consume_whitespace();
-                            let end = after_ws + close + 1;
-                            s.emit_to(TokenKind::String, end);
-                            prev = Prev::Other;
-                        }
+                    if s.bytes.get(after_ws) == Some(&b'<')
+                        && let Some(close) = s.line[after_ws..].find('>')
+                    {
+                        s.consume_whitespace();
+                        let end = after_ws + close + 1;
+                        s.emit_to(TokenKind::String, end);
+                        prev = Prev::Other;
                     }
                 }
             }
@@ -562,12 +561,12 @@ pub(crate) fn c_family(line: &str, state: &State, cpp: bool) -> (Vec<Token>, Sta
             continue;
         }
         // #define のマクロ名
-        if prev == Prev::Word("define") {
-            if let Some((_, end, _)) = s.peek_ident(false) {
-                s.emit_to(TokenKind::Macro, end);
-                prev = Prev::Other;
-                continue;
-            }
+        if prev == Prev::Word("define")
+            && let Some((_, end, _)) = s.peek_ident(false)
+        {
+            s.emit_to(TokenKind::Macro, end);
+            prev = Prev::Other;
+            continue;
         }
         if let Some(p) = emit_ident(&mut s, false, prev, &opts) {
             prev = p;
@@ -610,9 +609,7 @@ fn c_string(s: &mut Scanner, cpp: bool) -> Option<Option<State>> {
         // 区切りは最大 16 文字なので、'(' の探索は先頭付近だけに限る
         // （R"R"R"... のような入力で末尾まで探し直さないため）。
         let after_quote = &rest[i + 1..];
-        let Some(open) = after_quote.bytes().take(17).position(|c| c == b'(') else {
-            return None;
-        };
+        let open = after_quote.bytes().take(17).position(|c| c == b'(')?;
         let delimiter = &after_quote[..open];
         if delimiter.len() > 16
             || delimiter
@@ -675,15 +672,15 @@ pub(crate) fn lua(line: &str, state: &State) -> (Vec<Token>, State) {
             break;
         }
         // 長括弧文字列 [[...]] / [==[...]==]
-        if s.peek_byte() == Some(b'[') {
-            if let Some(level) = long_bracket_level(s.remaining()) {
-                next_state = lua_long_bracket(&mut s, 0, level, false);
-                if next_state.is_some() {
-                    break;
-                }
-                prev = Prev::Other;
-                continue;
+        if s.peek_byte() == Some(b'[')
+            && let Some(level) = long_bracket_level(s.remaining())
+        {
+            next_state = lua_long_bracket(&mut s, 0, level, false);
+            if next_state.is_some() {
+                break;
             }
+            prev = Prev::Other;
+            continue;
         }
         match s.peek_byte() {
             Some(q @ (b'\'' | b'"')) => {

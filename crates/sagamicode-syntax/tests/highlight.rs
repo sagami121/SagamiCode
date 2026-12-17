@@ -6,7 +6,7 @@ use sagamicode_syntax::{
 };
 
 /// トークン列が行全体を隙間なく覆うことを確認し、(種別, テキスト) 列を返す。
-fn kinds<'a>(lang: Language, line: &'a str) -> Vec<(TokenKind, &'a str)> {
+fn kinds(lang: Language, line: &str) -> Vec<(TokenKind, &str)> {
     let (tokens, _) = highlight_line(lang, line, &State::normal());
     assert_cover(line, &tokens);
     tokens.iter().map(|t| (t.kind, t.text(line))).collect()

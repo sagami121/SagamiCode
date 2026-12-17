@@ -300,15 +300,16 @@ fn parse_paragraph(lines: &[&str], i: &mut usize) -> Block {
     }
     let spans = parse_inline(&join_lines(&para));
     // 画像 1 枚だけの段落はブロック画像にする（リンク付きは除く）。
-    if spans.len() == 1 && spans[0].link.is_none() {
-        if let Some(src) = &spans[0].image {
-            return Block::Image {
-                alt: spans[0].text.clone(),
-                src: src.clone(),
-                width: spans[0].image_width,
-                height: spans[0].image_height,
-            };
-        }
+    if spans.len() == 1
+        && spans[0].link.is_none()
+        && let Some(src) = &spans[0].image
+    {
+        return Block::Image {
+            alt: spans[0].text.clone(),
+            src: src.clone(),
+            width: spans[0].image_width,
+            height: spans[0].image_height,
+        };
     }
     Block::Paragraph(spans)
 }
@@ -539,10 +540,12 @@ fn parse_html_block(lines: &[&str], i: &mut usize, depth: usize) -> Option<Vec<B
     // 末尾の対応閉じタグを取り除く
     if let Some(close_start) = inner.rfind("</") {
         let mut budget = InlineBudget::for_text(&inner[close_start..]);
-        if let Some(tag) = parse_html_tag(&inner[close_start..], 0, &mut budget) {
-            if tag.closing && tag.name == name && inner[close_start + tag.end..].trim().is_empty() {
-                inner = &inner[..close_start];
-            }
+        if let Some(tag) = parse_html_tag(&inner[close_start..], 0, &mut budget)
+            && tag.closing
+            && tag.name == name
+            && inner[close_start + tag.end..].trim().is_empty()
+        {
+            inner = &inner[..close_start];
         }
     }
     let inner = inner.trim_matches('\n');
@@ -1057,12 +1060,12 @@ fn make_list_item(mut item_lines: Vec<String>, depth: usize) -> ListItem {
     if let Some(first) = item_lines.first_mut() {
         let trimmed = first.trim_start().to_string();
         for (prefix, value) in [("[ ]", false), ("[x]", true), ("[X]", true)] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                if rest.is_empty() || rest.starts_with([' ', '\t']) {
-                    checked = Some(value);
-                    *first = rest.trim_start_matches([' ', '\t']).to_string();
-                    break;
-                }
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && (rest.is_empty() || rest.starts_with([' ', '\t']))
+            {
+                checked = Some(value);
+                *first = rest.trim_start_matches([' ', '\t']).to_string();
+                break;
             }
         }
     }
@@ -1177,23 +1180,21 @@ fn push_span(spans: &mut Vec<Span>, span: Span) {
     if span.text.is_empty() && span.image.is_none() {
         return;
     }
-    if span.image.is_none() {
-        if let Some(last) = spans.last_mut() {
-            if last.image.is_none()
-                && last.bold == span.bold
-                && last.italic == span.italic
-                && last.strike == span.strike
-                && last.code == span.code
-                && last.underline == span.underline
-                && last.sub == span.sub
-                && last.sup == span.sup
-                && last.kbd == span.kbd
-                && last.link == span.link
-            {
-                last.text.push_str(&span.text);
-                return;
-            }
-        }
+    if span.image.is_none()
+        && let Some(last) = spans.last_mut()
+        && last.image.is_none()
+        && last.bold == span.bold
+        && last.italic == span.italic
+        && last.strike == span.strike
+        && last.code == span.code
+        && last.underline == span.underline
+        && last.sub == span.sub
+        && last.sup == span.sup
+        && last.kbd == span.kbd
+        && last.link == span.link
+    {
+        last.text.push_str(&span.text);
+        return;
     }
     spans.push(span);
 }
@@ -1568,15 +1569,14 @@ fn find_closing_emphasis(
             if len == 1 && run >= 2 && depth < 8 {
                 let nested_len = run.min(3);
                 let after = text[i + run..].chars().next();
-                if after.is_some_and(|n| !n.is_whitespace()) {
-                    if let Some((close_start, _)) =
+                if after.is_some_and(|n| !n.is_whitespace())
+                    && let Some((close_start, _)) =
                         find_closing_emphasis(text, i + run, ch, nested_len, depth + 1, budget)
-                    {
-                        // 閉じ列のうち nested_len 分だけ消費し、余りは外側に残す。
-                        i = close_start + nested_len;
-                        prev = Some(ch);
-                        continue;
-                    }
+                {
+                    // 閉じ列のうち nested_len 分だけ消費し、余りは外側に残す。
+                    i = close_start + nested_len;
+                    prev = Some(ch);
+                    continue;
                 }
             }
             if run >= len && i > from && prev.is_some_and(|p| !p.is_whitespace()) {
@@ -1722,14 +1722,13 @@ fn parse_link_like(
             if c.is_whitespace() {
                 break;
             }
-            if c == '\\' {
-                if let Some(next) = text[pos + 1..].chars().next() {
-                    if next.is_ascii_punctuation() {
-                        dest.push(next);
-                        pos += 1 + next.len_utf8();
-                        continue;
-                    }
-                }
+            if c == '\\'
+                && let Some(next) = text[pos + 1..].chars().next()
+                && next.is_ascii_punctuation()
+            {
+                dest.push(next);
+                pos += 1 + next.len_utf8();
+                continue;
             }
             if c == '(' {
                 paren_depth += 1;
@@ -1747,27 +1746,26 @@ fn parse_link_like(
     let after_dest = pos;
     pos = skip_whitespace(text, pos, budget);
     // タイトル（`"..."` / `'...'`）があれば読み飛ばす。
-    if pos > after_dest {
-        if let Some(quote) = text[pos..]
+    if pos > after_dest
+        && let Some(quote) = text[pos..]
             .chars()
             .next()
             .filter(|c| *c == '"' || *c == '\'')
-        {
-            let title_start = pos + 1;
-            let close = match text[title_start..].find(quote) {
-                Some(close) => {
-                    if !budget.charge(close) {
-                        return None;
-                    }
-                    close
-                }
-                None => {
-                    budget.charge(text.len() - title_start);
+    {
+        let title_start = pos + 1;
+        let close = match text[title_start..].find(quote) {
+            Some(close) => {
+                if !budget.charge(close) {
                     return None;
                 }
-            };
-            pos = skip_whitespace(text, title_start + close + 1, budget);
-        }
+                close
+            }
+            None => {
+                budget.charge(text.len() - title_start);
+                return None;
+            }
+        };
+        pos = skip_whitespace(text, title_start + close + 1, budget);
     }
     if !text[pos..].starts_with(')') {
         return None;
@@ -1822,18 +1820,17 @@ fn parse_autolink(
         return Some((inner.to_string(), inner.to_string(), start + close + 1));
     }
     // メールアドレス
-    if let Some((local, domain)) = inner.split_once('@') {
-        if !local.is_empty()
-            && domain.contains('.')
-            && !inner.contains('/')
-            && inner.chars().all(|c| !c.is_whitespace())
-        {
-            return Some((
-                inner.to_string(),
-                format!("mailto:{inner}"),
-                start + close + 1,
-            ));
-        }
+    if let Some((local, domain)) = inner.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !inner.contains('/')
+        && inner.chars().all(|c| !c.is_whitespace())
+    {
+        return Some((
+            inner.to_string(),
+            format!("mailto:{inner}"),
+            start + close + 1,
+        ));
     }
     None
 }
@@ -2167,12 +2164,12 @@ fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < s.len() {
-        if s[i..].starts_with('&') {
-            if let Some((decoded, consumed)) = decode_entity(&s[i..]) {
-                out.push(decoded);
-                i += consumed;
-                continue;
-            }
+        if s[i..].starts_with('&')
+            && let Some((decoded, consumed)) = decode_entity(&s[i..])
+        {
+            out.push(decoded);
+            i += consumed;
+            continue;
         }
         let c = s[i..].chars().next().expect("i は文字境界");
         out.push(c);

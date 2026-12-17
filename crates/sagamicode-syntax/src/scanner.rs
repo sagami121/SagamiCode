@@ -58,11 +58,12 @@ impl<'a> Scanner<'a> {
         if start >= end {
             return;
         }
-        if let Some(last) = self.tokens.last_mut() {
-            if last.kind == kind && last.range.end == start {
-                last.range.end = end;
-                return;
-            }
+        if let Some(last) = self.tokens.last_mut()
+            && last.kind == kind
+            && last.range.end == start
+        {
+            last.range.end = end;
+            return;
         }
         self.tokens.push(Token::new(kind, start..end));
     }

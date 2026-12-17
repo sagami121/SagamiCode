@@ -12,7 +12,7 @@ use crate::file_dialog;
 use crate::scrollbar::{self, ScrollTarget};
 use crate::tooltip::text_tooltip;
 use crate::translations::{t, tf};
-use crate::{FocusTarget, NoteApp, Palette, git, icon, icon_colored, utf16_to_byte};
+use crate::{FocusTarget, NoteApp, Palette, git, icon, icon_colored};
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
     Styled, div, prelude::*, px, rgb,
@@ -20,6 +20,9 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// 平坦化した表示行のキャッシュ（世代, 行列）。
+type ExplorerRowsCache = std::cell::RefCell<Option<(u64, Rc<Vec<(usize, ExplorerEntry)>>)>>;
 
 /// 1フォルダあたり表示する最大件数（超えた分は件数だけ表示）。
 const MAX_ENTRIES: usize = 2000;
@@ -71,7 +74,7 @@ pub struct ExplorerState {
     rows_generation: u64,
     /// 平坦化した表示行のキャッシュ（世代が同じ間は作り直さない。
     /// 毎フレーム全エントリをcloneしていたため）
-    rows_cache: std::cell::RefCell<Option<(u64, Rc<Vec<(usize, ExplorerEntry)>>)>>,
+    rows_cache: ExplorerRowsCache,
     /// 右クリックメニュー（表示位置、対象パス、フォルダか）
     pub context: Option<(Point<Pixels>, PathBuf, bool)>,
     /// 名前入力欄の文字列（IME対象）
@@ -444,13 +447,13 @@ impl NoteApp {
                 prompt: Some(t("common.open_folder").into()),
             });
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(paths))) = receiver.await {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = this.update(cx, |this, cx| {
-                            this.explorer_set_root(path, cx);
-                            cx.notify();
-                        });
-                    }
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.explorer_set_root(path, cx);
+                        cx.notify();
+                    });
                 }
             })
             .detach();
@@ -513,7 +516,7 @@ impl NoteApp {
         self.explorer.context = None;
         self.explorer.input = initial;
         self.explorer.input_kind = Some(kind);
-        self.target = FocusTarget::ExplorerInput;
+        self.focus_field_end(FocusTarget::ExplorerInput);
     }
 
     /// 名前入力を確定する（新規ファイル／フォルダ／名前変更）。
@@ -573,30 +576,29 @@ impl NoteApp {
                     Ok(()) => {
                         // 開いているタブのパスも追従させる
                         for tab in &mut self.tabs {
-                            if let Some(tab_path) = &tab.path.clone() {
-                                if let Ok(rest) = tab_path.strip_prefix(&path) {
-                                    let updated = new_path.join(rest);
-                                    tab.title = updated
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| name.clone());
-                                    tab.path = Some(updated);
-                                    tab.disk_stamp = crate::file_stamp(tab.path.as_ref().unwrap());
-                                    // 画像タブは拡張子変更に形式を追従させる
-                                    // （中身との一致は再読込時に確認される）
-                                    if let Some(state) = &mut tab.image_tab
-                                        && let Some(kind) = crate::image_tab::kind_for_path(
-                                            tab.path.as_ref().unwrap(),
-                                        )
-                                    {
-                                        state.kind = kind;
-                                    }
+                            if let Some(tab_path) = &tab.path.clone()
+                                && let Ok(rest) = tab_path.strip_prefix(&path)
+                            {
+                                let updated = new_path.join(rest);
+                                tab.title = updated
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| name.clone());
+                                tab.path = Some(updated);
+                                tab.disk_stamp = crate::file_stamp(tab.path.as_ref().unwrap());
+                                // 画像タブは拡張子変更に形式を追従させる
+                                // （中身との一致は再読込時に確認される）
+                                if let Some(state) = &mut tab.image_tab
+                                    && let Some(kind) =
+                                        crate::image_tab::kind_for_path(tab.path.as_ref().unwrap())
+                                {
+                                    state.kind = kind;
                                 }
                             }
-                            if let Some(diff) = &mut tab.diff_tab {
-                                if let Ok(rest) = diff.root.strip_prefix(&path) {
-                                    diff.root = new_path.join(rest);
-                                }
+                            if let Some(diff) = &mut tab.diff_tab
+                                && let Ok(rest) = diff.root.strip_prefix(&path)
+                            {
+                                diff.root = new_path.join(rest);
                             }
                         }
                         // エクスプローラールート／展開状態も追従させる
@@ -1087,6 +1089,8 @@ pub fn render_panel(
     )
 }
 
+// 描画・計算に必要な値が多く、構造体にまとめるより引数の方が読みやすいため許容する。
+#[allow(clippy::too_many_arguments)]
 fn header_button(
     app: &NoteApp,
     id: &'static str,
@@ -1128,22 +1132,6 @@ fn render_input_row(
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
     let value = app.explorer.input.clone();
-    let active = app.target == FocusTarget::ExplorerInput;
-    let (before, marked, after) = if active {
-        if let Some(range) = &app.marked_utf16 {
-            let start = utf16_to_byte(&value, range.start);
-            let end = utf16_to_byte(&value, range.end);
-            (
-                value[..start].to_string(),
-                value[start..end].to_string(),
-                value[end..].to_string(),
-            )
-        } else {
-            (value.clone(), String::new(), String::new())
-        }
-    } else {
-        (value.clone(), String::new(), String::new())
-    };
     div()
         .px_3()
         .pb_2()
@@ -1170,24 +1158,15 @@ fn render_input_row(
                 .bg(rgb(palette.input))
                 .text_sm()
                 .text_color(rgb(palette.text))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.target = FocusTarget::ExplorerInput;
-                        cx.notify();
-                    }),
-                )
-                .child(div().whitespace_nowrap().child(before))
-                .when(!marked.is_empty(), |el| {
-                    el.child(div().whitespace_nowrap().underline().child(marked))
-                })
-                .child(div().whitespace_nowrap().child(after))
-                .child(crate::cursor_bar(
-                    20.0,
+                .overflow_hidden()
+                .child(crate::line_input::render_line_input(
+                    app,
+                    FocusTarget::ExplorerInput,
+                    &value,
+                    None,
                     palette,
-                    active && app.caret_visible(),
-                ))
-                .when(active, |el| el.child(app.ime_canvas(cx, false, true))),
+                    cx,
+                )),
         )
 }
 

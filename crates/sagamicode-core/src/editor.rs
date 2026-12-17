@@ -1329,13 +1329,11 @@ impl Buffer {
 
     /// 左へ 1 文字（行頭では前行末へ）。`extend` でなければ選択は左端へ畳まれる。
     pub fn move_left(&mut self, extend: bool) {
-        if !extend {
-            if let Some((start, _)) = self.selection_range() {
-                self.cursor = start;
-                self.anchor = None;
-                self.goal_col = None;
-                return;
-            }
+        if !extend && let Some((start, _)) = self.selection_range() {
+            self.cursor = start;
+            self.anchor = None;
+            self.goal_col = None;
+            return;
         }
         let target = if self.cursor.col > 0 {
             Pos::new(self.cursor.line, self.cursor.col - 1)
@@ -1350,13 +1348,11 @@ impl Buffer {
 
     /// 右へ 1 文字（行末では次行頭へ）。`extend` でなければ選択は右端へ畳まれる。
     pub fn move_right(&mut self, extend: bool) {
-        if !extend {
-            if let Some((_, end)) = self.selection_range() {
-                self.cursor = end;
-                self.anchor = None;
-                self.goal_col = None;
-                return;
-            }
+        if !extend && let Some((_, end)) = self.selection_range() {
+            self.cursor = end;
+            self.anchor = None;
+            self.goal_col = None;
+            return;
         }
         let target = if self.cursor.col < self.line_char_len(self.cursor.line) {
             Pos::new(self.cursor.line, self.cursor.col + 1)

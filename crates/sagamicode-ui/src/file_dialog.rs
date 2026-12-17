@@ -93,7 +93,9 @@ mod windows_impl {
             .flat_map(|(name, spec)| [wide(name), wide(spec)])
             .collect();
         let filters = strings
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| COMDLG_FILTERSPEC {
                 pszName: PCWSTR(pair[0].as_ptr()),
                 pszSpec: PCWSTR(pair[1].as_ptr()),

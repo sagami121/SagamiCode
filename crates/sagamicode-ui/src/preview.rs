@@ -293,18 +293,18 @@ fn render_block(
                 .border_color(rgb(palette.border))
                 .bg(rgb(palette.panel))
                 .overflow_hidden();
-            if let Some(lang) = lang {
-                if !lang.is_empty() {
-                    el = el.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_3()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child(lang.clone()),
-                    );
-                }
+            if let Some(lang) = lang
+                && !lang.is_empty()
+            {
+                el = el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_3()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(lang.clone()),
+                );
             }
             el.child(
                 div()
@@ -948,7 +948,9 @@ fn remote_image_element(
 /// SVG（shieldsバッジ等）は表示サイズより高解像度でラスタライズして
 /// PNG化する。GPUIの img(Svg) は固有サイズ×2でしか描かず、
 /// DPIスケーリングや拡大表示で文字がぼやけるため。
-fn process_image_bytes(bytes: Vec<u8>) -> Option<(Arc<Image>, Option<(f32, f32)>, bool)> {
+type ProcessedImage = (Arc<Image>, Option<(f32, f32)>, bool);
+
+fn process_image_bytes(bytes: Vec<u8>) -> Option<ProcessedImage> {
     if is_svg_bytes(&bytes) {
         let (png, intrinsic) = rasterize_svg(&bytes)?;
         return Some((
@@ -1203,11 +1205,11 @@ fn build_span_text(
                 color: None,
             }),
         });
-        if let Some(url) = &span.link {
-            if !is_image {
-                link_ranges.push(start..text.len());
-                link_urls.push(url.clone());
-            }
+        if let Some(url) = &span.link
+            && !is_image
+        {
+            link_ranges.push(start..text.len());
+            link_urls.push(url.clone());
         }
     }
     (text, runs, link_ranges, link_urls)

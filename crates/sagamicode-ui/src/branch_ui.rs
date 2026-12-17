@@ -38,7 +38,7 @@ impl NoteApp {
             error: None,
             busy: false,
         });
-        self.target = FocusTarget::BranchName;
+        self.focus_field_end(FocusTarget::BranchName);
         self.marked_utf16 = None;
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -150,7 +150,10 @@ impl NoteApp {
                             dialog.busy = false;
                             dialog.error = Some(crate::translations::localize_git_message(&error));
                         } else {
-                            this.status = crate::translations::localize_git_message(&error);
+                            this.show_error(
+                                tf("error.failed", &[("label", t("branch.switch"))]),
+                                crate::translations::localize_git_message(&error),
+                            );
                         }
                     }
                 }

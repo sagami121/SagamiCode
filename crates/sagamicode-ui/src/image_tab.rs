@@ -271,7 +271,7 @@ pub fn read_image_file(path: &Path, kind: ImageKind) -> Result<LoadedImage, Stri
             "msg.open_failed",
             &[
                 ("path", &path.display().to_string()),
-                ("error", &t("msg.dialog_failed")),
+                ("error", t("msg.dialog_failed")),
             ],
         ));
     }
@@ -581,6 +581,8 @@ impl NoteApp {
 }
 
 /// ツールバーの小さなテキストボタン。
+// 描画・計算に必要な値が多く、構造体にまとめるより引数の方が読みやすいため許容する。
+#[allow(clippy::too_many_arguments)]
 fn toolbar_button(
     app: &NoteApp,
     id: &str,

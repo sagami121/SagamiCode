@@ -187,6 +187,23 @@ where
         .into_any_element()
 }
 
+/// タブの出現アニメーション：フェード＋最小幅の成長。
+pub fn grow_in<E>(element: E, id: impl Into<ElementId>, enabled: bool, min_width: f32) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if !enabled {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(DUR).with_easing(ease_out_cubic),
+            move |el, delta| el.opacity(delta).min_w(px(min_width * delta)),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,21 +245,4 @@ mod tests {
         assert_eq!(finished.value(), 5.0);
         assert!(finished.done());
     }
-}
-
-/// タブの出現アニメーション：フェード＋最小幅の成長。
-pub fn grow_in<E>(element: E, id: impl Into<ElementId>, enabled: bool, min_width: f32) -> AnyElement
-where
-    E: IntoElement + Styled + 'static,
-{
-    if !enabled {
-        return element.into_any_element();
-    }
-    element
-        .with_animation(
-            id,
-            Animation::new(DUR).with_easing(ease_out_cubic),
-            move |el, delta| el.opacity(delta).min_w(px(min_width * delta)),
-        )
-        .into_any_element()
 }
