@@ -12,7 +12,8 @@ use crate::tooltip::text_tooltip;
 use crate::translations::{t, tf};
 use crate::{FocusTarget, NoteApp, Palette, git, icon, icon_colored};
 use gpui::{
-    Context, IntoElement, MouseButton, ParentElement, Styled, div, prelude::*, px, relative, rgb,
+    Context, IntoElement, MouseButton, ParentElement, Styled, deferred, div, prelude::*, px,
+    relative, rgb,
 };
 use sagamicode_templates::{CreateError, ProjectLanguage, validate_project_name};
 use std::path::PathBuf;
@@ -401,7 +402,6 @@ pub fn render_new_project(
         .child(
             div()
                 .id("new-project-language")
-                .tooltip(text_tooltip(language_files_desc(selected), palette))
                 .h(px(32.0))
                 .flex()
                 .flex_row()
@@ -416,6 +416,7 @@ pub fn render_new_project(
                     palette.border
                 }))
                 .bg(rgb(palette.input))
+                .overflow_hidden()
                 .cursor_pointer()
                 .active(|s| s.opacity(0.85))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -451,9 +452,15 @@ pub fn render_new_project(
                         .text_color(rgb(palette.muted))
                         .child(language_files_desc(selected)),
                 )
-                .child(icon("chevron_down", light, 16.0)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(icon("chevron_down", light, 16.0)),
+                ),
         )
-        .when(menu_open, |el| el.child(language_menu));
+        // deferred: 後続の兄弟（Gitチェック・ボタン）より後に描画して最前面に出す。
+        // absoluteだけでは描画順がツリー順のままで、下部要素が上に重なって透けて見える。
+        .when(menu_open, |el| el.child(deferred(language_menu)));
 
     // Gitリポジトリも作成するチェックボックス
     let git_checkbox = div()
@@ -532,7 +539,18 @@ pub fn render_new_project(
         .flex()
         .flex_col()
         .gap_3()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(state) = &mut this.new_project
+                    && state.language_menu_open
+                {
+                    state.language_menu_open = false;
+                    cx.notify();
+                }
+            }),
+        )
         .child(
             div()
                 .flex()
