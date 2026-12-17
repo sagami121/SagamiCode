@@ -402,6 +402,228 @@ pub fn parse_github_remote(url: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
+// ---------- アップデート（GitHub Releases） ----------
+
+/// SagamiCode 自身のリポジトリ（アップデート確認先）。
+pub const UPDATE_OWNER: &str = "sagami121";
+pub const UPDATE_REPO: &str = "SagamiCode";
+
+/// GitHub Release の添付ファイル。
+#[derive(Clone, Debug, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// GitHub Release 1件。
+#[derive(Clone, Debug, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// リリースノート本文（Markdown）。
+    #[serde(default)]
+    pub body: Option<String>,
+    pub html_url: String,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl Release {
+    /// 表示用バージョン（タグの先頭 `v` を除いたもの）。
+    pub fn version(&self) -> &str {
+        self.tag_name.strip_prefix('v').unwrap_or(&self.tag_name)
+    }
+
+    /// Windows用インストーラー（MSI優先、無ければzip）を選ぶ。
+    pub fn windows_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
+            .or_else(|| {
+                self.assets
+                    .iter()
+                    .find(|asset| asset.name.to_ascii_lowercase().ends_with(".zip"))
+            })
+    }
+}
+
+/// 最新リリースを取得する（公開リポジトリなのでトークン不要）。
+/// `/releases/latest` は draft / prerelease を含まない。
+pub fn fetch_latest_release(owner: &str, repo: &str) -> Result<Release, String> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let mut response = agent()
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// バージョン文字列を比較可能な形に分解する。
+/// `v1.2.3` / `1.2.3` / `1.2` / `1.2.3-rc.1` / `1.2.3+build` に対応。
+/// 戻り値は（major, minor, patch, プレリリース識別子の列）。
+/// プレリリースが無い（正式版）場合は空列で、同じ数値の
+/// プレリリース版より新しいものとして扱う（semver準拠）。
+fn parse_version(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+    let value = value.trim().strip_prefix('v').unwrap_or(value.trim());
+    // ビルドメタデータ（+以降）は比較に使わない
+    let value = value.split('+').next().unwrap_or(value);
+    let (core, prerelease) = match value.split_once('-') {
+        Some((core, pre)) => (core, pre),
+        None => (value, ""),
+    };
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    let patch: u64 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let prerelease = if prerelease.is_empty() {
+        Vec::new()
+    } else {
+        prerelease.split('.').map(str::to_string).collect()
+    };
+    Some((major, minor, patch, prerelease))
+}
+
+/// プレリリース識別子同士の比較（semver: 数値は数値として、
+/// 数値 < 英数字、短い列 < 長い列）。
+fn compare_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // 正式版（空列）はプレリリース版より新しい
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (left, right) in a.iter().zip(b.iter()) {
+        let ordering = match (left.parse::<u64>(), right.parse::<u64>()) {
+            (Ok(l), Ok(r)) => l.cmp(&r),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => left.cmp(right),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// `latest` が `current` より新しいバージョンか。
+/// どちらか解析できない場合は false（誤って更新を促さない）。
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let (Some(current), Some(latest)) = (parse_version(current), parse_version(latest)) else {
+        return false;
+    };
+    let core = (latest.0, latest.1, latest.2).cmp(&(current.0, current.1, current.2));
+    match core {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            compare_prerelease(&latest.3, &current.3) == std::cmp::Ordering::Greater
+        }
+    }
+}
+
+/// ダウンロードがキャンセルされたことを示すエラー文字列。
+pub const DOWNLOAD_CANCELLED: &str = "download_cancelled";
+
+/// ファイルをダウンロードして `dest` に保存する（httpsのみ）。
+/// `progress(ダウンロード済みバイト数, 総バイト数)` を進捗ごとに呼ぶ
+/// （総バイト数は不明なら0）。`cancel` が立ったら中断して
+/// [`DOWNLOAD_CANCELLED`] を返し、書きかけファイルは消す。
+/// 戻り値は保存したバイト数。
+pub fn download_file(
+    url: &str,
+    dest: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    if !url.starts_with("https://") {
+        return Err("https 以外のURLは取得しません".to_string());
+    }
+    // 大きなファイルでも全体タイムアウトで切れないよう、
+    // 接続と1回の読み取りだけにタイムアウトを付ける
+    static PROVIDER: std::sync::Once = std::sync::Once::new();
+    PROVIDER.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(None)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("Accept", "application/octet-stream")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // 書きかけを最終ファイル名で残さないよう一時名に書いてから置き換える
+    let temp = dest.with_extension("part");
+    let result = (|| -> Result<u64, String> {
+        let mut reader = response.body_mut().as_reader();
+        let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+        let mut downloaded = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        progress(0, total);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DOWNLOAD_CANCELLED.to_string());
+            }
+            let read = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
+            downloaded += read as u64;
+            progress(downloaded, total);
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&temp, dest).map_err(|e| e.to_string())?;
+        Ok(downloaded)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 // ---------- トークン保存 ----------
 
 /// トークンを保存する。`config_dir` は非Windowsでのみ使う。
@@ -584,6 +806,69 @@ mod tests {
             username_from_noreply_email("bad/name@users.noreply.github.com"),
             None
         );
+    }
+
+    #[test]
+    fn version_comparison() {
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("0.1.0", "v1.0.0"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("1.0.0", "v0.9.9"));
+        // プレリリースは正式版より古い
+        assert!(is_newer_version("0.2.0-rc.1", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0-rc.1"));
+        assert!(is_newer_version("0.1.0", "v0.2.0-rc.1"));
+        assert!(is_newer_version("0.2.0-rc.1", "v0.2.0-rc.2"));
+        assert!(is_newer_version("0.2.0-alpha", "v0.2.0-alpha.1"));
+        assert!(is_newer_version("0.2.0-alpha.1", "v0.2.0-alpha.beta"));
+        // ビルドメタデータは無視、省略形も受け付ける
+        assert!(!is_newer_version("0.1.0", "v0.1.0+build5"));
+        assert!(is_newer_version("0.1", "v0.2"));
+        // 解析できないものは更新扱いにしない
+        assert!(!is_newer_version("0.1.0", "latest"));
+        assert!(!is_newer_version("dev", "v9.9.9"));
+        assert!(!is_newer_version("0.1.0", ""));
+    }
+
+    #[test]
+    fn release_asset_selection() {
+        let release: Release = serde_json::from_str(
+            r#"{
+                "tag_name": "v0.2.0",
+                "name": "SagamiCode v0.2.0",
+                "body": "notes",
+                "html_url": "https://github.com/sagami121/SagamiCode/releases/tag/v0.2.0",
+                "assets": [
+                    {"name": "SagamiCode-0.2.0-windows-x64.zip",
+                     "browser_download_url": "https://example.com/a.zip", "size": 10},
+                    {"name": "SagamiCode-0.2.0-Windows-Setup.msi",
+                     "browser_download_url": "https://example.com/a.msi", "size": 20},
+                    {"name": "SagamiCode-0.2.0-Windows-Setup.msi.sha256",
+                     "browser_download_url": "https://example.com/a.sha256", "size": 1}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(release.version(), "0.2.0");
+        assert_eq!(
+            release.windows_asset().map(|asset| asset.name.as_str()),
+            Some("SagamiCode-0.2.0-Windows-Setup.msi")
+        );
+        let zip_only: Release = serde_json::from_str(
+            r#"{"tag_name":"v0.2.0","html_url":"https://example.com",
+                "assets":[{"name":"a.zip","browser_download_url":"https://example.com/a.zip"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            zip_only.windows_asset().map(|asset| asset.name.as_str()),
+            Some("a.zip")
+        );
+        let none: Release =
+            serde_json::from_str(r#"{"tag_name":"v0.2.0","html_url":"https://example.com"}"#)
+                .unwrap();
+        assert!(none.windows_asset().is_none());
     }
 
     #[cfg(not(windows))]

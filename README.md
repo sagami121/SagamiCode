@@ -27,6 +27,7 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 - UI は日本語／英語／中国語（簡体字）／韓国語の 4 言語に対応。既定ではシステム言語に自動で従い、設定画面とコマンドパレットから即時に切り替えられる
 - シンタックスハイライト、ミニマップ、diff タブ、コマンドパレット、ファイルエクスプローラー、ターミナルまで備えた「メモ帳として開ける軽いコードエディタ」
 - GitHub 連携（ログイン、アバター表示、pull / push 認証、Gist 共有、Issue / PR 一覧）に対応
+- アップデート確認（起動時＋定期に GitHub Releases を確認し、新しいバージョンがあれば上部バーに更新ボタンを表示。Windows では MSI をダウンロードして更新でき、再起動後に Changelog がタブで表示される）
 
 ## 目次
 
@@ -44,7 +45,7 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 
 [GitHub Releases](https://github.com/sagami121/SagamiCode/releases/latest) からダウンロードできます。
 
-- **MSIインストーラー**（おすすめ）：`SagamiCode-vX.Y.Z-windows-x64.msi` を実行すると `C:\Program Files\SagamiCode` にインストールされ、スタートメニューにショートカットが作られます。新しいバージョンを入れると旧バージョンは自動で置き換わります
+- **MSIインストーラー**（おすすめ）：`SagamiCode-X.Y.Z-Windows-Setup.msi` を実行すると `C:\Program Files\SagamiCode` にインストールされ、スタートメニューにショートカットが作られます。新しいバージョンを入れると旧バージョンは自動で置き換わります
 - **zip版**：`SagamiCode-vX.Y.Z-windows-x64.zip` を展開して `sagami-code.exe` を実行してください。インストールは不要です
 
 - 対応OS：Windows 10 / 11（64bit）。Linux / macOS はソースからビルドできます（下記「開発」参照）

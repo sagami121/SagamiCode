@@ -23,6 +23,7 @@ mod titlebar;
 mod tooltip;
 mod translations;
 mod ui;
+mod update_ui;
 
 use sagamicode_config as config;
 use sagamicode_core::width::{
@@ -1303,6 +1304,8 @@ struct NoteApp {
     github_avatar_cache: std::collections::HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
     /// Markdownプレビューのリモート画像キャッシュ（URL→取得状態）
     md_image_cache: std::cell::RefCell<std::collections::HashMap<String, preview::MdImageState>>,
+    /// ソフトのアップデート確認・ダウンロード状態
+    update: update_ui::UpdateUi,
 }
 
 impl NoteApp {
@@ -1471,6 +1474,7 @@ impl NoteApp {
             accent_input_error: false,
             github_avatar_cache: std::collections::HashMap::new(),
             md_image_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            update: update_ui::UpdateUi::default(),
         };
         // 非Unicodeパスでもパニックしないよう args_os を使う。
         // 先頭が '-' のものは将来のオプション用に無視する（実在ファイルは開く）。
@@ -1516,8 +1520,14 @@ impl NoteApp {
                 app.open_path(arg, cx);
             }
         }
+        // アップデート後の再起動なら Changelog をタブで表示する
+        app.show_pending_changelog(cx);
         app.start_background_loop(cx);
         app.github_restore(cx);
+        // 起動時のアップデート確認（設定でOFFにできる）
+        if app.config.check_updates {
+            app.update_check(false, cx);
+        }
         if app.show_scm {
             app.refresh_scm(cx);
         }
@@ -3054,6 +3064,8 @@ impl NoteApp {
     }
 
     fn periodic(&mut self, cx: &mut Context<Self>) {
+        // アップデートの定期確認（6時間おき、設定ONのときだけ）
+        self.update_periodic(cx);
         // ステータスメッセージは6秒で既定表示に戻す（永久に残さない）
         if self.status != self.status_last {
             self.status_last = self.status.clone();
@@ -3163,6 +3175,7 @@ impl NoteApp {
             || self.github_dialog.is_some()
             || self.github_login_dialog
             || self.branch_dialog.is_some()
+            || self.update.dialog_open
             || self.setup.is_some()
     }
 
@@ -4337,6 +4350,7 @@ impl NoteApp {
                 }
                 self.explorer_collapse_all();
             }
+            CA::CheckUpdates => self.update_check(true, cx),
             CA::GithubGist => self.github_open_gist(),
             CA::GithubIssues => self.github_open_issues(cx),
             CA::BranchSwitch => self.open_branch_dialog(cx),
@@ -6369,6 +6383,16 @@ impl NoteApp {
             return;
         }
 
+        // アップデートダイアログ表示中はEscで閉じるだけ
+        // （ダウンロード中でも閉じてよく、上部バーから再表示できる）。
+        if self.update.dialog_open {
+            if key == "escape" {
+                self.close_update_dialog();
+            }
+            cx.notify();
+            return;
+        }
+
         // 認証コードダイアログ表示中はEscで閉じるだけ（承認待ちは続く）。
         // セットアップ／設定の上に重なっているので先に処理する。
         if self.github_login_dialog {
@@ -7597,6 +7621,61 @@ impl NoteApp {
     /// 空き領域ドラッグでウィンドウ移動、ダブルクリックで最大化。
     /// ドロップダウンは render_menu_overlay で最前面に描く。
 
+    /// 上部バーの更新ボタン（更新があるときだけアカウント表示の左に出す）。
+    /// ダウンロード中は進捗%を表示し、クリックでダイアログを再表示する。
+    fn render_update_button(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let release = self.update.release()?;
+        let narrow = self.viewport_width < 900.0;
+        let label = match &self.update.state {
+            update_ui::UpdateState::Downloading {
+                downloaded, total, ..
+            } if *total > 0 => {
+                format!("{}%", downloaded * 100 / total)
+            }
+            _ => t("update.button").to_string(),
+        };
+        Some(
+            div()
+                .id("update-button")
+                .tooltip(tooltip::text_tooltip(
+                    tf("update.available_tip", &[("version", release.version())]),
+                    palette,
+                ))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(0xffffff))
+                .bg(self.hover_bg("update-button", Some(palette.button), palette.button_hover))
+                .active(|style| style.opacity(0.85))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_hover("update-button", *hovered);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_menu = None;
+                        this.open_update_dialog();
+                        cx.notify();
+                    }),
+                )
+                .child(icon_colored("south", 0xffffff, 14.0))
+                .when(!narrow, |el| el.child(label)),
+        )
+    }
+
     /// 上部バーのGitHubアカウント表示（メニューとセグメントの間）。
     /// ログイン中は丸アバター＋名前で小メニュー、未ログインはログインボタン。
     /// ボタン以外の空き（flex_1）はウィンドウドロップ用のまま残す。
@@ -8058,6 +8137,10 @@ impl NoteApp {
                     )
                 })
         };
+        // 更新があるときだけ、アカウント表示の左に更新ボタンを出す
+        if let Some(button) = self.render_update_button(palette, cx) {
+            bar = bar.child(button);
+        }
         bar = bar.child(self.render_github_account(palette, light, cx));
         bar = bar
             .child(
@@ -11342,6 +11425,9 @@ impl Render for NoteApp {
             })
             .when(self.github_dialog.is_some(), |el| {
                 el.child(ui::render_github_dialog(self, palette, cx))
+            })
+            .when(self.update.dialog_open, |el| {
+                el.child(ui::render_update_dialog(self, palette, light, cx))
             })
             .when(self.setup.is_some(), |el| {
                 el.child(ui::render_setup(self, palette, light, cx))
