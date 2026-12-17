@@ -2275,6 +2275,21 @@ pub fn render_settings(
     );
     push(
         6,
+        t("update.settings_auto"),
+        t("update.settings_auto_desc"),
+        toggle(
+            t("update.settings_auto"),
+            t("update.settings_auto_desc"),
+            "south",
+            app.config.auto_update,
+            |this| this.config.auto_update = !this.config.auto_update,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        6,
         t("update.title"),
         t("update.settings_check_desc"),
         update_card.into_any_element(),
@@ -4666,7 +4681,10 @@ pub fn render_update_dialog(
                 )),
         );
         // リリースノート要約（長すぎる場合は切り詰めてスクロール表示）
-        let notes = release.body.clone().unwrap_or_default();
+        let notes = crate::update_ui::latest_changelog_section(
+            &release.body.clone().unwrap_or_default(),
+            release.version(),
+        );
         if !notes.trim().is_empty() {
             let mut lines = div().flex().flex_col().gap_1();
             for (shown, line) in notes.lines().enumerate() {

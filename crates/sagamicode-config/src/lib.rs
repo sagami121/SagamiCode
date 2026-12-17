@@ -199,6 +199,11 @@ pub struct Config {
     /// 起動時と定期（数時間おき）に GitHub Releases で
     /// アップデートを確認するか
     pub check_updates: bool,
+    /// 新しいバージョンが見つかったら自動でダウンロードし、
+    /// MSIインストーラーを自動実行して更新するか（Windowsのみ）。
+    /// 未保存タブ・実行中ターミナルがある間は終了せず、安全に
+    /// なってから実行する。キーが無い既存設定では true
+    pub auto_update: bool,
     /// アップデート後の再起動で Changelog を表示する対象バージョン。
     /// 空なら表示しない。インストーラー起動直前に書き込み、
     /// 次回起動時に表示してから空に戻す
@@ -241,6 +246,7 @@ impl Default for Config {
             recent: Vec::new(),
             setup_completed: false,
             check_updates: true,
+            auto_update: true,
             pending_changelog_version: String::new(),
             pending_changelog_notes: String::new(),
             window: WindowState::default(),
@@ -637,6 +643,7 @@ fn parse_legacy_config_txt(text: &str) -> Option<Config> {
             "file_associations" => set_bool!(file_associations),
             "setup_completed" => set_bool!(setup_completed),
             "check_updates" => set_bool!(check_updates),
+            "auto_update" => set_bool!(auto_update),
             "confirm_quit_with_running_terminal" => {
                 set_bool!(confirm_quit_with_running_terminal)
             }
@@ -1137,13 +1144,16 @@ mod tests {
         // 既定は更新確認ON・Changelog表示待ちなし
         let default = Config::default();
         assert!(default.check_updates);
+        assert!(default.auto_update);
         assert!(default.pending_changelog_version.is_empty());
         // キーが無い既存設定でも既定値になる
         let loaded: Config = toml::from_str("dark = true\n").unwrap();
         assert!(loaded.check_updates);
+        assert!(loaded.auto_update);
         // 表示待ちフラグとノートは保存・復元できる
         let config = Config {
             check_updates: false,
+            auto_update: false,
             pending_changelog_version: "0.2.0".to_string(),
             pending_changelog_notes: "## v0.2.0\n- 変更点".to_string(),
             ..Config::default()

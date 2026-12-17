@@ -407,6 +407,7 @@ impl NoteApp {
             disk_hash: source.disk_hash,
             diff_tab,
             image_tab,
+            changelog_tab: source.changelog_tab.clone(),
             pane,
             sync_id: if source.sync_id == 0 {
                 source.id
@@ -632,7 +633,11 @@ impl NoteApp {
     ) -> gpui::AnyElement {
         let tab = self.tab();
         let mut row = div().flex_1().min_h_0().min_w_0().flex().flex_row();
-        if tab.is_diff() {
+        if tab.is_changelog() {
+            row = row.child(crate::update_ui::render_changelog_tab(
+                self, palette, light, cx,
+            ));
+        } else if tab.is_diff() {
             row = row.child(ui::render_diff_tab(self, palette, light, cx));
         } else if tab.is_image() {
             row = row.child(image_tab::render_image_tab(self, palette, light, cx));
@@ -664,7 +669,10 @@ impl NoteApp {
         }
         // 検索バーはフォーカスペインの内容上部中央に浮かべる
         // （エディタを押し下げない。画像タブでは出さない）
-        let show_find = self.find_open && tab.pane == self.focused_pane && !tab.is_image();
+        let show_find = self.find_open
+            && tab.pane == self.focused_pane
+            && !tab.is_image()
+            && !tab.is_changelog();
         if !show_find {
             return row.into_any_element();
         }

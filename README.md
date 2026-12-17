@@ -1,6 +1,6 @@
 # SagamiCode
 
-**日本語** | [English](README_en.md)
+**日本語** | [English](README.en.md)
 
 <p align="center">
   <!-- TODO: スクリーンショットを img/screenshot.png に置く -->
@@ -27,7 +27,7 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 - UI は日本語／英語／中国語（簡体字）／韓国語の 4 言語に対応。既定ではシステム言語に自動で従い、設定画面とコマンドパレットから即時に切り替えられる
 - シンタックスハイライト、ミニマップ、diff タブ、コマンドパレット、ファイルエクスプローラー、ターミナルまで備えた「メモ帳として開ける軽いコードエディタ」
 - GitHub 連携（ログイン、アバター表示、pull / push 認証、Gist 共有、Issue / PR 一覧）に対応
-- アップデート確認（起動時＋定期に GitHub Releases を確認し、新しいバージョンがあれば上部バーに更新ボタンを表示。Windows では MSI をダウンロードして更新でき、再起動後に Changelog がタブで表示される）
+- アップデート（起動時＋定期に GitHub Releases を確認。Windows では新しいバージョンがあれば自動で MSI をダウンロードしてインストーラーを実行し更新する。未保存タブや実行中ターミナルがある間は終了せず安全になってから実行。設定で自動更新をOFFにもでき、上部バーの更新ボタンから手動更新も可能。再起動後に最新版の変更点だけを Changelog 専用タブで表示）
 
 ## 目次
 
@@ -48,7 +48,10 @@ git と連動するメモ帳 兼 軽量コードエディタです。Rust + GPUI
 - **MSIインストーラー**（おすすめ）：`SagamiCode-X.Y.Z-Windows-Setup.msi` を実行すると `C:\Program Files\SagamiCode` にインストールされ、スタートメニューにショートカットが作られます。新しいバージョンを入れると旧バージョンは自動で置き換わります
 - **zip版**：`SagamiCode-vX.Y.Z-windows-x64.zip` を展開して `sagami-code.exe` を実行してください。インストールは不要です
 
-- 対応OS：Windows 10 / 11（64bit）。Linux / macOS はソースからビルドできます（下記「開発」参照）
+- **Linux版**：`SagamiCode-vX.Y.Z-linux-x64.tar.gz` を展開して `sagami-code` を実行してください（要：Wayland または X11、Vulkan対応GPU/ドライバ）
+- **macOS版**（Apple Silicon）：`SagamiCode-vX.Y.Z-macos-arm64.dmg` を開き、SagamiCode を Applications へドラッグしてください。署名・公証はしていないため、初回起動時は右クリック→「開く」で許可が必要です
+
+- 対応OS：Windows 10 / 11（64bit）、Linux（x64）、macOS 11以降（Apple Silicon）
 - git 連動機能を使う場合は git が必要です（Windows では [Git for Windows](https://gitforwindows.org/)。無くてもメモ帳としては使えます）
 - 初回起動時にセットアップ（言語・テーマ・GitHubログイン等）が表示されます
 
@@ -324,6 +327,10 @@ git コマンドを呼び出す方式です（libgit2 は使いません）。�
 | `recovery.toml` | クラッシュ復旧用 |
 
 保存先のフォルダは、Windows では `%APPDATA%/SagamiCode/`、Windows 以外では `~/.config/SagamiCode/` です。形式はいずれも TOML です。旧形式の `config.txt` / `session.txt` / `recovery.txt` は、自動で移行されます。
+
+### 旧 SagamiNote フォルダからの引き継ぎ
+
+このアプリは SagamiNote から改名されました。新しいフォルダにこれらのファイルがなく、旧 `SagamiNote` フォルダにある場合は、初回起動時に新しいフォルダへ自動でコピーして引き継ぎます。旧フォルダは削除されません。ただし、復旧ファイルだけは、復旧または破棄したときに新旧両方のフォルダから削除されます。
 
 ## 開発
 

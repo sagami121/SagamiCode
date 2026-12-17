@@ -412,6 +412,13 @@ enum MdMode {
     Split,
 }
 
+/// Changelog専用タブの状態（更新後の再起動で表示する）。
+#[derive(Clone)]
+struct ChangelogTabState {
+    /// 対象バージョン（例: "0.1.1"）
+    version: String,
+}
+
 /// タブ1枚分。
 struct Tab {
     /// 並び替え・要素ID用の安定ID（indexは並び替えで変わるため）。
@@ -459,6 +466,9 @@ struct Tab {
     diff_tab: Option<DiffTabState>,
     /// 画像プレビュータブならその状態（読み取り専用、bufferは空のまま）
     image_tab: Option<image_tab::ImageTabState>,
+    /// Changelog専用タブならその状態（読み取り専用、bufferは
+    /// 最新版セクションだけのMarkdown、pathはNone）
+    changelog_tab: Option<ChangelogTabState>,
     /// 所属ペイン（0=左、1=右）。分割していないときは全タブ0。
     pane: usize,
     /// 同一文書の複製タブ同士を結ぶID（分割で複製したタブは元の値を共有し、
@@ -518,6 +528,7 @@ impl Tab {
             disk_hash: None,
             diff_tab: None,
             image_tab: None,
+            changelog_tab: None,
             pane: 0,
             sync_id: 0,
             synced_buffer_id: 0,
@@ -528,6 +539,9 @@ impl Tab {
     /// 表示用タイトル（無題タブは現在の言語で組み立てるので、
     /// 言語を切り替えると既存タブの名前も追従する）。
     fn display_title(&self) -> String {
+        if let Some(changelog) = &self.changelog_tab {
+            return tf("update.changelog_tab", &[("version", &changelog.version)]);
+        }
         if let Some(diff) = &self.diff_tab {
             let name = diff
                 .rel_path
@@ -566,9 +580,13 @@ impl Tab {
         self.image_tab.is_some()
     }
 
-    /// 読み取り専用タブか（diff／画像プレビュー）。
+    fn is_changelog(&self) -> bool {
+        self.changelog_tab.is_some()
+    }
+
+    /// 読み取り専用タブか（diff／画像プレビュー／Changelog）。
     fn is_readonly(&self) -> bool {
-        self.is_diff() || self.is_image()
+        self.is_diff() || self.is_image() || self.is_changelog()
     }
 
     /// Markdownファイルか（拡張子判定）。
@@ -3564,6 +3582,7 @@ impl NoteApp {
             disk_hash: None,
             diff_tab: None,
             image_tab: image_kind.map(image_tab::ImageTabState::new),
+            changelog_tab: None,
             pane: 0,
             sync_id: 0,
             synced_buffer_id: 0,
@@ -5429,6 +5448,7 @@ impl NoteApp {
                 seq: 0,
             }),
             image_tab: None,
+            changelog_tab: None,
             pane: 0,
             sync_id: 0,
             synced_buffer_id: 0,
@@ -5801,7 +5821,7 @@ impl NoteApp {
         let mut tabs = Vec::new();
         let mut active = 0usize;
         for (index, tab) in self.tabs.iter().enumerate() {
-            if tab.is_diff() {
+            if tab.is_diff() || tab.is_changelog() {
                 continue;
             }
             // 空の無題タブは保存しない
@@ -5895,6 +5915,7 @@ impl NoteApp {
                         disk_hash: None,
                         diff_tab: None,
                         image_tab: None,
+                        changelog_tab: None,
                         pane: 0,
                         sync_id: 0,
                         synced_buffer_id: 0,
@@ -6046,6 +6067,7 @@ impl NoteApp {
                 disk_hash: None,
                 diff_tab: None,
                 image_tab: None,
+                changelog_tab: None,
                 pane: 0,
                 sync_id: 0,
                 synced_buffer_id: 0,
@@ -7213,6 +7235,7 @@ impl NoteApp {
             self.terminal.marked = None;
         }
         self.target = FocusTarget::Editor;
+        self.focused_pane = self.tab().pane;
         self.find_options_open = false;
         window_focus(self, cx);
         let pos = self.pos_for_point(event.position);
@@ -7259,6 +7282,7 @@ impl NoteApp {
 
     fn on_editor_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.mouse_selecting && event.pressed_button == Some(MouseButton::Left) {
+            self.reset_caret_blink();
             let pos = self.pos_for_point(event.position);
             self.tab_mut().buffer.set_cursor(pos, true);
             self.ensure_cursor_visible();
@@ -8722,6 +8746,9 @@ impl NoteApp {
                     cx.notify();
                 }),
             )
+            .when(tab.is_changelog(), |el| {
+                el.child(icon_colored("history", palette.accent, 14.0))
+            })
             .child(
                 div().flex_1().min_w_0().truncate().child(
                     self.tab_labels
@@ -9567,6 +9594,10 @@ impl NoteApp {
         };
 
         let mut lines = div().flex().flex_col().w_full();
+        // カーソル位置（エディタ領域基準px）。行要素の中に描くと
+        // クリックで別の行へ移ったときに要素の付け替えで消えて
+        // 見えることがあったため、エディタ最前面のcanvasで描く。
+        let mut caret_pos: Option<(f32, f32)> = None;
         // インデントガイドは行ごとのdivにせず、後で1枚のcanvasに描く
         // （表示行×ガイド数の要素が毎フレーム作られていたため）。
         // (テキスト領域基準x px, 表示行番号, アクティブか)
@@ -9780,28 +9811,24 @@ impl NoteApp {
             if char_count == 0 && reached_end && col_offset == 0 && !is_cursor_line {
                 text_row = text_row.child(div().h(px(line_height)).child(" "));
             }
-            // カーソルはレイアウト幅を持たないオーバーレイで描く。
-            // 以前は文字の間に2px幅のバーを挟んでいたため、カーソル位置で
-            // 後続の文字が押し広げられ、文字間隔があいて見えていた。
-            // x位置は実測送り幅で計算し、描画と一致させる。
-            if is_cursor_line && cursor.col <= line_end_col {
+            // カーソル位置を記録する（描画はエディタ最前面のcanvas）。
+            // 折り返し境界で次セグメントが表示範囲外の場合や、横窓の
+            // 右端を超える場合は、この行の表示末尾に寄せて必ず見せる。
+            if cursor.line == line_index {
                 let (half_px, full_px) = self.editor_char_widths();
-                let cursor_x =
-                    text_width_px_up_to(&window_text, cursor_col_in_view, half_px, full_px);
-                text_row = text_row.child(
-                    div()
-                        .absolute()
-                        .left(px(cursor_x))
-                        .top(px(0.0))
-                        .w(px(2.0))
-                        .h(px(line_height))
-                        .when(
-                            self.target == FocusTarget::Editor
-                                && tab.pane == self.focused_pane
-                                && self.caret_visible(),
-                            |el| el.bg(rgb(palette.accent)),
-                        ),
+                let clamped_col = cursor_col_in_view.min(char_count);
+                let cursor_x = text_width_px_up_to(&window_text, clamped_col, half_px, full_px);
+                let pos = (
+                    gutter_width + shift_px + cursor_x,
+                    4.0 + window_index as f32 * line_height,
                 );
+                if is_cursor_line {
+                    caret_pos = Some(pos);
+                } else if caret_pos.is_none() && cursor.col >= col_offset {
+                    // 境界列で次セグメント側が正位置だが、表示範囲外なら
+                    // この行の末尾で代用する（後続行があれば上書きされる）
+                    caret_pos = Some(pos);
+                }
             }
 
             lines = lines.child(
@@ -9878,6 +9905,7 @@ impl NoteApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.mouse_selecting = false;
+                    this.reset_caret_blink();
                     cx.notify();
                 }),
             )
@@ -9944,6 +9972,36 @@ impl NoteApp {
                         || (self.target == FocusTarget::AccentColor
                             && !self.accent_input_active())),
             ))
+            // カーソル（最前面。行要素の付け替えに影響されない）
+            .when_some(
+                caret_pos.filter(|_| {
+                    self.target == FocusTarget::Editor
+                        && tab.pane == self.focused_pane
+                        && self.caret_visible()
+                }),
+                |el, (caret_x, caret_y)| {
+                    let accent = palette.accent;
+                    el.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                window.paint_quad(gpui::fill(
+                                    Bounds {
+                                        origin: point(
+                                            bounds.origin.x + px(caret_x),
+                                            bounds.origin.y + px(caret_y),
+                                        ),
+                                        size: size(px(2.0), px(line_height)),
+                                    },
+                                    rgb(accent),
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
             // 横スクロールバー（オーバーレイ。IME canvasより上に置く）
             .child(scrollbar::render_bar(
                 self,
@@ -10603,7 +10661,10 @@ impl NoteApp {
                     &[("count", &tab.buffer.char_count().to_string())],
                 )))
             })
-            .when(!tab.is_image(), |el| {
+            .when(tab.is_changelog(), |el| {
+                el.child(div().flex_shrink_0().child(t("update.changelog_heading")))
+            })
+            .when(!tab.is_image() && !tab.is_changelog(), |el| {
                 el.child(
                     div()
                         .flex_shrink_0()

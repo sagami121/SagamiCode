@@ -366,6 +366,17 @@ const JA: Table = &[
         "インストーラーを起動します。SagamiCodeを終了します…",
     ),
     ("cmd.check_updates", "アップデートを確認"),
+    ("update.settings_auto", "自動でアップデート"),
+    (
+        "update.settings_auto_desc",
+        "新しいバージョンが見つかったら自動でダウンロードし、MSIインストーラーを実行して更新します（Windowsのみ）。未保存のタブや実行中のターミナルがある間は終了せず、安全になってから実行します",
+    ),
+    (
+        "update.auto_deferred",
+        "アップデートの準備ができました。未保存のタブや実行中のターミナルがなくなったら自動で更新します",
+    ),
+    ("update.changelog_heading", "Changelog"),
+    ("update.changelog_subtitle", "SagamiCode {version} の変更点"),
     ("settings.file_assoc", "ファイル関連付け"),
     (
         "settings.file_assoc_desc",
@@ -1517,6 +1528,20 @@ const EN: Table = &[
         "Starting the installer. SagamiCode will close…",
     ),
     ("cmd.check_updates", "Check for updates"),
+    ("update.settings_auto", "Update automatically"),
+    (
+        "update.settings_auto_desc",
+        "When a new version is found, download it and run the MSI installer automatically (Windows only). It will not quit while there are unsaved tabs or running terminals; it runs once it is safe",
+    ),
+    (
+        "update.auto_deferred",
+        "The update is ready. It will install automatically once there are no unsaved tabs or running terminals",
+    ),
+    ("update.changelog_heading", "Changelog"),
+    (
+        "update.changelog_subtitle",
+        "What's new in SagamiCode {version}",
+    ),
     ("settings.file_assoc", "File associations"),
     (
         "settings.file_assoc_desc",
@@ -2578,6 +2603,20 @@ const ZH_CN: Table = &[
         "正在启动安装程序。SagamiCode 将关闭…",
     ),
     ("cmd.check_updates", "检查更新"),
+    ("update.settings_auto", "自动更新"),
+    (
+        "update.settings_auto_desc",
+        "发现新版本时自动下载并运行 MSI 安装程序进行更新（仅 Windows）。有未保存标签页或运行中终端时不会退出，安全后再执行",
+    ),
+    (
+        "update.auto_deferred",
+        "更新已准备好。没有未保存标签页或运行中终端后将自动安装",
+    ),
+    ("update.changelog_heading", "Changelog"),
+    (
+        "update.changelog_subtitle",
+        "SagamiCode {version} 的变更内容",
+    ),
     ("settings.file_assoc", "文件关联"),
     (
         "settings.file_assoc_desc",
@@ -3549,6 +3588,20 @@ const KO: Table = &[
         "설치 프로그램을 시작합니다. SagamiCode가 종료됩니다…",
     ),
     ("cmd.check_updates", "업데이트 확인"),
+    ("update.settings_auto", "자동으로 업데이트"),
+    (
+        "update.settings_auto_desc",
+        "새 버전이 있으면 자동으로 다운로드하고 MSI 설치 프로그램을 실행해 업데이트합니다(Windows 전용). 저장되지 않은 탭이나 실행 중인 터미널이 있는 동안은 종료하지 않고 안전해진 뒤 실행합니다",
+    ),
+    (
+        "update.auto_deferred",
+        "업데이트 준비가 완료되었습니다. 저장되지 않은 탭이나 실행 중인 터미널이 없어지면 자동으로 설치합니다",
+    ),
+    ("update.changelog_heading", "Changelog"),
+    (
+        "update.changelog_subtitle",
+        "SagamiCode {version}의 변경 사항",
+    ),
     ("settings.file_assoc", "파일 연결"),
     (
         "settings.file_assoc_desc",
