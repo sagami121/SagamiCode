@@ -250,6 +250,11 @@ impl NoteApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
+                        // close_new_project_dialog は作成中だと閉じないため、
+                        // 完了したここで先に creating を落とす
+                        if let Some(state) = &mut this.new_project {
+                            state.creating = false;
+                        }
                         this.close_new_project_dialog();
                         // エクスプローラーを開いてルートを設定する
                         // （explorer_set_root がgit状態の先読みも行う）。
