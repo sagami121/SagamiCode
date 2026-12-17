@@ -444,10 +444,7 @@ impl NoteApp {
             width = self.pane_width_px(self.tab().pane);
         }
         // タイトル36 + タブ36 + ツールバー36 + ステータス28
-        let mut height = self.viewport_height - 136.0 - self.terminal_panel_height();
-        if self.find_open && !self.tab().is_image() {
-            height -= 76.0;
-        }
+        let height = self.viewport_height - 136.0 - self.terminal_panel_height();
         (width.max(80.0), height.max(80.0))
     }
 

@@ -4391,7 +4391,7 @@ pub fn render_diff_tab(
         text_row = text_row.child(styled_line_div(
             segments
                 .iter()
-                .map(|(segment, color)| (segment.as_str(), false, false, *color))
+                .map(|(segment, color)| (segment.as_str(), None, false, *color))
                 .collect(),
             palette,
         ));

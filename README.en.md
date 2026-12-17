@@ -81,7 +81,7 @@ Buttons have tooltips (with shortcuts), and panels, menus, and dialogs use Fluen
 - **Encoding and line endings**
   - Automatic encoding detection (UTF-8 / Shift_JIS, etc.). The save encoding can be chosen in Settings. Saves that would lose characters during conversion are refused. Binary and UTF-16 files are not opened, to avoid corrupting their contents
   - Line endings (LF / CRLF) and the UTF-8 BOM are preserved as-is
-- **Find and replace**: Ctrl+F / Ctrl+H. Next/previous, replace all, case sensitivity (IME input supported)
+- **Find and replace**: Ctrl+F / Ctrl+H. A floating find bar at the top of the editor scrolls to matches as you type, showing the count (current/total) and highlighting all matches. Next/previous (Enter / Shift+Enter / F3), replace all, match case / whole word / regular expressions (with `$1` expansion), IME input supported
 - **Zoom**: Ctrl++ / Ctrl+- / Ctrl+0, linked to the font size
 - **Auto-save**: can be enabled and its interval set in Settings
 - **Recent files**: up to 10 files, accessible from the File menu

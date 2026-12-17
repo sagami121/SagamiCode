@@ -371,7 +371,11 @@ impl NoteApp {
     /// 単一行欄の文字列を差し替え、欄ごとの副作用（エラー消去等）も行う。
     pub fn set_field_text(&mut self, target: FocusTarget, text: String) {
         match target {
-            FocusTarget::Search => self.search_query = text,
+            FocusTarget::Search => {
+                self.search_query = text;
+                // 入力のたびに最寄りの一致へ自動スクロールする
+                self.on_search_query_changed();
+            }
             FocusTarget::Replace => self.replace_query = text,
             FocusTarget::Commit => self.commit_message = text,
             FocusTarget::StashMessage => {

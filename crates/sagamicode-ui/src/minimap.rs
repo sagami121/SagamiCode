@@ -29,8 +29,6 @@ pub const MAX_TEXT_UNITS: f32 = 64.0;
 pub const MAX_RUNS_PER_ROW: usize = 32;
 /// トークン化する行の最大バイト数。これを超える行は単色の帯にする。
 const MAX_TOKENIZE_BYTES: usize = 4_096;
-/// 検索マーカーとして保持する最大件数（超えたら均等に間引く）。
-const MAX_SEARCH_MARKERS: usize = 4_000;
 /// 1行あたりの高さの上限（px）。小さいファイルで帯が太くなりすぎない。
 pub const MAX_LINE_PX: f32 = 4.0;
 
@@ -363,76 +361,6 @@ pub fn scroll_for_y(
     (fraction * max_scroll as f32).round() as usize
 }
 
-// ---------- 検索マーカー ----------
-
-/// 検索語に一致する行番号の一覧（文書順、重複なし）。
-/// 件数が上限を超えたら全体から均等に間引く。
-pub fn search_marker_lines(buffer: &Buffer, query: &str, case_sensitive: bool) -> Vec<usize> {
-    if query.is_empty() || query.contains(['\n', '\r']) {
-        return Vec::new();
-    }
-    let query_lower = if case_sensitive {
-        String::new()
-    } else {
-        query.to_lowercase()
-    };
-    let mut lines = Vec::new();
-    buffer.for_each_line(0, buffer.line_count(), &mut |line, text| {
-        // 長大行は先頭だけ走査する（打鍵ごとの全行全文字走査を避ける）
-        let text = if text.len() > 8192 {
-            let mut end = 8192;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            &text[..end]
-        } else {
-            text
-        };
-        if line_matches(text, query, &query_lower, case_sensitive) {
-            lines.push(line);
-        }
-        true
-    });
-    if lines.len() > MAX_SEARCH_MARKERS {
-        let step = lines.len() as f64 / MAX_SEARCH_MARKERS as f64;
-        lines = (0..MAX_SEARCH_MARKERS)
-            .map(|i| lines[(i as f64 * step) as usize])
-            .collect();
-        lines.dedup();
-    }
-    lines
-}
-
-fn line_matches(line: &str, query: &str, query_lower: &str, case_sensitive: bool) -> bool {
-    if case_sensitive || line.contains(query) {
-        return line.contains(query);
-    }
-    if query.is_ascii() {
-        // ASCIIクエリは、先頭文字（大文字・小文字）の位置を
-        // memchr系の検索で拾ってから残りを照合する。
-        // 全位置で windows 照合すると10万行で十数msかかるため。
-        let needle = query.as_bytes();
-        if needle.len() > line.len() {
-            return false;
-        }
-        // 大文字を含まない行は小文字化したクエリの単純検索で済む
-        // （memchr系で速い）。含む行だけ位置照合に落とす。
-        if !line.bytes().any(|b| b.is_ascii_uppercase()) {
-            return line.contains(query_lower);
-        }
-        let first_lower = (needle[0] as char).to_ascii_lowercase();
-        let first_upper = (needle[0] as char).to_ascii_uppercase();
-        return line
-            .match_indices([first_lower, first_upper])
-            .any(|(index, _)| {
-                line.as_bytes()
-                    .get(index..index + needle.len())
-                    .is_some_and(|window| window.eq_ignore_ascii_case(needle))
-            });
-    }
-    line.to_lowercase().contains(query_lower)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,14 +555,5 @@ mod tests {
         assert_eq!(line_px(10, 600.0), MAX_LINE_PX);
         assert_eq!(content_height(10, 600.0), 40.0);
         assert_eq!(scroll_for_y(20.0, 0.0, 50, 10, 600.0), 0);
-    }
-
-    #[test]
-    fn search_markers() {
-        let buffer = Buffer::from_text("Hello\nworld\nHELLO again\nhello hello\n");
-        assert_eq!(search_marker_lines(&buffer, "hello", false), vec![0, 2, 3]);
-        assert_eq!(search_marker_lines(&buffer, "hello", true), vec![3]);
-        assert!(search_marker_lines(&buffer, "", false).is_empty());
-        assert!(search_marker_lines(&buffer, "xyz", false).is_empty());
     }
 }

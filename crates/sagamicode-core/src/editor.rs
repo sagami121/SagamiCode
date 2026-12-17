@@ -32,6 +32,55 @@ impl Pos {
     }
 }
 
+/// 検索オプション（大文字小文字の区別・単語単位・正規表現）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+impl SearchOptions {
+    pub fn literal(case_sensitive: bool) -> Self {
+        Self {
+            case_sensitive,
+            whole_word: false,
+            regex: false,
+        }
+    }
+}
+
+/// 収集した一致1件（置換用に削除テキストと展開済み挿入テキストも持つ）。
+struct CollectedMatch {
+    start: Pos,
+    end: Pos,
+    byte: usize,
+    deleted: Arc<str>,
+    inserted: Option<Arc<str>>,
+}
+
+/// 単語を構成する文字か（単語単位検索の境界判定）。
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// 正規表現をコンパイルする。大小区別なしは `(?i)`、単語単位は
+/// `\b(?:...)\b` で包む。エラー時は regex クレートのメッセージを返す。
+fn compile_search_regex(query: &str, options: SearchOptions) -> Result<regex::Regex, String> {
+    let mut pattern = String::new();
+    if !options.case_sensitive {
+        pattern.push_str("(?i)");
+    }
+    if options.whole_word {
+        pattern.push_str(r"\b(?:");
+        pattern.push_str(query);
+        pattern.push_str(r")\b");
+    } else {
+        pattern.push_str(query);
+    }
+    regex::Regex::new(&pattern).map_err(|error| error.to_string())
+}
+
 /// `Buffer::toggle_comment` に渡すコメント記号。
 /// `Line` は行コメント（例: `//`、`#`）、`Block` は各行を囲む記号
 /// （例: `<!--` と `-->`）を表す。
@@ -1750,46 +1799,226 @@ impl Buffer {
         }
     }
 
+    /// オプション付きで一致を収集する。`replacement` が Some のときは
+    /// 各一致の展開済み置換文字列（正規表現の `$1` 等）も作る。
+    /// 戻り値は (一致一覧, 上限で打ち切ったか)。
+    /// 正規表現が不正な場合はエラーメッセージを返す。
+    /// 空クエリ・改行入りリテラル・ゼロ幅一致は一致なしとして扱う。
+    fn collect_matches(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        replacement: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<CollectedMatch>, bool), String> {
+        if query.is_empty() || limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut matches: Vec<CollectedMatch> = Vec::new();
+        let mut truncated = false;
+        if options.regex {
+            let regex = compile_search_regex(query, options)?;
+            // チャンク（行境界で区切られる）を行ごとに走査する。
+            // 一致は単一行内のみ（改行を跨ぐパターンは対象外）。
+            self.rope.scan_chunks(&mut |chunk, base_line, base_byte| {
+                let text = &chunk.text;
+                let mut line = base_line;
+                let mut line_start = 0usize;
+                loop {
+                    let line_end = match text[line_start..].find('\n') {
+                        Some(pos) => line_start + pos,
+                        None => text.len(),
+                    };
+                    let line_text = &text[line_start..line_end];
+                    // 列（文字数）は一致ごとに先頭から数え直さず進める
+                    let mut counted_byte = 0usize;
+                    let mut counted_col = 0usize;
+                    for captures in regex.captures_iter(line_text) {
+                        let Some(whole) = captures.get(0) else {
+                            continue;
+                        };
+                        if whole.start() == whole.end() {
+                            // ゼロ幅一致（`a*` 等）は選択・ハイライトできないので除く
+                            continue;
+                        }
+                        if matches.len() >= limit {
+                            truncated = true;
+                            return false;
+                        }
+                        counted_col += line_text[counted_byte..whole.start()].chars().count();
+                        let start_col = counted_col;
+                        counted_col += whole.as_str().chars().count();
+                        counted_byte = whole.end();
+                        let inserted = replacement.map(|replacement| {
+                            let mut expanded = String::new();
+                            captures.expand(replacement, &mut expanded);
+                            Arc::from(normalize_newlines_cow(&expanded).as_ref())
+                        });
+                        matches.push(CollectedMatch {
+                            start: Pos::new(line, start_col),
+                            end: Pos::new(line, counted_col),
+                            byte: base_byte + line_start + whole.start(),
+                            deleted: Arc::from(whole.as_str()),
+                            inserted,
+                        });
+                    }
+                    if line_end >= text.len() {
+                        break;
+                    }
+                    line += 1;
+                    line_start = line_end + 1;
+                    if line_start >= text.len() {
+                        break;
+                    }
+                }
+                true
+            });
+            return Ok((matches, truncated));
+        }
+        if query.contains(['\n', '\r']) {
+            return Ok((Vec::new(), false));
+        }
+        let inserted: Option<Arc<str>> =
+            replacement.map(|replacement| Arc::from(normalize_newlines_cow(replacement).as_ref()));
+        let shared_deleted: Option<Arc<str>> = options.case_sensitive.then(|| Arc::from(query));
+        self.scan_matches(
+            query,
+            options.case_sensitive,
+            &mut |start, end, byte, matched| {
+                if options.whole_word {
+                    let line_text = self.line(start.line);
+                    let before = line_text.chars().take(start.col).last();
+                    let after = line_text.chars().nth(end.col);
+                    if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+                        return true;
+                    }
+                }
+                if matches.len() >= limit {
+                    truncated = true;
+                    return false;
+                }
+                matches.push(CollectedMatch {
+                    start,
+                    end,
+                    byte,
+                    deleted: match &shared_deleted {
+                        Some(shared) => Arc::clone(shared),
+                        None => Arc::from(matched),
+                    },
+                    inserted: inserted.clone(),
+                });
+                true
+            },
+        );
+        Ok((matches, truncated))
+    }
+
+    /// オプション付きで全一致の範囲を文書順に返す（最大 `limit` 件）。
+    /// 戻り値は (一致一覧, 上限で打ち切ったか)。
+    pub fn find_all(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        limit: usize,
+    ) -> Result<(Vec<(Pos, Pos)>, bool), String> {
+        let (matches, truncated) = self.collect_matches(query, options, None, limit)?;
+        Ok((
+            matches.into_iter().map(|m| (m.start, m.end)).collect(),
+            truncated,
+        ))
+    }
+
+    /// 指定範囲が現在の検索条件の一致なら、置換文字列を展開して返す
+    /// （正規表現の `$1` 等を含む）。一致でなければ None。
+    pub fn replacement_for_match(
+        &self,
+        start: Pos,
+        end: Pos,
+        query: &str,
+        options: SearchOptions,
+        replacement: &str,
+    ) -> Option<String> {
+        if start.line != end.line || query.is_empty() {
+            return None;
+        }
+        if !options.regex {
+            let selected = self.range_text(start, end);
+            let matches = if options.case_sensitive {
+                selected == query
+            } else {
+                selected.to_lowercase() == query.to_lowercase()
+            };
+            if !matches {
+                return None;
+            }
+            if options.whole_word {
+                let line_text = self.line(start.line);
+                let before = line_text.chars().take(start.col).last();
+                let after = line_text.chars().nth(end.col);
+                if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+                    return None;
+                }
+            }
+            return Some(normalize_newlines_cow(replacement).into_owned());
+        }
+        let regex = compile_search_regex(query, options).ok()?;
+        let line_text = self.line(start.line);
+        for captures in regex.captures_iter(line_text) {
+            let whole = captures.get(0)?;
+            if whole.start() == whole.end() {
+                continue;
+            }
+            let start_col = line_text[..whole.start()].chars().count();
+            let end_col = start_col + whole.as_str().chars().count();
+            if start_col == start.col && end_col == end.col {
+                let mut expanded = String::new();
+                captures.expand(replacement, &mut expanded);
+                return Some(normalize_newlines_cow(&expanded).into_owned());
+            }
+            if start_col > start.col {
+                break;
+            }
+        }
+        None
+    }
+
     /// 全ての一致を置換し、置換件数を返す。1 回の Undo でまとめて戻せる。
     /// クエリは単一行のみ（空、または改行を含む場合は 0 件で何もしない）。
     /// 置換文字列の改行は正規化され、複数行への置換も可能。
     /// カーソルは元の行・列のまま新しい本文にクランプされ、選択は解除される。
     pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
-        if query.is_empty() || query.contains(['\n', '\r']) {
-            return 0;
-        }
-        let replacement = normalize_newlines_cow(replacement);
-        // (開始, 終了, 開始バイト, 一致テキスト)
-        let mut matches: Vec<(Pos, Pos, usize, Arc<str>)> = Vec::new();
-        // 大文字小文字を区別する場合は一致テキストが全て同じなので共有する。
-        let shared_deleted: Option<Arc<str>> = case_sensitive.then(|| Arc::from(query));
-        self.scan_matches(query, case_sensitive, &mut |start, end, byte, matched| {
-            let deleted = match &shared_deleted {
-                Some(shared) => Arc::clone(shared),
-                None => Arc::from(matched),
-            };
-            matches.push((start, end, byte, deleted));
-            true
-        });
+        self.replace_all_with_options(query, replacement, SearchOptions::literal(case_sensitive))
+            .unwrap_or(0)
+    }
+
+    /// オプション付きの全置換。正規表現では置換文字列の `$1` 等を展開する。
+    /// 正規表現が不正な場合はエラーメッセージを返し、何も置換しない。
+    pub fn replace_all_with_options(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        options: SearchOptions,
+    ) -> Result<usize, String> {
+        let (matches, _) = self.collect_matches(query, options, Some(replacement), usize::MAX)?;
         if matches.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let total = matches.len();
-        let first_line = matches[0].0.line;
+        let first_line = matches[0].start.line;
         let cursor_before = self.cursor;
         let anchor_before = self.anchor;
-        let inserted: Arc<str> = Arc::from(replacement.as_ref());
 
         let mut edits = Vec::with_capacity(total);
         let mut delta: isize = 0;
-        for (_, _, byte, deleted) in &matches {
+        for matched in &matches {
+            let inserted = matched.inserted.clone().unwrap_or_else(|| Arc::from(""));
             edits.push(Edit {
-                start_before: *byte,
-                start_after: (*byte as isize + delta) as usize,
-                deleted: Arc::clone(deleted),
+                start_before: matched.byte,
+                start_after: (matched.byte as isize + delta) as usize,
+                deleted: Arc::clone(&matched.deleted),
                 inserted: Arc::clone(&inserted),
             });
-            delta += replacement.len() as isize - deleted.len() as isize;
+            delta += inserted.len() as isize - matched.deleted.len() as isize;
         }
 
         let version = self.version;
@@ -1800,15 +2029,22 @@ impl Buffer {
             // 一致数回繰り返されて二乗になるため。
             let edits: Vec<(usize, usize, &str)> = matches
                 .iter()
-                .map(|(_, _, byte, deleted)| (*byte, deleted.len(), replacement.as_ref()))
+                .map(|matched| {
+                    (
+                        matched.byte,
+                        matched.deleted.len(),
+                        matched.inserted.as_deref().unwrap_or(""),
+                    )
+                })
                 .collect();
             self.splice_edits(&edits);
             self.version = version.wrapping_add(1);
         } else {
             // 後ろから適用すれば前の一致位置はずれない。
             self.defer_rebuild = true;
-            for (start, end, _, _) in matches.iter().rev() {
-                self.replace_range_inner(*start, *end, &replacement);
+            for matched in matches.iter().rev() {
+                let inserted = matched.inserted.as_deref().unwrap_or("");
+                self.replace_range_inner(matched.start, matched.end, inserted);
             }
             self.defer_rebuild = false;
             self.version = version.wrapping_add(1);
@@ -1834,7 +2070,7 @@ impl Buffer {
             usize::MAX,
             self.line_count() as isize - lines_before as isize,
         );
-        total
+        Ok(total)
     }
 
     /// 行操作の対象になる行範囲 `(先頭行, 最終行)`（両端含む）。
@@ -2647,6 +2883,111 @@ mod tests {
         assert_eq!(
             buf.find_next("東京", false, Pos::new(0, 1)),
             Some((Pos::new(0, 9), Pos::new(0, 11)))
+        );
+    }
+
+    #[test]
+    fn find_all_whole_word_and_regex() {
+        let buf = Buffer::from_text("cat scatter cat\nCat CAT");
+        let whole = SearchOptions {
+            case_sensitive: false,
+            whole_word: true,
+            regex: false,
+        };
+        let (matches, truncated) = buf.find_all("cat", whole, 100).unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            matches,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 3)),
+                (Pos::new(0, 12), Pos::new(0, 15)),
+                (Pos::new(1, 0), Pos::new(1, 3)),
+                (Pos::new(1, 4), Pos::new(1, 7)),
+            ]
+        );
+        // 上限で打ち切る
+        let (matches, truncated) = buf.find_all("cat", whole, 2).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(truncated);
+
+        let buf = Buffer::from_text("a1 b22\nc333");
+        let regex = SearchOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        };
+        let (matches, _) = buf.find_all(r"[a-z](\d+)", regex, 100).unwrap();
+        assert_eq!(
+            matches,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 2)),
+                (Pos::new(0, 3), Pos::new(0, 6)),
+                (Pos::new(1, 0), Pos::new(1, 4)),
+            ]
+        );
+        // 不正な正規表現はエラー、ゼロ幅一致は除く
+        assert!(buf.find_all("(", regex, 100).is_err());
+        let (matches, _) = buf.find_all("x*", regex, 100).unwrap();
+        assert!(matches.is_empty());
+        // 大小区別なし＋単語単位の正規表現
+        let buf = Buffer::from_text("Foo foobar foo");
+        let options = SearchOptions {
+            case_sensitive: false,
+            whole_word: true,
+            regex: true,
+        };
+        let (matches, _) = buf.find_all("foo", options, 100).unwrap();
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
+    fn replace_all_regex_expands_captures() {
+        let mut buf = Buffer::from_text("a1 b22\nc333");
+        let regex = SearchOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        };
+        assert_eq!(
+            buf.replace_all_with_options(r"([a-z])(\d+)", "$2$1", regex)
+                .unwrap(),
+            3
+        );
+        assert_eq!(buf.text(), "1a 22b\n333c");
+        // 1回のUndoで戻る
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a1 b22\nc333");
+        // 不正な正規表現では何も変えない
+        assert!(buf.replace_all_with_options("(", "x", regex).is_err());
+        assert_eq!(buf.text(), "a1 b22\nc333");
+        // 単語単位の全置換
+        let mut buf = Buffer::from_text("cat scatter cat");
+        let whole = SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: false,
+        };
+        assert_eq!(
+            buf.replace_all_with_options("cat", "dog", whole).unwrap(),
+            2
+        );
+        assert_eq!(buf.text(), "dog scatter dog");
+        // 1件置換用の展開
+        let buf = Buffer::from_text("key=42");
+        assert_eq!(
+            buf.replacement_for_match(
+                Pos::new(0, 0),
+                Pos::new(0, 6),
+                r"(\w+)=(\d+)",
+                regex,
+                "$2:$1"
+            )
+            .as_deref(),
+            Some("42:key")
+        );
+        assert_eq!(
+            buf.replacement_for_match(Pos::new(0, 0), Pos::new(0, 3), r"(\w+)=(\d+)", regex, "x"),
+            None
         );
     }
 

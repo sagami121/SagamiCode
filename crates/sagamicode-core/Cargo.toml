@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 encoding_rs = "0.8"
+# 検索の正規表現モード用。既にgpui経由で依存ツリーにあるクレートで、
+# unicode（日本語の大小区別なし・単語境界）だけ有効化する
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }

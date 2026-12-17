@@ -662,7 +662,34 @@ impl NoteApp {
                 ));
             }
         }
-        row.into_any_element()
+        // 検索バーはフォーカスペインの内容上部中央に浮かべる
+        // （エディタを押し下げない。画像タブでは出さない）
+        let show_find = self.find_open && tab.pane == self.focused_pane && !tab.is_image();
+        if !show_find {
+            return row.into_any_element();
+        }
+        let pane_width = if self.is_split() {
+            self.pane_width_px(tab.pane)
+        } else {
+            self.editor_area_width()
+        };
+        let bar_width = (pane_width - 24.0).clamp(320.0, 660.0);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .child(row)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(((pane_width - bar_width) / 2.0).max(8.0)))
+                    .child(self.render_find_bar(palette, light, pane_width, cx)),
+            )
+            .into_any_element()
     }
 
     /// 分割境界（ドラッグでペイン幅を変更、ダブルクリックで半分）。

@@ -8,6 +8,7 @@ mod branch_ui;
 mod explorer;
 mod file_assoc;
 mod file_dialog;
+mod find_ui;
 mod github_ui;
 mod image_tab;
 mod line_input;
@@ -128,6 +129,10 @@ const ICONS: &[(&str, &[u8])] = &[
     (
         "chevron_down",
         include_bytes!("../assets/icons/chevron_down.svg"),
+    ),
+    (
+        "chevron_up",
+        include_bytes!("../assets/icons/chevron_up.svg"),
     ),
     ("refresh", include_bytes!("../assets/icons/refresh.svg")),
     (
@@ -897,8 +902,8 @@ struct MinimapCache {
     /// （バッファID, 版番号, ダークか, ハイライトONか, 言語）
     data_key: (u64, u64, bool, bool, Option<sagamicode_syntax::Language>),
     data: Rc<minimap::MinimapData>,
-    /// （バッファID, 版番号, クエリ, 大文字小文字区別, 検索バー表示中か）
-    search_key: (u64, u64, String, bool, bool),
+    /// （バッファID, 版番号, クエリ, 大小区別, 単語単位, 正規表現, 検索バー表示中か）
+    search_key: (u64, u64, String, bool, bool, bool, bool),
     search_lines: Rc<Vec<usize>>,
     /// （バッファID, 変更行数, 指紋）
     diff_key: (u64, usize, u64),
@@ -1207,6 +1212,16 @@ struct NoteApp {
     search_query: String,
     replace_query: String,
     case_sensitive: bool,
+    /// 単語単位で検索するか
+    whole_word: bool,
+    /// 正規表現で検索するか
+    search_regex: bool,
+    /// 検索オプションの小メニューを開いているか
+    find_options_open: bool,
+    /// インクリメンタル検索の起点（タブID, 位置）
+    find_anchor: Option<(u64, Pos)>,
+    /// 一致一覧キャッシュ（ペインごと。find_ui参照）
+    find_cache: std::cell::RefCell<[Option<find_ui::FindCache>; 2]>,
     status: String,
     /// ステータス表示の変化検知用（一定時間で既定表示に戻す）
     status_last: String,
@@ -1448,6 +1463,11 @@ impl NoteApp {
             search_query: String::new(),
             replace_query: String::new(),
             case_sensitive: false,
+            whole_word: false,
+            search_regex: false,
+            find_options_open: false,
+            find_anchor: None,
+            find_cache: find_ui::empty_find_cache(),
             status: "SagamiCode".to_string(),
             status_last: "SagamiCode".to_string(),
             status_since: Instant::now(),
@@ -1728,11 +1748,7 @@ impl NoteApp {
     fn visible_lines(&self) -> usize {
         // タブバー40 + メニューバー32 + ステータスバー28（検索バー分は概算）
         // ターミナルパネルが開いている分もエディタは縮む
-        let chrome = 40.0
-            + 32.0
-            + 28.0
-            + if self.find_open { 76.0 } else { 0.0 }
-            + self.terminal_panel_height();
+        let chrome = 40.0 + 32.0 + 28.0 + self.terminal_panel_height();
         (((self.viewport_height - chrome) / self.line_height()) as usize).max(5)
     }
 
@@ -4764,85 +4780,6 @@ impl NoteApp {
         }
     }
 
-    // ---------- 検索・置換 ----------
-
-    fn find_next(&mut self, forward: bool) {
-        if self.search_query.is_empty() {
-            return;
-        }
-        let query = self.search_query.clone();
-        let case = self.case_sensitive;
-        let tab = self.tab_mut();
-        let cursor = tab.buffer.cursor();
-        let found = if forward {
-            // 現在の選択の直後から探す
-            let from = tab
-                .buffer
-                .selection_range()
-                .map(|(_, end)| end)
-                .unwrap_or(cursor);
-            tab.buffer.find_next(&query, case, from)
-        } else {
-            let from = tab
-                .buffer
-                .selection_range()
-                .map(|(start, _)| start)
-                .unwrap_or(cursor);
-            tab.buffer.find_prev(&query, case, from)
-        };
-        match found {
-            Some((start, end)) => {
-                tab.buffer.set_cursor(start, false);
-                tab.buffer.set_cursor(end, true);
-                self.status = tf("msg.found_line", &[("line", &(start.line + 1).to_string())]);
-                self.ensure_cursor_visible();
-            }
-            None => {
-                self.status = tf("msg.not_found", &[("query", &query)]);
-            }
-        }
-    }
-
-    fn replace_one(&mut self) {
-        if self.tab().is_readonly() || self.search_query.is_empty() {
-            return;
-        }
-        // 現在の選択が検索語と一致していれば置換してから次へ
-        let query = self.search_query.clone();
-        let replacement = self.replace_query.clone();
-        let case = self.case_sensitive;
-        let selected = self.tab().buffer.selected_text();
-        let matches = selected.is_some_and(|text| {
-            if case {
-                text == query
-            } else {
-                text.to_lowercase() == query.to_lowercase()
-            }
-        });
-        if matches {
-            self.tab_mut().buffer.insert_text(&replacement);
-            self.mark_dirty();
-        }
-        self.find_next(true);
-    }
-
-    fn replace_all(&mut self) {
-        if self.tab().is_readonly() || self.search_query.is_empty() {
-            return;
-        }
-        let query = self.search_query.clone();
-        let replacement = self.replace_query.clone();
-        let case = self.case_sensitive;
-        let count = self
-            .tab_mut()
-            .buffer
-            .replace_all(&query, &replacement, case);
-        if count > 0 {
-            self.mark_dirty();
-        }
-        self.status = tf("msg.replaced_count", &[("count", &count.to_string())]);
-    }
-
     // ---------- git ----------
 
     fn open_history(&mut self, cx: &mut Context<Self>) {
@@ -6379,21 +6316,8 @@ impl NoteApp {
                 self.target = FocusTarget::Editor;
                 self.tab_mut().buffer.select_all();
             }
-            MenuAction::Find => {
-                self.find_open = true;
-                if self.target == FocusTarget::Editor
-                    && let Some(text) = self.tab().buffer.selected_text()
-                    && !text.contains('\n')
-                {
-                    self.search_query = text;
-                }
-                self.focus_field_end(FocusTarget::Search);
-            }
-            MenuAction::Replace => {
-                self.find_open = true;
-                self.replace_open = true;
-                self.focus_field_end(FocusTarget::Search);
-            }
+            MenuAction::Find => self.open_find(false),
+            MenuAction::Replace => self.open_find(true),
             MenuAction::ToggleLineNumbers => {
                 self.config.show_line_numbers = !self.config.show_line_numbers;
                 self.save_config();
@@ -6915,22 +6839,15 @@ impl NoteApp {
                     self.request_close_tab(index);
                 }
                 "f" => {
-                    self.find_open = true;
                     if self.target != FocusTarget::Search {
-                        if self.target == FocusTarget::Editor
-                            && let Some(text) = self.tab().buffer.selected_text()
-                            && !text.contains('\n')
-                        {
-                            self.search_query = text;
-                        }
-                        self.focus_field_end(FocusTarget::Search);
+                        self.open_find(false);
                     }
                 }
                 "h" => {
-                    self.find_open = true;
-                    self.replace_open = true;
                     if self.target != FocusTarget::Search {
-                        self.focus_field_end(FocusTarget::Search);
+                        self.open_find(true);
+                    } else {
+                        self.replace_open = true;
                     }
                 }
                 "a" if self.target == FocusTarget::Editor => {
@@ -7117,9 +7034,13 @@ impl NoteApp {
                     field.pop();
                 }
                 "escape" => {
-                    self.find_open = false;
-                    self.replace_open = false;
-                    self.target = FocusTarget::Editor;
+                    if self.find_options_open {
+                        self.find_options_open = false;
+                    } else {
+                        self.find_open = false;
+                        self.replace_open = false;
+                        self.target = FocusTarget::Editor;
+                    }
                 }
                 "enter" => {
                     if self.target == FocusTarget::Search {
@@ -7128,6 +7049,7 @@ impl NoteApp {
                         self.replace_one();
                     }
                 }
+                "f3" => self.find_next(!shift),
                 "tab" => {
                     self.target = if self.target == FocusTarget::Search {
                         FocusTarget::Replace
@@ -7140,6 +7062,16 @@ impl NoteApp {
                 }
                 // 文字入力はIME経由で受け取る
                 _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if key == "f3" {
+            if self.find_open {
+                self.find_next(!shift);
+            } else {
+                self.open_find(false);
             }
             cx.notify();
             return;
@@ -7217,6 +7149,7 @@ impl NoteApp {
             "escape" => {
                 self.find_open = false;
                 self.replace_open = false;
+                self.find_options_open = false;
                 self.show_recent = false;
                 self.close_history();
                 self.open_menu = None;
@@ -7280,6 +7213,7 @@ impl NoteApp {
             self.terminal.marked = None;
         }
         self.target = FocusTarget::Editor;
+        self.find_options_open = false;
         window_focus(self, cx);
         let pos = self.pos_for_point(event.position);
         if event.click_count >= 2 {
@@ -9254,205 +9188,6 @@ impl NoteApp {
             ))
     }
 
-    fn render_find_bar(
-        &self,
-        palette: Palette,
-        light: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let field =
-            |label: &'static str, value: &str, target: FocusTarget, cx: &mut Context<NoteApp>| {
-                let active = self.target == target;
-                div()
-                    .id(label)
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .h(px(30.0))
-                    .w(px(220.0))
-                    .rounded_md()
-                    .bg(rgb(palette.input))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        palette.accent
-                    } else {
-                        palette.border
-                    }))
-                    .text_sm()
-                    .line_height(px(20.0))
-                    .text_color(rgb(palette.text))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .line_height(px(20.0))
-                            .text_color(rgb(palette.muted))
-                            .child(label),
-                    )
-                    .child(line_input::render_line_input(
-                        self, target, value, None, palette, cx,
-                    ))
-            };
-        let small_button = |label: &'static str,
-                            tip: &'static str,
-                            action: fn(&mut NoteApp),
-                            cx: &mut Context<NoteApp>| {
-            div()
-                .id(label)
-                .tooltip(tooltip::text_tooltip(tip, palette))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_sm()
-                .text_color(rgb(palette.text))
-                .cursor_pointer()
-                .bg(self.hover_bg(label, None, palette.hover))
-                .active(|s| s.opacity(0.8))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.set_hover(label, *hovered);
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        action(this);
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        };
-        anim::fade_slide(
-            div()
-                .mx_2()
-                .mb_1()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(palette.card))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(icon("search", light, 16.0))
-                        .child(field(
-                            t("common.find"),
-                            &self.search_query,
-                            FocusTarget::Search,
-                            cx,
-                        ))
-                        .child(small_button(
-                            t("find.next"),
-                            t("find.next_tip"),
-                            |this| this.find_next(true),
-                            cx,
-                        ))
-                        .child(small_button(
-                            t("find.previous"),
-                            t("find.previous_tip"),
-                            |this| this.find_next(false),
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .id("case-toggle")
-                                .tooltip(tooltip::text_tooltip(t("find.case_sensitive"), palette))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .text_sm()
-                                .cursor_pointer()
-                                .bg(rgb(if self.case_sensitive {
-                                    palette.button
-                                } else {
-                                    palette.hover
-                                }))
-                                .text_color(rgb(if self.case_sensitive {
-                                    0xffffff
-                                } else {
-                                    palette.text
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.case_sensitive = !this.case_sensitive;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("Aa"),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("find-close")
-                                .tooltip(tooltip::text_tooltip(t("find.close_tip"), palette))
-                                .p_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(self.hover_bg("find-close", None, palette.hover))
-                                .active(|s| s.opacity(0.8))
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.set_hover("find-close", *hovered);
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.find_open = false;
-                                        this.replace_open = false;
-                                        this.target = FocusTarget::Editor;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(icon("close", light, 14.0)),
-                        ),
-                )
-                .when(self.replace_open, |el| {
-                    el.child(anim::fade_in(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(icon("find_replace", light, 16.0))
-                            .child(field(
-                                t("common.replace"),
-                                &self.replace_query,
-                                FocusTarget::Replace,
-                                cx,
-                            ))
-                            .child(small_button(
-                                t("common.replace"),
-                                t("find.replace_next_tip"),
-                                |this| this.replace_one(),
-                                cx,
-                            ))
-                            .child(small_button(
-                                t("find.replace_all"),
-                                t("find.replace_all_tip"),
-                                |this| this.replace_all(),
-                                cx,
-                            )),
-                        "replace-row-anim",
-                        self.animations_enabled(),
-                    ))
-                }),
-            "find-bar-anim",
-            self.animations_enabled(),
-            6.0,
-            0.0,
-        )
-    }
-
     /// 現在タブの最大行長（文字数）。横スクロールバーのつまみ計算用。
     /// rope の集計から O(1) で取る（全行走査はしない）。
     fn editor_max_cols(&self) -> usize {
@@ -9632,6 +9367,17 @@ impl NoteApp {
         let end_line = (start_line + visible).min(tab.buffer.line_count());
         let cursor = tab.buffer.cursor();
         let selection = tab.buffer.selection_range();
+        // 検索の一致（現在の一致は選択色、その他は薄い琥珀色でハイライト）
+        let find_matches = if self.find_open && !self.search_query.is_empty() {
+            self.find_matches().0
+        } else {
+            Rc::new(Vec::new())
+        };
+        let find_match_bg = anim::blend_rgb(
+            palette.editor,
+            0xd29922,
+            if self.config.dark { 0.45 } else { 0.35 },
+        );
         // IME変換中範囲（Pos）。変換はフォーカスペインでのみ起こる
         let marked_pos = if self.target == FocusTarget::Editor && tab.pane == self.focused_pane {
             self.marked_utf16.as_ref().map(|range| {
@@ -9857,6 +9603,13 @@ impl NoteApp {
             };
             let selected_range = clip_range(selection);
             let marked_range = clip_range(marked_pos);
+            // この行の検索一致（文書順なので二分探索で範囲を絞る）
+            let match_lo = find_matches.partition_point(|(_, end)| end.line < line_index);
+            let match_hi = find_matches.partition_point(|(start, _)| start.line <= line_index);
+            let match_ranges: Vec<(usize, usize)> = find_matches[match_lo..match_hi]
+                .iter()
+                .filter_map(|matched| clip_range(Some(*matched)))
+                .collect();
             let mut boundaries: Vec<usize> = vec![col_offset, line_end_col];
             for (from, to, _) in runs.iter() {
                 if *to > col_offset && *from < line_end_col {
@@ -9865,6 +9618,10 @@ impl NoteApp {
                 }
             }
             for range in [selected_range, marked_range].into_iter().flatten() {
+                boundaries.push(range.0);
+                boundaries.push(range.1);
+            }
+            for range in &match_ranges {
                 boundaries.push(range.0);
                 boundaries.push(range.1);
             }
@@ -9877,9 +9634,9 @@ impl NoteApp {
                 .chain(std::iter::once(window_text.len()))
                 .collect();
             let dark = self.config.dark;
-            // (開始列, 終了列, 選択, 変換中, 色)。文字列は切り出さず
+            // (開始列, 終了列, 背景色, 変換中, 色)。文字列は切り出さず
             // 描画時に窓テキストから借用する（確保を減らすため）
-            let mut segments: Vec<(usize, usize, bool, bool, u32)> = Vec::new();
+            let mut segments: Vec<(usize, usize, Option<u32>, bool, u32)> = Vec::new();
             let mut run_index = 0usize;
             for pair in boundaries.windows(2) {
                 let (from, to) = (pair[0], pair[1]);
@@ -9897,17 +9654,28 @@ impl NoteApp {
                 };
                 let selected =
                     selected_range.is_some_and(|(start, end)| from >= start && from < end);
+                let matched = match_ranges
+                    .iter()
+                    .any(|(start, end)| from >= *start && from < *end);
+                // 現在の一致（選択中）は選択色、その他の一致は薄い色
+                let background = if selected {
+                    Some(palette.selection)
+                } else if matched {
+                    Some(find_match_bg)
+                } else {
+                    None
+                };
                 let marked = marked_range.is_some_and(|(start, end)| from >= start && from < end);
                 match segments.last_mut() {
-                    Some((_, last_to, last_selected, last_marked, last_color))
+                    Some((_, last_to, last_background, last_marked, last_color))
                         if *last_to == from
-                            && *last_selected == selected
+                            && *last_background == background
                             && *last_marked == marked
                             && *last_color == color =>
                     {
                         *last_to = to;
                     }
-                    _ => segments.push((from, to, selected, marked, color)),
+                    _ => segments.push((from, to, background, marked, color)),
                 }
             }
             // 行末まで選択が続く場合は改行分も色付け
@@ -9987,11 +9755,11 @@ impl NoteApp {
                 text_row = text_row.child(styled_line_div(
                     segments
                         .iter()
-                        .map(|(from, to, selected, marked, color)| {
+                        .map(|(from, to, background, marked, color)| {
                             (
                                 &window_text[byte_offsets[from - col_offset]
                                     ..byte_offsets[to - col_offset]],
-                                *selected,
+                                *background,
                                 *marked,
                                 *color,
                             )
@@ -10238,6 +10006,8 @@ impl NoteApp {
             tab.buffer.version(),
             self.search_query.clone(),
             self.case_sensitive,
+            self.whole_word,
+            self.search_regex,
             self.find_open,
         );
         // diffマーカーの指紋（変更行集合が変わればほぼ確実に変わる）
@@ -10265,7 +10035,7 @@ impl NoteApp {
             // マーカーは空で作るので、キーは実在しない値（バッファID 0）に
             // しておき、直後の判定で必ず計算させる。現在のキーを入れると
             // 初回描画時の検索／diffマーカーが空のまま固定されてしまう。
-            search_key: (0, 0, String::new(), false, false),
+            search_key: (0, 0, String::new(), false, false, false, false),
             search_lines: Rc::new(Vec::new()),
             diff_key: (0, 0, 0),
             diff_markers: Rc::new(Vec::new()),
@@ -10330,8 +10100,21 @@ impl NoteApp {
             }
         }
         if entry.search_key != search_key {
+            // 一致一覧（キャッシュ済み）からマーカー行を作る。
+            // オプション（単語単位・正規表現）もそのまま反映される。
             entry.search_lines = Rc::new(if self.find_open && !self.search_query.is_empty() {
-                minimap::search_marker_lines(&tab.buffer, &self.search_query, self.case_sensitive)
+                let (matches, _, _) = self.find_matches();
+                let mut lines: Vec<usize> = matches.iter().map(|(start, _)| start.line).collect();
+                lines.dedup();
+                // 多すぎる場合は全体から均等に間引く（描画負荷対策）
+                if lines.len() > 2000 {
+                    let step = lines.len() as f64 / 2000.0;
+                    lines = (0..2000)
+                        .map(|i| lines[(i as f64 * step) as usize])
+                        .collect();
+                    lines.dedup();
+                }
+                lines
             } else {
                 Vec::new()
             });
@@ -11161,16 +10944,19 @@ fn token_color(kind: sagamicode_syntax::TokenKind, dark: bool, palette: Palette)
 /// エディタ／diffの1行を、1つのStyledText＋複数TextRunで描く。
 /// セグメントごとに別要素にすると、要素幅のピクセル丸めが積み重なって
 /// 文字間隔があいて見えるため、行全体を1回でシェイプする。
-/// `segments` は (text, selected, marked, color) の並び。
-fn styled_line_div(segments: Vec<(&str, bool, bool, u32)>, palette: Palette) -> impl IntoElement {
+/// `segments` は (text, 背景色, marked, color) の並び。
+fn styled_line_div(
+    segments: Vec<(&str, Option<u32>, bool, u32)>,
+    palette: Palette,
+) -> impl IntoElement {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(segments.len());
-    for (segment, selected, marked, color) in segments {
+    for (segment, background, marked, color) in segments {
         runs.push(TextRun {
             len: segment.len(),
             font: editor_font(),
             color: rgb(color).into(),
-            background_color: selected.then(|| rgb(palette.selection).into()),
+            background_color: background.map(|bg| rgb(bg).into()),
             underline: marked.then(|| UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(rgb(palette.text).into()),
@@ -11547,9 +11333,6 @@ impl Render for NoteApp {
                             .flex()
                             .flex_col()
                             .bg(rgb(palette.editor))
-                            .when(self.find_open && !self.tab().is_image(), |el| {
-                                el.child(self.render_find_bar(palette, light, cx))
-                            })
                             .child(
                                 div()
                                     .flex_1()
