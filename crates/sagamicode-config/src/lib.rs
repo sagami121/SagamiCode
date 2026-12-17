@@ -86,6 +86,47 @@ pub fn parse_accent_hex(value: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
+/// ウィンドウの位置・サイズ・最大化状態（config.toml の `[window]`）。
+/// `x` / `y` / `width` / `height` は最大化を解除したときの
+/// 通常（復元）サイズ。最大化したまま終了しても通常サイズを保持し、
+/// 次回は最大化で起動、最大化解除でこの位置・サイズに戻る。
+/// 初回起動（キー無し）は最大化・通常サイズ 1000x700・位置は中央。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WindowState {
+    /// 通常時の左端（px、論理座標）。None なら画面中央に置く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    /// 通常時の上端（px、論理座標）。None なら画面中央に置く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    /// 通常時の幅（px）
+    pub width: f32,
+    /// 通常時の高さ（px）
+    pub height: f32,
+    /// 最大化状態か（次回起動時に最大化で開く）
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 1000.0,
+            height: 700.0,
+            maximized: true,
+        }
+    }
+}
+
+/// ウィンドウ通常サイズの最小値（px）。これより小さい保存値は壊れた値として丸める。
+pub const WINDOW_WIDTH_MIN: f32 = 480.0;
+/// ウィンドウ通常サイズの最小値（px）。
+pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
+/// ウィンドウ通常サイズの最大値（px）。異常値で画面外に飛ばないための上限。
+pub const WINDOW_SIZE_MAX: f32 = 16_384.0;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -161,6 +202,9 @@ pub struct Config {
     /// 上記の表示に使うリリースノート本文（Markdown）。
     /// 同梱の CHANGELOG.md が見つからない場合のフォールバック
     pub pending_changelog_notes: String,
+    /// ウィンドウの位置・サイズ・最大化状態（`[window]` テーブル。
+    /// TOMLではテーブルをスカラーの後ろに置く必要があるため末尾）
+    pub window: WindowState,
 }
 
 impl Default for Config {
@@ -194,6 +238,7 @@ impl Default for Config {
             check_updates: true,
             pending_changelog_version: String::new(),
             pending_changelog_notes: String::new(),
+            window: WindowState::default(),
         }
     }
 }
@@ -292,6 +337,26 @@ fn normalize(mut config: Config) -> Config {
     }
     if config.pending_changelog_version.is_empty() {
         config.pending_changelog_notes.clear();
+    }
+    // ウィンドウ状態: 異常値（NaN・極端なサイズ・画面外の位置）は
+    // 既定へ戻す。位置が片方だけ不正なら両方捨てて中央配置にする
+    // （モニター構成が変わって画面外に開く事故を避けるため、
+    // 位置は保存値のまま使うが有限で常識的な範囲に限る）。
+    let window = &mut config.window;
+    if !window.width.is_finite() {
+        window.width = WindowState::default().width;
+    }
+    if !window.height.is_finite() {
+        window.height = WindowState::default().height;
+    }
+    window.width = window.width.clamp(WINDOW_WIDTH_MIN, WINDOW_SIZE_MAX);
+    window.height = window.height.clamp(WINDOW_HEIGHT_MIN, WINDOW_SIZE_MAX);
+    let position_ok = |value: &Option<f32>| {
+        value.is_none_or(|v| v.is_finite() && (-WINDOW_SIZE_MAX..=WINDOW_SIZE_MAX).contains(&v))
+    };
+    if !position_ok(&window.x) || !position_ok(&window.y) {
+        window.x = None;
+        window.y = None;
     }
     config.recent_commands.retain(|c| !c.is_empty());
     config.recent_commands.truncate(RECENT_MAX);
@@ -1084,6 +1149,57 @@ mod tests {
             ..Config::default()
         };
         assert!(normalize(orphan).pending_changelog_notes.is_empty());
+    }
+
+    #[test]
+    fn window_state_round_trip_and_defaults() {
+        // 初回（キー無し）は最大化で起動する
+        let loaded: Config = toml::from_str("dark = true\n").unwrap();
+        assert!(loaded.window.maximized);
+        assert_eq!(loaded.window.width, 1000.0);
+        assert_eq!(loaded.window.x, None);
+        // 最大化＋通常サイズ・位置は [window] として保存・復元できる
+        let config = Config {
+            window: WindowState {
+                x: Some(120.0),
+                y: Some(80.0),
+                width: 1280.0,
+                height: 800.0,
+                maximized: true,
+            },
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[window]"), "{text}");
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(normalize(loaded), config);
+        // 最大化解除状態も保持する
+        let config = Config {
+            window: WindowState {
+                maximized: false,
+                ..WindowState::default()
+            },
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert!(!normalize(loaded).window.maximized);
+        // 異常値は既定・範囲内へ丸める（位置は中央配置に戻す）
+        let broken = Config {
+            window: WindowState {
+                x: Some(f32::NAN),
+                y: Some(10.0),
+                width: 10.0,
+                height: f32::INFINITY,
+                maximized: false,
+            },
+            ..Config::default()
+        };
+        let normalized = normalize(broken);
+        assert_eq!(normalized.window.x, None);
+        assert_eq!(normalized.window.y, None);
+        assert_eq!(normalized.window.width, WINDOW_WIDTH_MIN);
+        assert_eq!(normalized.window.height, WindowState::default().height);
     }
 
     #[test]

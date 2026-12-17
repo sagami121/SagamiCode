@@ -1171,19 +1171,41 @@ fn accent_card(
         )
 }
 
-/// Fluent風設定画面。
+/// 設定カテゴリの数（一般／外観／エディタ／Git／GitHub／ターミナル／
+/// アップデート／情報）。
+pub const SETTINGS_TAB_COUNT: usize = 8;
+/// GitHubカテゴリの番号（上部バーのアカウントメニューから開く）。
+pub const SETTINGS_TAB_GITHUB: usize = 4;
+
+/// Fluent風設定画面（Zed風の大規模レイアウト: 左ナビ＋検索、右コンテンツ）。
+/// 検索中は全カテゴリから項目名・説明で絞り込み、カテゴリ見出し付きで並べる。
 pub fn render_settings(
     app: &NoteApp,
     palette: Palette,
     light: bool,
     cx: &mut Context<NoteApp>,
 ) -> impl IntoElement {
-    let nav = [
-        ("tune", t("settings.general")),
-        ("sync", t("settings.git")),
-        ("info", t("settings.about")),
+    let nav: [(&'static str, &'static str, &'static str); SETTINGS_TAB_COUNT] = [
+        ("tune", t("settings.general"), t("settings.general_tip")),
+        (
+            "dark_mode",
+            t("settings.appearance"),
+            t("settings.appearance_tip"),
+        ),
+        ("edit", t("settings.editor"), t("settings.editor_tip")),
+        ("branch", t("settings.git"), t("settings.git_tip")),
+        ("sync", t("github.title"), t("settings.github_tip")),
+        (
+            "terminal",
+            t("settings.terminal"),
+            t("settings.terminal_tip"),
+        ),
+        ("refresh", t("update.title"), t("settings.update_tip")),
+        ("info", t("settings.about"), t("settings.about_tip")),
     ];
-    let tab = app.settings_tab.min(2);
+    let tab = app.settings_tab.min(SETTINGS_TAB_COUNT - 1);
+    let query = app.settings_query.trim().to_lowercase();
+    let searching = !query.is_empty();
 
     let toggle = |label: &'static str,
                   description: &'static str,
@@ -1714,328 +1736,622 @@ pub fn render_settings(
                 )
             })
     };
-    let content = match tab {
-        0 => div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(github_card)
-            .child(toggle(
-                t("update.settings_check"),
-                t("update.settings_check_desc"),
-                "refresh",
-                app.config.check_updates,
-                |this| this.config.check_updates = !this.config.check_updates,
-                cx,
-            ))
-            .child(update_card)
-            .child(chip_card(
-                t("settings.language"),
-                t("settings.language_desc"),
-                "language",
-                vec![
-                    chip(
-                        t("settings.language_system"),
-                        app.config.language == "system",
-                        |this| this.set_language("system"),
-                        cx,
-                    ),
-                    chip(
-                        "日本語",
-                        app.config.language == "ja",
-                        |this| this.set_language("ja"),
-                        cx,
-                    ),
-                    chip(
-                        "English",
-                        app.config.language == "en",
-                        |this| this.set_language("en"),
-                        cx,
-                    ),
-                    chip(
-                        "简体中文",
-                        app.config.language == "zh-CN",
-                        |this| this.set_language("zh-CN"),
-                        cx,
-                    ),
-                    chip(
-                        "한국어",
-                        app.config.language == "ko",
-                        |this| this.set_language("ko"),
-                        cx,
-                    ),
-                ],
-            ))
-            .child(toggle(
-                t("common.dark_theme"),
-                t("settings.dark_theme_desc"),
-                "dark_mode",
-                app.config.dark,
-                |this| this.config.dark = !this.config.dark,
-                cx,
-            ))
-            .child(accent_card(app, palette, light, "settings-accent", cx))
-            .child(chip_card(
-                t("settings.font_size"),
-                t("settings.font_size_desc"),
-                "text_fields",
-                vec![
-                    chip(
-                        "12",
-                        font_size == 12.0,
-                        |this| this.config.font_size = 12.0,
-                        cx,
-                    ),
-                    chip(
-                        "14",
-                        font_size == 14.0,
-                        |this| this.config.font_size = 14.0,
-                        cx,
-                    ),
-                    chip(
-                        "16",
-                        font_size == 16.0,
-                        |this| this.config.font_size = 16.0,
-                        cx,
-                    ),
-                    chip(
-                        "18",
-                        font_size == 18.0,
-                        |this| this.config.font_size = 18.0,
-                        cx,
-                    ),
-                    chip(
-                        "20",
-                        font_size == 20.0,
-                        |this| this.config.font_size = 20.0,
-                        cx,
-                    ),
-                ],
-            ))
-            .child(toggle(
-                t("common.line_numbers"),
-                t("settings.line_numbers_desc"),
+    // 全設定項目（カテゴリ番号, 項目名, 説明, 要素）。
+    // 検索で絞り込めるよう、表示中カテゴリだけでなく全件を構築する。
+    let mut items: Vec<(usize, &'static str, &'static str, gpui::AnyElement)> = Vec::new();
+    let push =
+        |cat: usize,
+         title: &'static str,
+         desc: &'static str,
+         el: gpui::AnyElement,
+         items: &mut Vec<(usize, &'static str, &'static str, gpui::AnyElement)>| {
+            items.push((cat, title, desc, el));
+        };
+
+    // ---- 一般 ----
+    push(
+        0,
+        t("settings.language"),
+        t("settings.language_desc"),
+        chip_card(
+            t("settings.language"),
+            t("settings.language_desc"),
+            "language",
+            vec![
+                chip(
+                    t("settings.language_system"),
+                    app.config.language == "system",
+                    |this| this.set_language("system"),
+                    cx,
+                ),
+                chip(
+                    "日本語",
+                    app.config.language == "ja",
+                    |this| this.set_language("ja"),
+                    cx,
+                ),
+                chip(
+                    "English",
+                    app.config.language == "en",
+                    |this| this.set_language("en"),
+                    cx,
+                ),
+                chip(
+                    "简体中文",
+                    app.config.language == "zh-CN",
+                    |this| this.set_language("zh-CN"),
+                    cx,
+                ),
+                chip(
+                    "한국어",
+                    app.config.language == "ko",
+                    |this| this.set_language("ko"),
+                    cx,
+                ),
+            ],
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        0,
+        t("settings.restore_session"),
+        t("settings.restore_session_desc"),
+        toggle(
+            t("settings.restore_session"),
+            t("settings.restore_session_desc"),
+            "history",
+            app.config.restore_session,
+            |this| this.config.restore_session = !this.config.restore_session,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        0,
+        t("settings.autosave"),
+        t("settings.autosave_desc"),
+        toggle(
+            t("settings.autosave"),
+            t("settings.autosave_desc"),
+            "save",
+            app.config.autosave,
+            |this| this.config.autosave = !this.config.autosave,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        0,
+        t("settings.autosave_interval"),
+        t("settings.autosave_interval_desc"),
+        chip_card(
+            t("settings.autosave_interval"),
+            t("settings.autosave_interval_desc"),
+            "history",
+            vec![
+                chip(
+                    t("settings.seconds_30"),
+                    autosave_secs == 30,
+                    |this| this.config.autosave_secs = 30,
+                    cx,
+                ),
+                chip(
+                    t("settings.seconds_60"),
+                    autosave_secs == 60,
+                    |this| this.config.autosave_secs = 60,
+                    cx,
+                ),
+                chip(
+                    t("settings.minutes_5"),
+                    autosave_secs == 300,
+                    |this| this.config.autosave_secs = 300,
+                    cx,
+                ),
+            ],
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        0,
+        t("settings.save_encoding"),
+        t("settings.save_encoding_desc"),
+        chip_card(
+            t("settings.save_encoding"),
+            t("settings.save_encoding_desc"),
+            "edit",
+            vec![
+                chip(
+                    "UTF-8",
+                    app.config.save_encoding == "utf-8",
+                    |this| {
+                        this.config.save_encoding = "utf-8".to_string();
+                        this.set_tab_encoding(Encoding::Utf8);
+                    },
+                    cx,
+                ),
+                chip(
+                    "Shift_JIS",
+                    app.config.save_encoding == "shift_jis",
+                    |this| {
+                        this.config.save_encoding = "shift_jis".to_string();
+                        this.set_tab_encoding(Encoding::ShiftJis);
+                    },
+                    cx,
+                ),
+            ],
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    // ファイル関連付けは Windows のみ（他OSでは項目自体を出さない）
+    if cfg!(windows) {
+        push(
+            0,
+            t("settings.file_assoc"),
+            t("settings.file_assoc_desc"),
+            toggle(
+                t("settings.file_assoc"),
+                t("settings.file_assoc_desc"),
                 "description",
-                app.config.show_line_numbers,
-                |this| this.config.show_line_numbers = !this.config.show_line_numbers,
+                app.config.file_associations,
+                |this| this.toggle_file_associations(),
                 cx,
-            ))
-            .child(toggle(
-                t("common.syntax_highlight"),
-                t("settings.syntax_highlight_desc"),
-                "edit",
-                app.config.syntax_highlight,
-                |this| this.config.syntax_highlight = !this.config.syntax_highlight,
-                cx,
-            ))
-            .child(toggle(
-                t("common.animations"),
-                t("settings.animations_desc"),
-                "visibility",
-                app.config.animations,
-                |this| this.config.animations = !this.config.animations,
-                cx,
-            ))
-            .child(toggle(
-                t("common.minimap"),
-                t("settings.minimap_desc"),
-                "split_screen",
-                app.config.show_minimap,
-                |this| this.config.show_minimap = !this.config.show_minimap,
-                cx,
-            ))
-            .child(toggle(
-                t("common.indent_guides"),
-                t("settings.indent_guides_desc"),
-                "text_fields",
-                app.config.show_indent_guides,
-                |this| this.config.show_indent_guides = !this.config.show_indent_guides,
-                cx,
-            ))
-            .child(chip_card(
-                t("settings.terminal_shell"),
-                t("settings.terminal_shell_desc"),
-                "terminal",
-                terminal_shell_chips,
-            ))
-            // ファイル関連付けは Windows のみ（他OSでは項目自体を出さない）
-            .when(cfg!(windows), |el| {
-                el.child(toggle(
-                    t("settings.file_assoc"),
-                    t("settings.file_assoc_desc"),
-                    "description",
-                    app.config.file_associations,
-                    |this| this.toggle_file_associations(),
-                    cx,
-                ))
-                .child(chip_card(
-                    t("settings.file_assoc"),
-                    t("settings.default_apps_open_tip"),
-                    "settings",
-                    vec![default_apps_button],
-                ))
-            })
-            .child(toggle(
-                t("common.word_wrap"),
-                t("settings.word_wrap_desc"),
-                "wrap_text",
-                app.config.word_wrap,
-                |this| this.toggle_word_wrap(),
-                cx,
-            ))
-            .child(toggle(
-                t("settings.restore_session"),
-                t("settings.restore_session_desc"),
-                "history",
-                app.config.restore_session,
-                |this| this.config.restore_session = !this.config.restore_session,
-                cx,
-            ))
-            .child(toggle(
-                t("settings.autosave"),
-                t("settings.autosave_desc"),
-                "save",
-                app.config.autosave,
-                |this| this.config.autosave = !this.config.autosave,
-                cx,
-            ))
-            .child(chip_card(
-                t("settings.autosave_interval"),
-                t("settings.autosave_interval_desc"),
-                "history",
-                vec![
-                    chip(
-                        t("settings.seconds_30"),
-                        autosave_secs == 30,
-                        |this| this.config.autosave_secs = 30,
-                        cx,
-                    ),
-                    chip(
-                        t("settings.seconds_60"),
-                        autosave_secs == 60,
-                        |this| this.config.autosave_secs = 60,
-                        cx,
-                    ),
-                    chip(
-                        t("settings.minutes_5"),
-                        autosave_secs == 300,
-                        |this| this.config.autosave_secs = 300,
-                        cx,
-                    ),
-                ],
-            ))
-            .child(chip_card(
-                t("settings.save_encoding"),
-                t("settings.save_encoding_desc"),
-                "edit",
-                vec![
-                    chip(
-                        "UTF-8",
-                        app.config.save_encoding == "utf-8",
-                        |this| {
-                            this.config.save_encoding = "utf-8".to_string();
-                            this.set_tab_encoding(Encoding::Utf8);
-                        },
-                        cx,
-                    ),
-                    chip(
-                        "Shift_JIS",
-                        app.config.save_encoding == "shift_jis",
-                        |this| {
-                            this.config.save_encoding = "shift_jis".to_string();
-                            this.set_tab_encoding(Encoding::ShiftJis);
-                        },
-                        cx,
-                    ),
-                ],
-            ))
-            .child(chip_card(
+            )
+            .into_any_element(),
+            &mut items,
+        );
+        push(
+            0,
+            t("settings.file_assoc"),
+            t("settings.default_apps_open_tip"),
+            chip_card(
+                t("settings.file_assoc"),
+                t("settings.default_apps_open_tip"),
+                "settings",
+                vec![default_apps_button],
+            )
+            .into_any_element(),
+            &mut items,
+        );
+    }
+    push(
+        0,
+        t("setup.reopen"),
+        t("setup.reopen_desc"),
+        chip_card(
+            t("setup.reopen"),
+            t("setup.reopen_desc"),
+            "tune",
+            vec![github_button(
                 t("setup.reopen"),
-                t("setup.reopen_desc"),
-                "tune",
-                vec![github_button(
-                    t("setup.reopen"),
-                    false,
-                    |this, _| this.open_setup(),
+                false,
+                |this, _| this.open_setup(),
+                cx,
+            )],
+        )
+        .into_any_element(),
+        &mut items,
+    );
+
+    // ---- 外観 ----
+    push(
+        1,
+        t("common.dark_theme"),
+        t("settings.dark_theme_desc"),
+        toggle(
+            t("common.dark_theme"),
+            t("settings.dark_theme_desc"),
+            "dark_mode",
+            app.config.dark,
+            |this| this.config.dark = !this.config.dark,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        1,
+        t("settings.accent_color"),
+        t("settings.accent_color_desc"),
+        accent_card(app, palette, light, "settings-accent", cx).into_any_element(),
+        &mut items,
+    );
+    push(
+        1,
+        t("common.animations"),
+        t("settings.animations_desc"),
+        toggle(
+            t("common.animations"),
+            t("settings.animations_desc"),
+            "visibility",
+            app.config.animations,
+            |this| this.config.animations = !this.config.animations,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+
+    // ---- エディタ ----
+    push(
+        2,
+        t("settings.font_size"),
+        t("settings.font_size_desc"),
+        chip_card(
+            t("settings.font_size"),
+            t("settings.font_size_desc"),
+            "text_fields",
+            vec![
+                chip(
+                    "12",
+                    font_size == 12.0,
+                    |this| this.config.font_size = 12.0,
                     cx,
-                )],
-            )),
-        1 => div()
+                ),
+                chip(
+                    "14",
+                    font_size == 14.0,
+                    |this| this.config.font_size = 14.0,
+                    cx,
+                ),
+                chip(
+                    "16",
+                    font_size == 16.0,
+                    |this| this.config.font_size = 16.0,
+                    cx,
+                ),
+                chip(
+                    "18",
+                    font_size == 18.0,
+                    |this| this.config.font_size = 18.0,
+                    cx,
+                ),
+                chip(
+                    "20",
+                    font_size == 20.0,
+                    |this| this.config.font_size = 20.0,
+                    cx,
+                ),
+            ],
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        2,
+        t("common.word_wrap"),
+        t("settings.word_wrap_desc"),
+        toggle(
+            t("common.word_wrap"),
+            t("settings.word_wrap_desc"),
+            "wrap_text",
+            app.config.word_wrap,
+            |this| this.toggle_word_wrap(),
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        2,
+        t("common.line_numbers"),
+        t("settings.line_numbers_desc"),
+        toggle(
+            t("common.line_numbers"),
+            t("settings.line_numbers_desc"),
+            "description",
+            app.config.show_line_numbers,
+            |this| this.config.show_line_numbers = !this.config.show_line_numbers,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        2,
+        t("common.syntax_highlight"),
+        t("settings.syntax_highlight_desc"),
+        toggle(
+            t("common.syntax_highlight"),
+            t("settings.syntax_highlight_desc"),
+            "edit",
+            app.config.syntax_highlight,
+            |this| this.config.syntax_highlight = !this.config.syntax_highlight,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        2,
+        t("common.minimap"),
+        t("settings.minimap_desc"),
+        toggle(
+            t("common.minimap"),
+            t("settings.minimap_desc"),
+            "split_screen",
+            app.config.show_minimap,
+            |this| this.config.show_minimap = !this.config.show_minimap,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        2,
+        t("common.indent_guides"),
+        t("settings.indent_guides_desc"),
+        toggle(
+            t("common.indent_guides"),
+            t("settings.indent_guides_desc"),
+            "text_fields",
+            app.config.show_indent_guides,
+            |this| this.config.show_indent_guides = !this.config.show_indent_guides,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+
+    // ---- Git ----
+    push(
+        3,
+        t("settings.git_auto_commit"),
+        t("settings.git_auto_commit_desc"),
+        toggle(
+            t("settings.git_auto_commit"),
+            t("settings.git_auto_commit_desc"),
+            "check_circle",
+            app.config.git_auto_commit,
+            |this| this.config.git_auto_commit = !this.config.git_auto_commit,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        3,
+        t("settings.git_about_title"),
+        t("settings.git_about_body"),
+        div()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
             .flex()
             .flex_col()
-            .gap_2()
-            .child(toggle(
-                t("settings.git_auto_commit"),
-                t("settings.git_auto_commit_desc"),
-                "check_circle",
-                app.config.git_auto_commit,
-                |this| this.config.git_auto_commit = !this.config.git_auto_commit,
-                cx,
-            ))
+            .gap_1()
             .child(
                 div()
-                    .flex_shrink_0()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(palette.card))
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.text))
-                            .child(t("settings.git_about_title")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child(t("settings.git_about_body")),
-                    ),
-            ),
-        _ => div().flex().flex_col().gap_2().child(
-            div()
-                .flex_shrink_0()
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(palette.card))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_color(rgb(palette.text))
-                        .child(concat!("SagamiCode ", env!("CARGO_PKG_VERSION"))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .child(t("settings.about_body")),
-                ),
-        ),
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(t("settings.git_about_title")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(t("settings.git_about_body")),
+            )
+            .into_any_element(),
+        &mut items,
+    );
+
+    // ---- GitHub ----
+    push(
+        SETTINGS_TAB_GITHUB,
+        t("github.title"),
+        t("github.desc"),
+        github_card.into_any_element(),
+        &mut items,
+    );
+
+    // ---- ターミナル ----
+    push(
+        5,
+        t("settings.terminal_shell"),
+        t("settings.terminal_shell_desc"),
+        chip_card(
+            t("settings.terminal_shell"),
+            t("settings.terminal_shell_desc"),
+            "terminal",
+            terminal_shell_chips,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+
+    // ---- アップデート ----
+    push(
+        6,
+        t("update.settings_check"),
+        t("update.settings_check_desc"),
+        toggle(
+            t("update.settings_check"),
+            t("update.settings_check_desc"),
+            "refresh",
+            app.config.check_updates,
+            |this| this.config.check_updates = !this.config.check_updates,
+            cx,
+        )
+        .into_any_element(),
+        &mut items,
+    );
+    push(
+        6,
+        t("update.title"),
+        t("update.settings_check_desc"),
+        update_card.into_any_element(),
+        &mut items,
+    );
+
+    // ---- 情報 ----
+    push(
+        7,
+        "SagamiCode",
+        t("settings.about_body"),
+        div()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(palette.card))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_color(rgb(palette.text))
+                    .child(concat!("SagamiCode ", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(t("settings.about_body")),
+            )
+            .into_any_element(),
+        &mut items,
+    );
+
+    // 検索の一致判定（項目名・説明・カテゴリ名、大文字小文字不問）
+    let matches = |cat: usize, title: &str, desc: &str| {
+        !searching
+            || title.to_lowercase().contains(&query)
+            || desc.to_lowercase().contains(&query)
+            || nav[cat].1.to_lowercase().contains(&query)
     };
+    // ナビの件数バッジ用（検索中のみ）
+    let mut match_counts = [0usize; SETTINGS_TAB_COUNT];
+    for (cat, title, desc, _) in &items {
+        if matches(*cat, title, desc) {
+            match_counts[*cat] += 1;
+        }
+    }
+
+    // コンテンツ: 通常は選択カテゴリ、検索中は一致項目をカテゴリ見出し付きで
+    let mut content = div().flex().flex_col().gap_2();
+    if searching {
+        let mut any = false;
+        let mut rest = items;
+        for (cat, (_, label, _)) in nav.iter().enumerate() {
+            let (matched, others): (Vec<_>, Vec<_>) = rest
+                .into_iter()
+                .partition(|(c, title, desc, _)| *c == cat && matches(*c, title, desc));
+            rest = others;
+            if matched.is_empty() {
+                continue;
+            }
+            any = true;
+            content = content.child(
+                div()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child(*label),
+            );
+            for (_, _, _, el) in matched {
+                content = content.child(div().flex_shrink_0().child(el));
+            }
+        }
+        if !any {
+            content = content.child(
+                div()
+                    .flex_shrink_0()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(tf(
+                        "settings.search_no_results",
+                        &[("query", app.settings_query.trim())],
+                    )),
+            );
+        }
+    } else {
+        for (cat, _, _, el) in items {
+            if cat == tab {
+                content = content.child(div().flex_shrink_0().child(el));
+            }
+        }
+    }
+
+    // 検索ボックス（左ナビ上部。line_input 共通実装）
+    let search_active = app.target == FocusTarget::SettingsSearch;
+    let search_box = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(palette.card))
+        .border_1()
+        .border_color(rgb(if search_active {
+            palette.accent
+        } else {
+            palette.border
+        }))
+        .child(icon("search", light, 16.0))
+        .child(crate::line_input::render_line_input(
+            app,
+            FocusTarget::SettingsSearch,
+            &app.settings_query,
+            Some(t("settings.search_placeholder")),
+            palette,
+            cx,
+        ))
+        .when(searching, |el| {
+            el.child(
+                div()
+                    .id("settings-search-clear")
+                    .tooltip(text_tooltip(t("common.close"), palette))
+                    .flex_shrink_0()
+                    .p_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(app.hover_bg("settings-search-clear", None, palette.hover))
+                    .active(|s| s.opacity(0.8))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_hover("settings-search-clear", *hovered);
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings_query.clear();
+                            this.focus_field_end(FocusTarget::SettingsSearch);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon("close", light, 14.0)),
+            )
+        });
 
     dialog_overlay(
         "settings",
         app.animations_enabled(),
         overlay_backdrop(palette, cx, |this| this.show_settings = false),
         div()
-            .w(px(760.0))
-            .max_w(relative(0.94))
-            .h(px(520.0))
-            .max_h(relative(0.92))
+            .w(px(980.0))
+            .max_w(relative(0.96))
+            .h(px(680.0))
+            .max_h(relative(0.94))
             .rounded_lg()
             .bg(rgb(palette.bg))
             .border_1()
@@ -2047,60 +2363,85 @@ pub fn render_settings(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px((app.viewport_width * 0.3).clamp(120.0, 200.0)))
+                    .w(px((app.viewport_width * 0.26).clamp(180.0, 240.0)))
+                    .flex_shrink_0()
                     .p_3()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
+                    .border_r_1()
+                    .border_color(rgb(palette.border))
                     .child(
                         div()
                             .px_2()
-                            .py_2()
+                            .pt_1()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text))
                             .child(t("common.settings")),
                     )
-                    .children(nav.into_iter().enumerate().map(|(i, (icon_name, label))| {
-                        let selected = tab == i;
+                    .child(search_box)
+                    .child(
                         div()
-                            .id(label)
-                            .tooltip(text_tooltip(
-                                match i {
-                                    0 => t("settings.general_tip"),
-                                    1 => t("settings.git_tip"),
-                                    _ => t("settings.about_tip"),
-                                },
-                                palette,
-                            ))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_2()
-                            .rounded_md()
-                            .text_sm()
-                            .text_color(rgb(palette.text))
-                            .cursor_pointer()
-                            .bg(app.hover_bg(
-                                label,
-                                if selected { Some(palette.hover) } else { None },
-                                palette.hover,
-                            ))
-                            .active(|s| s.opacity(0.85))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                this.set_hover(label, *hovered);
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.settings_tab = i;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(icon_name, light, 18.0))
-                            .child(label)
-                    })),
+                            .flex_col()
+                            .gap_1()
+                            .children(nav.into_iter().enumerate().map(
+                                |(i, (icon_name, label, tip))| {
+                                    let selected = !searching && tab == i;
+                                    let count = match_counts[i];
+                                    div()
+                                        .id(label)
+                                        .tooltip(text_tooltip(tip, palette))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_2()
+                                        .rounded_md()
+                                        .text_sm()
+                                        .text_color(rgb(palette.text))
+                                        .cursor_pointer()
+                                        .bg(app.hover_bg(
+                                            label,
+                                            if selected { Some(palette.hover) } else { None },
+                                            palette.hover,
+                                        ))
+                                        .active(|s| s.opacity(0.85))
+                                        .on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                this.set_hover(label, *hovered);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.settings_tab = i;
+                                                this.settings_query.clear();
+                                                this.settings_scroll
+                                                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(icon_name, light, 18.0))
+                                        .child(div().flex_1().min_w_0().truncate().child(label))
+                                        .when(searching && count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .rounded_full()
+                                                    .bg(rgb(palette.button))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(count.to_string()),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
             )
             .child(
                 // relativeラッパー > スクロール専用div > 内側flex列（子はshrink禁止）
@@ -2114,7 +2455,7 @@ pub fn render_settings(
                             .id("settings-content")
                             .absolute()
                             .inset_0()
-                            .p_4()
+                            .p_5()
                             .overflow_y_scroll()
                             .overflow_x_hidden()
                             .track_scroll(&app.settings_scroll)
@@ -2132,8 +2473,15 @@ pub fn render_settings(
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w_0()
+                                                    .text_lg()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(rgb(palette.text))
-                                                    .child(nav[tab].1),
+                                                    .child(if searching {
+                                                        t("common.settings")
+                                                    } else {
+                                                        nav[tab].1
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -2173,7 +2521,8 @@ pub fn render_settings(
                                     .child(div().flex_shrink_0().child(anim::fade_slide(
                                         content,
                                         gpui::SharedString::from(format!(
-                                            "settings-content-anim-{tab}"
+                                            "settings-content-anim-{}",
+                                            if searching { "search" } else { nav[tab].1 }
                                         )),
                                         app.animations_enabled(),
                                         8.0,

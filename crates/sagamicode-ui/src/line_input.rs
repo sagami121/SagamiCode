@@ -25,7 +25,7 @@ use std::rc::Rc;
 type FieldWidths = Option<(String, Vec<(usize, f32)>)>;
 
 /// 単一行欄の数（Editor / Terminal を除く FocusTarget の数）。
-const FIELD_COUNT: usize = 9;
+const FIELD_COUNT: usize = 10;
 
 /// 欄ごとのスロット番号。Editor / Terminal は None。
 pub fn field_index(target: FocusTarget) -> Option<usize> {
@@ -39,6 +39,7 @@ pub fn field_index(target: FocusTarget) -> Option<usize> {
         FocusTarget::BranchName => 6,
         FocusTarget::StashMessage => 7,
         FocusTarget::AccentColor => 8,
+        FocusTarget::SettingsSearch => 9,
         FocusTarget::Editor | FocusTarget::Terminal => return None,
     })
 }
@@ -362,6 +363,7 @@ impl NoteApp {
                 .map(|dialog| dialog.new_name.clone())
                 .unwrap_or_default(),
             FocusTarget::AccentColor => self.accent_input.clone(),
+            FocusTarget::SettingsSearch => self.settings_query.clone(),
             FocusTarget::Editor | FocusTarget::Terminal => String::new(),
         }
     }
@@ -399,6 +401,12 @@ impl NoteApp {
                 self.accent_input = text;
                 self.accent_input_error = false;
             }
+            FocusTarget::SettingsSearch => {
+                self.settings_query = text;
+                // 絞り込み結果の先頭から見せる
+                self.settings_scroll
+                    .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            }
             FocusTarget::Editor | FocusTarget::Terminal => {}
         }
     }
@@ -418,7 +426,8 @@ impl NoteApp {
             return false;
         }
         if self.show_settings || self.setup.is_some() {
-            return target == FocusTarget::AccentColor && self.accent_input_active();
+            return (target == FocusTarget::AccentColor && self.accent_input_active())
+                || (target == FocusTarget::SettingsSearch && self.show_settings);
         }
         if self.palette_state.is_some() {
             return target == FocusTarget::Palette;
@@ -453,6 +462,7 @@ impl NoteApp {
                 .as_ref()
                 .is_some_and(|dialog| !dialog.busy),
             FocusTarget::AccentColor => self.accent_input_active(),
+            FocusTarget::SettingsSearch => self.show_settings,
             FocusTarget::Editor | FocusTarget::Terminal => false,
         }
     }

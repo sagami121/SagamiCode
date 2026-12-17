@@ -3257,7 +3257,7 @@ fn locate(path: &Path) -> Option<Repo> {
     if root_line.is_empty() {
         return None;
     }
-    let root = PathBuf::from(root_line);
+    let root = strip_verbatim_prefix(PathBuf::from(root_line));
     Repo::new(root, abs_path)
 }
 
@@ -4549,7 +4549,7 @@ fn safe_directory_configs(dir: &Path) -> Vec<OsString> {
     // 作業ディレクトリ自体を候補にする（ルートと一致した場合だけ効く）。
     let root = find_git_root(dir).unwrap_or_else(|| dir.to_path_buf());
     // git の一致判定は絶対パス同士で行われるため絶対化する。
-    let root = absolutize(&root).unwrap_or(root);
+    let root = strip_verbatim_prefix(absolutize(&root).unwrap_or(root));
     let mut candidates: Vec<PathBuf> = vec![root.clone()];
     if let Ok(canon) = std::fs::canonicalize(&root) {
         let canon = strip_verbatim_prefix(canon);
@@ -5404,7 +5404,7 @@ mod tests {
         let info = info_for(&memo).expect("リポジトリ内");
         assert_eq!(
             info.root,
-            std::fs::canonicalize(&repo.dir).expect("canonicalize")
+            strip_verbatim_prefix(std::fs::canonicalize(&repo.dir).expect("canonicalize"))
         );
         assert_eq!(info.rel_path, "notes/memo.txt");
         assert_eq!(info.branch, "main");
@@ -5655,7 +5655,7 @@ mod tests {
         let status = repo_status(&repo.path("a.txt")).expect("リポジトリ内");
         assert_eq!(
             status.root,
-            std::fs::canonicalize(&repo.dir).expect("canonicalize")
+            strip_verbatim_prefix(std::fs::canonicalize(&repo.dir).expect("canonicalize"))
         );
         assert_eq!(status.branch, "main");
         assert_eq!((status.ahead, status.behind), (0, 0));
@@ -6637,9 +6637,16 @@ mod tests {
                 assert!(text.starts_with("safe.directory="), "{text}");
                 assert_ne!(text, "safe.directory=*");
                 assert!(!text.ends_with('/'), "末尾スラッシュなし: {text}");
+                assert!(
+                    !text.contains(r"\\?\"),
+                    "verbatimプレフィックスなし: {text}"
+                );
             }
-            // ルートそのものが候補に含まれる。
-            let root_text = repo.dir.to_string_lossy();
+            // ルートそのものが候補に含まれる（absolutizeで正規化した表記）。
+            let root_text = absolutize(&repo.dir)
+                .expect("絶対化できる")
+                .to_string_lossy()
+                .into_owned();
             assert!(
                 configs
                     .iter()
@@ -6949,7 +6956,7 @@ mod tests {
         let inner = repo_status(&sub_dir.join("s.txt")).expect("内部状態");
         assert_eq!(
             inner.root,
-            std::fs::canonicalize(&sub_dir).expect("canonicalize")
+            strip_verbatim_prefix(std::fs::canonicalize(&sub_dir).expect("canonicalize"))
         );
     }
 }

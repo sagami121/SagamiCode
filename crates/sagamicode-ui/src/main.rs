@@ -598,6 +598,8 @@ enum FocusTarget {
     StashMessage,
     /// 設定／セットアップのアクセント色カスタム入力欄（#RRGGBB）
     AccentColor,
+    /// 設定画面の検索欄
+    SettingsSearch,
 }
 
 /// メニューバーのメニュー種別。
@@ -1133,6 +1135,11 @@ struct NoteApp {
     marked_undo_recorded: bool,
     show_settings: bool,
     settings_tab: usize,
+    /// 設定画面の検索クエリ（空ならカテゴリ表示、入力中は全カテゴリから絞り込み）
+    settings_query: String,
+    /// ウィンドウ状態（位置・サイズ・最大化）が config に反映済みだが
+    /// まだファイルへ保存していない（定期処理・終了時に保存する）
+    window_state_dirty: bool,
     show_recent: bool,
     /// 開いているドロップダウンメニュー
     open_menu: Option<MenuKind>,
@@ -1395,6 +1402,8 @@ impl NoteApp {
             marked_undo_recorded: false,
             show_settings: false,
             settings_tab: 0,
+            settings_query: String::new(),
+            window_state_dirty: false,
             show_recent: false,
             open_menu: None,
             show_scm,
@@ -2167,6 +2176,51 @@ impl NoteApp {
             } else {
                 t("msg.encoding_changed_dirty").to_string()
             };
+        }
+    }
+
+    /// 設定画面を開く（検索欄にフォーカスする。Zed風）。
+    fn open_settings(&mut self, tab: usize) {
+        self.settings_tab = tab;
+        self.show_settings = true;
+        self.focus_field_end(FocusTarget::SettingsSearch);
+    }
+
+    /// 現在のウィンドウ状態（最大化＋通常時の位置・サイズ）を
+    /// config へ反映する。変化があれば保存待ちフラグを立てる
+    /// （実際の保存は定期処理と終了時。リサイズドラッグ中の
+    /// 毎フレーム書き込みを避けるため）。
+    /// GPUI の window_bounds は最大化中でも通常時の矩形を返す
+    /// （Windows では rcNormalPosition）ので、そのまま復元サイズになる。
+    fn sync_window_state(&mut self, window: &Window) {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            // フルスクリーン中は直前の状態を保持する
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        // 生成直後など矩形が未確定のフレームでは触らない
+        if width < 200.0 || height < 150.0 {
+            return;
+        }
+        let next = config::WindowState {
+            x: Some(f32::from(bounds.origin.x)),
+            y: Some(f32::from(bounds.origin.y)),
+            width,
+            height,
+            maximized,
+        };
+        let current = &self.config.window;
+        let changed = current.maximized != next.maximized
+            || (current.width - next.width).abs() > 1.0
+            || (current.height - next.height).abs() > 1.0
+            || current.x.is_none_or(|x| (x - next.x.unwrap()).abs() > 1.0)
+            || current.y.is_none_or(|y| (y - next.y.unwrap()).abs() > 1.0);
+        if changed {
+            self.config.window = next;
+            self.window_state_dirty = true;
         }
     }
 
@@ -3143,6 +3197,11 @@ impl NoteApp {
     }
 
     fn periodic(&mut self, cx: &mut Context<Self>) {
+        // ウィンドウ状態の保存（リサイズ・移動・最大化の変化を2秒ごとに）
+        if self.window_state_dirty {
+            self.window_state_dirty = false;
+            self.save_config();
+        }
         // アップデートの定期確認（6時間おき、設定ONのときだけ）
         self.update_periodic(cx);
         // ステータスメッセージは6秒で既定表示に戻す（永久に残さない）
@@ -3378,14 +3437,19 @@ impl NoteApp {
             self.confirm = Some(Confirm::Quit);
             return false;
         }
+        self.sync_window_state(window);
         self.finish_quit(false);
-        let _ = window;
         true
     }
 
     /// 確認済み終了の後始末（セッション書き出し・ターミナル終了）。
     fn finish_quit(&mut self, discard_dirty: bool) {
         self.allow_close = true;
+        // ウィンドウ状態を次回起動へ引き継ぐ
+        if self.window_state_dirty {
+            self.window_state_dirty = false;
+            self.save_config();
+        }
         if !self.session_suppressed {
             self.write_session_sync(discard_dirty);
             self.cleanup_recovery();
@@ -6346,7 +6410,7 @@ impl NoteApp {
                     self.open_history(cx);
                 }
             }
-            MenuAction::Settings => self.show_settings = true,
+            MenuAction::Settings => self.open_settings(self.settings_tab),
             MenuAction::ToggleHighlight => {
                 self.config.syntax_highlight = !self.config.syntax_highlight;
                 self.save_config();
@@ -6405,8 +6469,8 @@ impl NoteApp {
             MenuAction::GithubGist => self.github_open_gist(),
             MenuAction::GithubIssues => self.github_open_issues(cx),
             MenuAction::GithubSettings => {
-                self.settings_tab = 0;
-                self.show_settings = true;
+                // GitHubカテゴリ（一般の次々…ではなく専用カテゴリ）を開く
+                self.open_settings(crate::ui::SETTINGS_TAB_GITHUB);
             }
             MenuAction::GithubLogout => self.github_logout(),
         }
@@ -6538,6 +6602,31 @@ impl NoteApp {
             return;
         }
 
+        // 設定画面の検索欄（文字はIME経由。Escで検索をクリアして
+        // フォーカスを外す。もう一度Escで設定を閉じる）
+        if self.show_settings && self.target == FocusTarget::SettingsSearch {
+            match key {
+                "escape" => {
+                    self.settings_query.clear();
+                    self.target = FocusTarget::Editor;
+                }
+                "backspace" => {
+                    self.settings_query.pop();
+                }
+                "v" if ctrl => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        self.settings_query
+                            .push_str(&text.replace(['\n', '\r'], " "));
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
         // アクセント色カスタム入力欄（設定／セットアップ内。文字はIME経由）。
         // Enterで適用、Escは入力欄から外れるだけ（もう一度Escで閉じる）
         if self.accent_input_active() {
@@ -6566,7 +6655,9 @@ impl NoteApp {
             return;
         }
         // 設定／セットアップを閉じたあとに残ったフォーカスはエディタに戻す
-        if self.target == FocusTarget::AccentColor {
+        if self.target == FocusTarget::AccentColor
+            || (self.target == FocusTarget::SettingsSearch && !self.show_settings)
+        {
             self.target = FocusTarget::Editor;
         }
 
@@ -7276,8 +7367,9 @@ impl NoteApp {
                 .map(|dialog| dialog.new_name.clone())
                 .unwrap_or_default(),
             FocusTarget::AccentColor if self.accent_input_active() => self.accent_input.clone(),
+            FocusTarget::SettingsSearch if self.show_settings => self.settings_query.clone(),
             // 設定／セットアップが閉じている間はエディタ扱い
-            FocusTarget::AccentColor => self.tab().buffer.text(),
+            FocusTarget::AccentColor | FocusTarget::SettingsSearch => self.tab().buffer.text(),
             // ターミナルは変換中文字列だけがIME対象
             FocusTarget::Terminal => self.terminal.marked.clone().unwrap_or_default(),
         }
@@ -7321,6 +7413,7 @@ impl NoteApp {
                     | FocusTarget::NewProject
                     | FocusTarget::BranchName
                     | FocusTarget::AccentColor
+                    | FocusTarget::SettingsSearch
             )
         {
             return;
@@ -7351,6 +7444,7 @@ impl NoteApp {
             | FocusTarget::NewProject
             | FocusTarget::BranchName
             | FocusTarget::AccentColor
+            | FocusTarget::SettingsSearch
             | FocusTarget::Palette => {
                 if self.target == FocusTarget::Palette && self.palette_state.is_none() {
                     return;
@@ -7359,6 +7453,9 @@ impl NoteApp {
                     return;
                 }
                 if self.target == FocusTarget::BranchName && self.branch_dialog.is_none() {
+                    return;
+                }
+                if self.target == FocusTarget::SettingsSearch && !self.show_settings {
                     return;
                 }
                 let target = self.target;
@@ -8382,7 +8479,7 @@ impl NoteApp {
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_menu = None;
-                            this.show_settings = true;
+                            this.open_settings(this.settings_tab);
                             cx.notify();
                         }),
                     )
@@ -11210,6 +11307,7 @@ impl Render for NoteApp {
         }
         self.viewport_height = f32::from(window.viewport_size().height);
         self.viewport_width = f32::from(window.viewport_size().width);
+        self.sync_window_state(window);
         // ペイン状態を整え、複製タブ同士の編集を同期してから描く
         self.normalize_panes();
         self.sync_sibling_tabs();
@@ -11490,10 +11588,24 @@ fn main() {
     Application::new()
         .with_assets(IconAssets)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
+            // 前回のウィンドウ状態（最大化・通常時の位置とサイズ）を復元する。
+            // 初回は最大化で起動し、通常サイズは中央 1000x700。
+            let saved = config::load().window;
+            let bounds = match (saved.x, saved.y) {
+                (Some(x), Some(y)) => Bounds {
+                    origin: point(px(x), px(y)),
+                    size: size(px(saved.width), px(saved.height)),
+                },
+                _ => Bounds::centered(None, size(px(saved.width), px(saved.height)), cx),
+            };
+            let window_bounds = if saved.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     window_decorations: Some(WindowDecorations::Client),
                     titlebar: Some(TitlebarOptions {
                         title: Some("SagamiCode".into()),
