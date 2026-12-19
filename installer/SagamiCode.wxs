@@ -47,6 +47,7 @@
     <Feature Id="Main" Title="SagamiCode" Level="1">
       <ComponentGroupRef Id="AppComponents" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="AppPaths" />
     </Feature>
 
     <!-- デスクトップショートカット（任意。既定で有効） -->
@@ -109,6 +110,30 @@
                      Type="integer"
                      Value="1"
                      KeyPath="yes" />
+    </Component>
+
+    <!-- エクスプローラーのアドレスバーで `sagami .` と打って起動できるようにする -->
+    <Component Id="AppPaths" Directory="INSTALLFOLDER"
+               Guid="94674C28-2905-4E04-B6C9-9F352A0F0ED4">
+      <RegistryValue Root="HKLM"
+                     Key="Software\Microsoft\Windows\CurrentVersion\App Paths\sagami.exe"
+                     Type="string"
+                     Value="[INSTALLFOLDER]sagami-code.exe"
+                     KeyPath="yes" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\Microsoft\Windows\CurrentVersion\App Paths\sagami.exe"
+                     Name="Path"
+                     Type="string"
+                     Value="[INSTALLFOLDER]" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\Microsoft\Windows\CurrentVersion\App Paths\sagami-code.exe"
+                     Type="string"
+                     Value="[INSTALLFOLDER]sagami-code.exe" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\Microsoft\Windows\CurrentVersion\App Paths\sagami-code.exe"
+                     Name="Path"
+                     Type="string"
+                     Value="[INSTALLFOLDER]" />
     </Component>
   </Package>
 </Wix>

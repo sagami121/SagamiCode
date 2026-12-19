@@ -1400,6 +1400,30 @@ struct NoteApp {
     scm_error: Option<String>,
 }
 
+/// 起動引数のフォルダを絶対パスへ正規化する。
+/// `sagami .` の "." や相対パスをそのままプロジェクトルートにすると、
+/// 設定へ相対パスが保存され次回起動時に別の場所を指してしまう。
+/// Windows の `\\?\` verbatim プレフィックスは表示・保存用に取り除く。
+fn canonicalize_dir_arg(path: &std::path::Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let text = canonical.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    canonical
+}
+
 impl NoteApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let config = config::load();
@@ -1408,6 +1432,10 @@ impl NoteApp {
         // ファイル関連付けが有効なら、exe の現在の場所で再登録する
         // （exe を移動しても「プログラムから開く」が追従する。失敗しても
         // 起動は止めない）
+        // エクスプローラーのアドレスバーで `sagami .` と打って起動できる
+        // よう App Paths へ登録する（exe 移動に追従。失敗しても止めない）
+        #[cfg(windows)]
+        let _ = file_assoc::register_app_paths();
         #[cfg(windows)]
         if config.file_associations {
             let _ = file_assoc::set_enabled(
@@ -1617,7 +1645,10 @@ impl NoteApp {
         }
         for arg in args {
             if arg.is_dir() {
-                app.explorer_set_root(arg, cx);
+                // `sagami .` の "." のような相対パスは絶対パスへ正規化する
+                // （相対のまま保存すると次回起動時に別の場所を指すため）
+                let root = canonicalize_dir_arg(&arg);
+                app.explorer_set_root(root, cx);
                 if !app.show_explorer {
                     app.show_explorer = true;
                     app.show_scm = false;
@@ -11578,10 +11609,25 @@ fn main() {
 mod tests {
     use super::{
         AssetSource, Encoding, ICONS, IconAssets, MAX_RENDER_LINE_CHARS, Newline, PathBuf, Pos,
-        SessionTab, TAB_ICON_WIDTH, estimate_tab_title_px, fit_tab_widths, line_window,
-        parse_session, remap_tab_index, serialize_session, tab_drag_target, tab_drag_visual_left,
-        tab_label_available, tab_lefts, tab_natural_width,
+        SessionTab, TAB_ICON_WIDTH, canonicalize_dir_arg, estimate_tab_title_px, fit_tab_widths,
+        line_window, parse_session, remap_tab_index, serialize_session, tab_drag_target,
+        tab_drag_visual_left, tab_label_available, tab_lefts, tab_natural_width,
     };
+
+    #[test]
+    fn canonicalize_dir_arg_resolves_dot() {
+        // `sagami .` 相当: "." はカレントディレクトリの絶対パスになる
+        let cwd = std::env::current_dir().unwrap();
+        let resolved = canonicalize_dir_arg(std::path::Path::new("."));
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&cwd).unwrap()
+        );
+        // 絶対パスはそのまま（verbatim プレフィックスなし）
+        let resolved = canonicalize_dir_arg(&cwd);
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
 
     #[test]
     fn line_window_limits_long_line() {

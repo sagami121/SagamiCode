@@ -99,6 +99,44 @@ fn exe_file_name(exe: &str) -> &str {
         .unwrap_or("sagami-code.exe")
 }
 
+/// エクスプローラーのアドレスバー／「ファイル名を指定して実行」から
+/// `sagami .` で起動できるようにする App Paths のコマンド名。
+/// `sagami-code` でも起動できるよう両方登録する。
+pub const APP_PATH_NAMES: &[&str] = &["sagami.exe", "sagami-code.exe"];
+
+const APP_PATHS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
+
+/// App Paths へ書く値の一覧（既定値=exeフルパス、Path=exeのあるフォルダ）。
+fn app_path_values(exe: &str) -> Vec<RegValue> {
+    let dir = exe
+        .rsplit_once(['\\', '/'])
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default();
+    let mut values = Vec::new();
+    for name in APP_PATH_NAMES {
+        let key = format!(r"{APP_PATHS_KEY}\{name}");
+        values.push(reg(key.clone(), None, exe));
+        if !dir.is_empty() {
+            values.push(reg(key, Some("Path"), &dir));
+        }
+    }
+    values
+}
+
+/// 既存の App Paths 登録を上書きしてよいか。
+/// 未登録・自分の旧インストール先（sagami-code.exe）・存在しないパスは
+/// 上書きする。実在する別プログラムを指している場合は奪わない。
+fn should_register_app_path(existing: Option<&str>, existing_exists: bool) -> bool {
+    match existing {
+        None => true,
+        Some(path) => {
+            !existing_exists
+                || exe_file_name(path).eq_ignore_ascii_case("sagami-code.exe")
+                || exe_file_name(path).eq_ignore_ascii_case("sagami.exe")
+        }
+    }
+}
+
 /// 登録時に書く値の一覧。拡張子キーの既定値は書かない
 /// （既定アプリを強制変更しない）。
 fn registration_values(exe: &str, type_name: &str, app_description: &str) -> Vec<RegValue> {
@@ -175,6 +213,22 @@ pub fn set_enabled(enabled: bool, type_name: &str, app_description: &str) -> Res
     {
         let _ = (enabled, type_name, app_description);
         Err("file associations are only supported on Windows".to_string())
+    }
+}
+
+/// App Paths へ `sagami` / `sagami-code` コマンドを登録する。
+/// エクスプローラーのアドレスバーで `sagami .` と打つと、そのフォルダを
+/// プロジェクトルートとして起動できる（`code .` と同じ使い方）。
+/// exe 移動に追従するため起動のたびに呼ぶ。実在する別プログラムの
+/// 登録は上書きしない。
+pub fn register_app_paths() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::register_app_paths()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("app paths are only supported on Windows".to_string())
     }
 }
 
@@ -500,6 +554,30 @@ mod windows_impl {
         Ok(())
     }
 
+    pub fn register_app_paths() -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        for name in super::APP_PATH_NAMES {
+            let key = format!(r"{}\{name}", super::APP_PATHS_KEY);
+            let existing = read_value(&key, None);
+            let existing_exists = existing
+                .as_deref()
+                .is_some_and(|path| std::path::Path::new(path).exists());
+            if !super::should_register_app_path(existing.as_deref(), existing_exists) {
+                continue;
+            }
+            for value in super::app_path_values(&exe)
+                .into_iter()
+                .filter(|v| v.subkey == key)
+            {
+                set_value(&value.subkey, value.name.as_deref(), &value.value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn open_default_apps_settings() -> Result<(), String> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         // Windows 11 では registeredAppUser で SagamiCode の項目へ直接開ける。
@@ -600,6 +678,37 @@ mod tests {
             v.subkey == r"Software\Classes\Applications\sagami-code.exe\SupportedTypes"
                 && v.name.as_deref() == Some(".md")
         }));
+    }
+
+    #[test]
+    fn app_paths_register_sagami_command() {
+        let values = app_path_values(r"C:\Program Files\SagamiCode\sagami-code.exe");
+        for name in ["sagami.exe", "sagami-code.exe"] {
+            let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}");
+            assert!(values.iter().any(|v| {
+                v.subkey == key
+                    && v.name.is_none()
+                    && v.value == r"C:\Program Files\SagamiCode\sagami-code.exe"
+            }));
+            assert!(values.iter().any(|v| {
+                v.subkey == key
+                    && v.name.as_deref() == Some("Path")
+                    && v.value == r"C:\Program Files\SagamiCode"
+            }));
+        }
+    }
+
+    #[test]
+    fn app_path_overwrite_policy() {
+        // 未登録・旧インストール先・消えたパスは上書きする
+        assert!(should_register_app_path(None, false));
+        assert!(should_register_app_path(
+            Some(r"C:\old\sagami-code.exe"),
+            true
+        ));
+        assert!(should_register_app_path(Some(r"C:\gone\other.exe"), false));
+        // 実在する別プログラムの登録は奪わない
+        assert!(!should_register_app_path(Some(r"C:\tools\other.exe"), true));
     }
 
     #[test]
